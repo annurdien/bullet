@@ -23,6 +23,7 @@ import zipfile
 DEFAULT_MOBSF_URL = "http://127.0.0.1:8000"
 DEFAULT_TIMEOUT = 120.0
 DEFAULT_MAX_FINDINGS = 200
+MAX_GENERIC_SECRET_FINDINGS = 20
 MAX_FILES_PER_CODE_FINDING = 10
 MAX_LOG_SECRET_SAMPLE = 3
 MAX_DESCRIPTION_CHARS = 500
@@ -87,6 +88,17 @@ _PREFIX_SECRET_RES = (
     re.compile(r"\beyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{4,}\b"),
 )
 _BEARER_RE = re.compile(r"\b(Bearer\s+)([A-Za-z0-9._~+/=-]{8,})")
+_SLACK_TOKEN_RE = re.compile(r"\bxox[bpars]-[A-Za-z0-9-]{10,}\b")
+_HEX_SEQ_RE = re.compile(r"^[0-9a-fA-F]{16,}$")
+_STANDARD_ALPHABETS = (
+    "0123456789abcdef",
+    "0123456789ABCDEF",
+    "abcdefghijklmnopqrstuvwxyz",
+    "ABCDEFGHIJKLMNOPQRSTUVWXYZ",
+    "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/=",
+    "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_=",
+    "0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ",
+)
 _KV_SECRET_RE = re.compile(
     r"""(?i)\b(password|passwd|client[_-]?secret|secret|api[_-]?key|apikey|access[_-]?token|refresh[_-]?token|auth[_-]?token|private[_-]?key|x-api-key|token)\b(["']?\s*[:=]\s*)(?:"([^"\r\n]{4,})("?)|'([^'\r\n]{4,})('?)|([^\s"',;}\]\)<>&]{4,}))"""
 )
@@ -906,16 +918,76 @@ def _extract_code_analysis_findings(
     return findings
 
 
+def _is_structured_secret(value: str, rule: str) -> bool:
+    if rule != "mobsf_secret":
+        return True
+    if _PEM_RE.search(value) or _BEARER_RE.search(value) or _SLACK_TOKEN_RE.search(value):
+        return True
+    if _KV_SECRET_RE.search(value):
+        return True
+    return any(rx.search(value) for rx in _PREFIX_SECRET_RES)
+
+
+def _is_trivial_lookup_sequence(value: str) -> bool:
+    """Detect obvious monotonic hex or standard alphabet tables in generic secret hits."""
+    s = value.strip()
+    if len(s) < 12:
+        return False
+    for alpha in _STANDARD_ALPHABETS:
+        if len(s) <= len(alpha) * 2 and s in (alpha * 3):
+            return True
+    if _HEX_SEQ_RE.match(s):
+        # Monotonic single-nibble hex run (e.g. 0123456789abcdef...)
+        digits = [int(ch, 16) for ch in s]
+        if len(digits) >= 12:
+            diffs = {(digits[i + 1] - digits[i]) % 16 for i in range(len(digits) - 1)}
+            if len(diffs) == 1 and next(iter(diffs)) in (1, 15):
+                return True
+        # Monotonic byte-pair hex run (e.g. 00010203...feff)
+        if len(s) >= 16 and len(s) % 2 == 0:
+            bytes_seq = [int(s[i : i + 2], 16) for i in range(0, len(s), 2)]
+            bdiffs = {(bytes_seq[i + 1] - bytes_seq[i]) % 256 for i in range(len(bytes_seq) - 1)}
+            if len(bdiffs) == 1 and next(iter(bdiffs)) in (1, 255):
+                return True
+    return False
+
+
 def _extract_binary_analysis_findings(
     raw_report: dict[str, Any],
     platform: str,
     extra_secrets: Sequence[str],
 ) -> list[dict[str, Any]]:
-    block = raw_report.get("binary_analysis")
     findings: list[dict[str, Any]] = []
+    binary_file = str(raw_report.get("file_name") or "binary")
 
-    if isinstance(block, list):
-        for idx, entry in enumerate(block):
+    def _emit_from_dict(mapping: dict[str, Any], rule_prefix: str, title_prefix: str) -> None:
+        for check_name, check_val in mapping.items():
+            if check_name in ("summary", "status", "name", "file") or not isinstance(check_val, dict):
+                continue
+            raw_sev = check_val.get("severity")
+            if raw_sev is None and "description" not in check_val:
+                continue
+            severity = _normalize_severity(raw_sev, default="medium")
+            if severity is None:
+                continue
+            desc = check_val.get("description") or f"Binary hardening issue: {check_name}"
+            findings.append(
+                _make_finding(
+                    rule_id=f"{rule_prefix}_{check_name}",
+                    title=f"{title_prefix} {check_name.replace('_', ' ')} check",
+                    severity=severity,
+                    confidence="high",
+                    platform=platform,
+                    layer="binary",
+                    description=desc,
+                    evidence=desc,
+                    file_path=binary_file,
+                    extra_secrets=extra_secrets,
+                )
+            )
+
+    def _emit_from_list(entries: list[Any]) -> None:
+        for idx, entry in enumerate(entries):
             if not isinstance(entry, dict):
                 continue
             lib_name = str(entry.get("name") or entry.get("file") or f"binary_{idx}")
@@ -964,30 +1036,25 @@ def _extract_binary_analysis_findings(
                         extra_secrets=extra_secrets,
                     )
                 )
+
+    block = raw_report.get("binary_analysis")
+    if isinstance(block, dict) and "findings" in block:
+        nested = block.get("findings")
+        if isinstance(nested, list):
+            _emit_from_list(nested)
+        elif isinstance(nested, dict):
+            _emit_from_dict(nested, "mobsf_binary", "Binary")
+    elif isinstance(block, list):
+        _emit_from_list(block)
     elif isinstance(block, dict):
         # iOS Mach-O hardening dict format.
-        binary_file = str(raw_report.get("file_name") or "binary")
-        for check_name, check_val in block.items():
-            if not isinstance(check_val, dict):
-                continue
-            severity = _normalize_severity(check_val.get("severity"), default="medium")
-            if severity is None:
-                continue
-            desc = check_val.get("description") or f"Binary hardening issue: {check_name}"
-            findings.append(
-                _make_finding(
-                    rule_id=f"mobsf_binary_{check_name}",
-                    title=f"Mach-O {check_name.replace('_', ' ')} check",
-                    severity=severity,
-                    confidence="high",
-                    platform=platform,
-                    layer="binary",
-                    description=desc,
-                    evidence=desc,
-                    file_path=binary_file,
-                    extra_secrets=extra_secrets,
-                )
-            )
+        _emit_from_dict(block, "mobsf_binary", "Mach-O")
+
+    # MobSF v4 separates iOS Mach-O checks into macho_analysis.
+    macho_block = raw_report.get("macho_analysis")
+    if isinstance(macho_block, dict):
+        _emit_from_dict(macho_block, "mobsf_binary", "Mach-O")
+
     return findings
 
 
@@ -1151,7 +1218,8 @@ def _finalize_envelope(
     )
     total_raw = len(sorted_findings)
     if total_raw > max_findings:
-        # Select distinct rule_ids round-robin inside each severity tier before repeating rules.
+        # Pass 1: pick one representative per distinct rule_id across severity tiers
+        # so high-volume rules (such as raw secrets) never starve lower-severity findings.
         kept: list[dict[str, Any]] = []
         remaining = max_findings
         tier_buckets: dict[int, dict[str, list[dict[str, Any]]]] = {}
@@ -1159,11 +1227,23 @@ def _finalize_envelope(
             rank = SEVERITY_RANK.get(item["severity"], 99)
             rule_buckets = tier_buckets.setdefault(rank, {})
             rule_buckets.setdefault(item["rule_id"], []).append(item)
-        for rank in sorted(tier_buckets.keys()):
+
+        ordered_ranks = sorted(tier_buckets.keys())
+        for rank in ordered_ranks:
+            if remaining <= 0:
+                break
+            for rule_id in sorted(tier_buckets[rank].keys()):
+                if remaining <= 0:
+                    break
+                kept.append(tier_buckets[rank][rule_id][0])
+                remaining -= 1
+
+        # Pass 2: fill remaining budget severity-first round-robin across rules.
+        for rank in ordered_ranks:
             if remaining <= 0:
                 break
             rule_buckets = tier_buckets[rank]
-            round_idx = 0
+            round_idx = 1
             while remaining > 0:
                 picked_any = False
                 for rule_id in sorted(rule_buckets.keys()):
@@ -1243,7 +1323,34 @@ def distill_static_report(
     findings.extend(_extract_ios_config_findings(report, extra_secrets))
     findings.extend(_extract_certificate_findings(report, platform, extra_secrets))
 
+    seen_secrets: set[tuple[str, Optional[str], str]] = set()
+    structured_secrets: list[tuple[str, Optional[str], str]] = []
+    generic_secrets: list[tuple[str, Optional[str], str]] = []
+    filtered_lookup_count = 0
     for raw_secret, file_path, rule in secret_entries:
+        dedupe_key = (raw_secret, file_path, rule)
+        if dedupe_key in seen_secrets:
+            continue
+        seen_secrets.add(dedupe_key)
+        if _is_structured_secret(raw_secret, rule):
+            structured_secrets.append(dedupe_key)
+        elif _is_trivial_lookup_sequence(raw_secret):
+            filtered_lookup_count += 1
+        else:
+            generic_secrets.append(dedupe_key)
+
+    capped_generic_count = max(0, len(generic_secrets) - MAX_GENERIC_SECRET_FINDINGS)
+    kept_generic = generic_secrets[:MAX_GENERIC_SECRET_FINDINGS]
+    if filtered_lookup_count:
+        gaps.append(
+            f"Filtered {filtered_lookup_count} trivial hex or alphabet lookup sequence(s) from generic MobSF secret candidates."
+        )
+    if capped_generic_count:
+        gaps.append(
+            f"Generic MobSF secret candidates capped at {MAX_GENERIC_SECRET_FINDINGS} of {len(generic_secrets)} (structured secrets kept)."
+        )
+
+    for raw_secret, file_path, rule in structured_secrets + kept_generic:
         masked = _mask_secret(raw_secret)
         findings.append(
             _make_finding(

@@ -942,6 +942,68 @@ class TestSecretRedactionAndDistillers(unittest.TestCase):
             {"rule_a_dup", "rule_z_unique"},
         )
 
+    def test_generic_secret_noise_filtered_capped_and_cannot_starve_lower_tiers(self) -> None:
+        raw_secrets = (
+            ["000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f"]
+            + ["0123456789abcdef"]
+            + [SAMPLE_AWS_KEY, SAMPLE_STRIPE_LIVE]
+            + [f"opaqueRandomEntropyTokenValue{i:03d}" for i in range(120)]
+        )
+        raw_report = {
+            "app_name": "NoisyApp",
+            "package_name": "com.example.noisy",
+            "file_name": "noisy.apk",
+            "secrets": raw_secrets,
+            "manifest_analysis": {
+                "manifest_findings": [
+                    {
+                        "rule": "allow_backup",
+                        "severity": "warning",
+                        "title": "Backup enabled",
+                        "description": "allowBackup is true",
+                    },
+                    {
+                        "rule": "info_note",
+                        "severity": "info",
+                        "title": "Manifest info",
+                        "description": "Info check",
+                    },
+                ]
+            },
+        }
+        distilled = mobsf_client.distill_static_report(raw_report, max_findings=10)
+        rule_ids = {f["rule_id"] for f in distilled["findings"]}
+        self.assertIn("mobsf_manifest_allow_backup", rule_ids)
+        self.assertIn("mobsf_manifest_info_note", rule_ids)
+        self.assertIn("mobsf_secret", rule_ids)
+        serialized = json.dumps(distilled)
+        self.assertNotIn(SAMPLE_AWS_KEY, serialized)
+        self.assertNotIn(SAMPLE_STRIPE_LIVE, serialized)
+        self.assertIn(f"(sha256:{_expected_digest12(SAMPLE_AWS_KEY)})", serialized)
+        self.assertIn(f"(sha256:{_expected_digest12(SAMPLE_STRIPE_LIVE)})", serialized)
+        self.assertTrue(any("Filtered 2 trivial" in g for g in distilled["gaps"]))
+        self.assertTrue(any("capped at 20 of 120" in g for g in distilled["gaps"]))
+
+    def test_distill_static_report_extracts_v4_macho_analysis_and_nested_binary_findings(self) -> None:
+        ios_raw = {
+            "app_name": "MachOV4Demo",
+            "bundle_id": "com.example.machov4",
+            "file_name": "MachOV4Demo.ipa",
+            "binary_analysis": {
+                "findings": {
+                    "rpath": {"severity": "warning", "description": "Binary sets LC_RPATH."},
+                }
+            },
+            "macho_analysis": {
+                "pie": {"severity": "high", "description": "PIE flag missing."},
+                "stack_canary": {"severity": "secure", "description": "Canary enabled."},
+            },
+        }
+        distilled = mobsf_client.distill_static_report(ios_raw)
+        rule_ids = {f["rule_id"] for f in distilled["findings"]}
+        self.assertEqual(rule_ids, {"mobsf_binary_rpath", "mobsf_binary_pie"})
+        self.assertTrue(all(f["platform"] == "ios" for f in distilled["findings"]))
+
     def test_xml_shared_prefs_unpatterned_secret_past_400_chars(self) -> None:
         xml_secret = "PlainXmlSecretValue987654"
         padding = '<string name="pad_entry">' + ("p" * 60) + "</string>"
