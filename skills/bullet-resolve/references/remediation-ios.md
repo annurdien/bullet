@@ -26,11 +26,11 @@ struct SecureKeychainStore {
             kSecClass as String: kSecClassGenericPassword,
             kSecAttrService as String: service,
             kSecAttrAccount as String: account,
+            kSecAttrSynchronizable as String: false,
         ]
         let attributes: [String: Any] = [
             kSecValueData as String: data,
             kSecAttrAccessible as String: accessible,
-            kSecAttrSynchronizable as String: false,
         ]
         let updateStatus = SecItemUpdate(query as CFDictionary, attributes as CFDictionary)
         if updateStatus == errSecItemNotFound {
@@ -52,6 +52,7 @@ struct SecureKeychainStore {
             kSecClass as String: kSecClassGenericPassword,
             kSecAttrService as String: service,
             kSecAttrAccount as String: account,
+            kSecAttrSynchronizable as String: false,
             kSecReturnData as String: true,
             kSecMatchLimit as String: kSecMatchLimitOne,
         ]
@@ -71,6 +72,7 @@ struct SecureKeychainStore {
             kSecClass as String: kSecClassGenericPassword,
             kSecAttrService as String: service,
             kSecAttrAccount as String: account,
+            kSecAttrSynchronizable as String: false,
         ]
         let status = SecItemDelete(query as CFDictionary)
         guard status == errSecSuccess || status == errSecItemNotFound else {
@@ -100,6 +102,13 @@ func saveBiometricSecret(_ data: Data, service: String, account: String) throws 
     ) else {
         throw error!.takeRetainedValue() as Error
     }
+    let deleteQuery: [String: Any] = [
+        kSecClass as String: kSecClassGenericPassword,
+        kSecAttrService as String: service,
+        kSecAttrAccount as String: account,
+        kSecAttrSynchronizable as String: false,
+    ]
+    SecItemDelete(deleteQuery as CFDictionary)
     let query: [String: Any] = [
         kSecClass as String: kSecClassGenericPassword,
         kSecAttrService as String: service,
@@ -108,7 +117,6 @@ func saveBiometricSecret(_ data: Data, service: String, account: String) throws 
         kSecAttrAccessControl as String: access,
         kSecAttrSynchronizable as String: false,
     ]
-    SecItemDelete(query as CFDictionary)
     let status = SecItemAdd(query as CFDictionary, nil)
     guard status == errSecSuccess else {
         throw KeychainError.unexpectedStatus(status)

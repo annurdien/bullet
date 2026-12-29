@@ -85,11 +85,11 @@ robust security posture is a game-changer!
 After (Corporate Executive Voice):
 
 ```text
-The release candidate scored 63/100 (Grade D) with one Critical and two High
-open findings. Release should wait until the team revokes an embedded payment
-service key (BLT-0001) and restores TLS certificate validation on sign-in
-traffic (BLT-0002), both of which expose customer accounts and billing access.
-One Medium storage migration (BLT-0003) can ship in the following sprint after
+The release candidate scored 46/100 (Grade D) with one Critical, two High, and
+one Medium open finding. Release should wait until the team revokes an embedded
+payment service key (BLT-0001), restores TLS certificate validation on sign-in
+traffic (BLT-0002), and stops logging session tokens on Android (BLT-0003).
+One Medium storage migration (BLT-0004) can ship in the following sprint after
 upgrade testing. Dynamic testing did not run because no staging test account
 was available, so runtime network behavior still needs verification before launch.
 ```

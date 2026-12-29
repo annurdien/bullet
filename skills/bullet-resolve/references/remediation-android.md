@@ -12,6 +12,7 @@ Add dependencies in `gradle/libs.versions.toml` or `build.gradle.kts`:
 dependencies {
     implementation("androidx.datastore:datastore:1.3.0")
     implementation("androidx.datastore:datastore-tink:1.3.0")
+    implementation("com.google.crypto.tink:tink-android:<version>")
 }
 ```
 
@@ -63,7 +64,7 @@ fun createEncryptedSessionStore(
     val aead = SessionAeadProvider.create(context)
     val aeadSerializer = AeadSerializer(
         aead = aead,
-        serializer = serializer,
+        wrappedSerializer = serializer,
         associatedData = "session_store_v1".toByteArray(Charsets.UTF_8),
     )
     return androidx.datastore.core.DataStoreFactory.create(
@@ -101,13 +102,12 @@ Create `app/src/main/res/xml/data_extraction_rules.xml` (Android 12+, API 31+):
 </data-extraction-rules>
 ```
 
-Wire it in `app/src/main/AndroidManifest.xml` (plus `fullBackupContent` for API 30 and below if `minSdk < 31`):
+Wire it in `app/src/main/AndroidManifest.xml` (on API 30 and below, `android:allowBackup="false"` disables backups; if you instead keep backups enabled for non-sensitive files, point `android:fullBackupContent` to an `@xml/backup_rules` resource that excludes sensitive domains, because `fullBackupContent` only accepts `"true"` or an `@xml/...` reference):
 
 ```xml
 <application
     android:allowBackup="false"
     android:dataExtractionRules="@xml/data_extraction_rules"
-    android:fullBackupContent="false"
     android:networkSecurityConfig="@xml/network_security_config"
     android:usesCleartextTraffic="false">
 ```
