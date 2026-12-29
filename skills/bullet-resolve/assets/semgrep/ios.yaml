@@ -34,10 +34,10 @@ rules:
       fixability: tier-2-guided
     patterns:
       - pattern-either:
-          - pattern: UserDefaults.standard.set($VAL, forKey: $KEY)
-          - pattern: UserDefaults(...).set($VAL, forKey: $KEY)
+          - pattern: 'UserDefaults.standard.set($VAL, forKey: $KEY)'
+          - pattern: 'UserDefaults(...).set($VAL, forKey: $KEY)'
           - patterns:
-              - pattern: $UD.set($VAL, forKey: $KEY)
+              - pattern: '$UD.set($VAL, forKey: $KEY)'
               - pattern-either:
                   - pattern-inside: |
                       let $UD = UserDefaults.standard
@@ -137,7 +137,7 @@ rules:
       cwe: CWE-295
       fixability: tier-2-guided
     patterns:
-      - pattern: $HANDLER(.useCredential, URLCredential(trust: $TRUST))
+      - pattern: '$HANDLER(.useCredential, URLCredential(trust: $TRUST))'
       - pattern-either:
           # Branch 1: always flag trust bypasses inside a guard failure branch.
           - pattern-inside: |
@@ -161,6 +161,7 @@ rules:
           # Branch 3: flag unguarded calls outside safe `if`, post-`guard`,
           # and `let $OK ... if $OK { ... }` paths.
           - patterns:
+              - pattern: '$HANDLER(.useCredential, URLCredential(trust: $TRUST))'
               - pattern-not-inside: |
                   if SecTrustEvaluateWithError($TRUST, ...) {
                     ...
@@ -200,4 +201,4 @@ rules:
       maswe: MASWE-0020
       cwe: CWE-287
       fixability: tier-2-guided
-    pattern: $CTX.evaluatePolicy($POLICY, localizedReason: $REASON, reply: $REPLY)
+    pattern: '$CTX.evaluatePolicy($POLICY, localizedReason: $REASON, reply: $REPLY)'

@@ -98,7 +98,7 @@ rules:
       fixability: tier-2-guided
     patterns:
       - pattern: AndroidOptions(...)
-      - pattern-not: AndroidOptions(..., migrateWithBackup: true, ...)
+      - pattern-not: 'AndroidOptions(..., migrateWithBackup: true, ...)'
 
   - id: bullet-flutter-secure-storage-reset-on-error
     severity: WARNING
