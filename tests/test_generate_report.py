@@ -861,6 +861,31 @@ class TestGenerateReport(unittest.TestCase):
             self.assertIn("Acme Corp", html_text)
             self.assertIn("PayMobile", html_text)
 
+    def test_print_layout_and_svg_heatmap_geometry(self) -> None:
+        doc = _make_document()
+        posture = self.mod.compute_risk_posture(doc)
+        svg = self.mod._render_masvs_heatmap_svg(posture["masvs_posture"])
+        self.assertNotIn("No Open Findings (", svg)
+        self.assertNotIn("Action Required (", svg)
+        self.assertIn(">No Open Findings</text>", svg)
+        self.assertIn(">Action Required</text>", svg)
+        self.assertIn(">Open: 0 | Fixed: 0</text>", svg)
+
+        html_out = self.mod.render_html_report(doc, profile="full")
+        self.assertIn("break-after: avoid; page-break-after: avoid;", html_out)
+        self.assertIn("white-space: nowrap;", html_out)
+        self.assertIn('<section class="section-block no-break"><h2>Appendix B: Methodology and Standards</h2>', html_out)
+        self.assertIn('<td>MobSF Static Analysis</td><td>Completed</td>', html_out)
+        self.assertIn('<td>MobSF Dynamic Analysis</td><td>Not run</td>', html_out)
+        self.assertNotIn('<td>MobSF Static Analysis</td><td>True</td>', html_out)
+        self.assertNotIn('<td>MobSF Dynamic Analysis</td><td>False</td>', html_out)
+        self.assertIn('<td class="nowrap">confirmed</td>', html_out)
+        self.assertIn('<table class="data-table data-table-compact"><colgroup>', html_out)
+        for margin_box in ("@top-left", "@top-right", "@bottom-left", "@bottom-right"):
+            match = re.search(rf"{margin_box}\s*\{{([^}}]+)\}}", html_out)
+            self.assertIsNotNone(match, f"Missing {margin_box} rule")
+            self.assertIn("font-family:", match.group(1), f"Missing font-family in {margin_box}")
+
     def test_standalone_no_cross_skill_imports(self) -> None:
         source = SCRIPT_PATH.read_text(encoding="utf-8")
         tree = ast.parse(source)

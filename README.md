@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="assets/bullet-logo.svg" alt="Bullet" width="520" />
+  <img src="assets/bullet-logo.svg" alt="Bullet" width="520" height="130" />
 </p>
 
 <p align="center">
@@ -159,6 +159,7 @@ docker compose -f docker-compose.mobsf.yml up -d
 [docker-compose.mobsf.yml](docker-compose.mobsf.yml) binds the container port strictly to `127.0.0.1:8000:8000` (localhost only) and reads `MOBSF_API_KEY` from `.env` or your shell environment. Never publish `-p 8000:8000` on untrusted networks, and keep `.env` out of version control. Verify connectivity with:
 
 ```bash
+set -a && source .env && set +a
 python3 skills/bullet-audit/scripts/mobsf_client.py health
 ```
 
@@ -175,7 +176,7 @@ When Docker or MobSF is unavailable, confirm local fallback and record skipped e
 | iOS inspection (macOS) | `otool`, `codesign`, `plutil` | Mach-O load commands and flags, code signatures, plist decoding. |
 | Native binary hardening | `rabin2`, `readelf`, `lief` (Python module) | ELF and Mach-O inspection (PIE, stack canary, NX/RELRO, symbols). |
 | Cross-platform bytecode | `blutter`, `hermes-dec` | Flutter Dart AOT and React Native Hermes bytecode analysis. |
-| Runtime and traffic (authorized) | `adb`, `xcrun simctl`, `mitmproxy` | Android/iOS device telemetry and authorized TLS proxy checks. |
+| Runtime and traffic (authorized) | `adb`, `xcrun`, `mitmproxy` | Android/iOS device telemetry and authorized TLS proxy checks. |
 
 ## Defensive Scope, Authorization, and Secret Hygiene
 

@@ -774,32 +774,32 @@ def _encode_logo_data_uri(logo_svg: Optional[str]) -> Optional[str]:
 
 def _render_severity_chart_svg(open_counts: dict[str, int]) -> str:
     max_count = max([open_counts.get(s, 0) for s in SEVERITY_ORDER] + [1])
-    bar_max_w = 270
+    bar_max_w = 538
     label_x = 86
     rows: list[str] = []
     for idx, sev in enumerate(SEVERITY_ORDER):
-        y = 32 + idx * 30
+        y = 28 + idx * 24
         count = int(open_counts.get(sev, 0))
         color = SEVERITY_COLORS[sev][0]
         width = 0 if count == 0 else max(8, int(round((count / max_count) * bar_max_w)))
         rows.append(
-            f'<text x="76" y="{y + 14}" text-anchor="end" font-size="11" font-weight="600" '
+            f'<text x="76" y="{y + 11.5}" text-anchor="end" font-size="10.5" font-weight="600" '
             f'fill="#1E293B">{_esc(sev.title())}</text>'
-            f'<rect x="{label_x}" y="{y}" width="{bar_max_w}" height="18" rx="3" fill="#E2E8F0"/>'
+            f'<rect x="{label_x}" y="{y}" width="{bar_max_w}" height="15" rx="3" fill="#E2E8F0"/>'
             + (
-                f'<rect x="{label_x}" y="{y}" width="{width}" height="18" rx="3" fill="{color}"/>'
+                f'<rect x="{label_x}" y="{y}" width="{width}" height="15" rx="3" fill="{color}"/>'
                 if width > 0
                 else ""
             )
-            + f'<text x="{label_x + bar_max_w + 10}" y="{y + 14}" font-size="11" font-weight="700" '
+            + f'<text x="{label_x + bar_max_w + 12}" y="{y + 11.5}" font-size="10.5" font-weight="700" '
             f'fill="#0F172A">{count}</text>'
         )
     return (
-        '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 400 190" role="img" '
+        '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 680 152" role="img" '
         'aria-label="Open findings severity distribution chart" class="inline-chart">'
         '<title>Open Findings by Severity</title>'
         '<desc>Horizontal bar chart of measured open findings grouped by severity level.</desc>'
-        '<text x="10" y="18" font-size="12" font-weight="700" fill="#0F172A">'
+        '<text x="8" y="16" font-size="12" font-weight="700" fill="#0F172A">'
         'Open Findings by Severity</text>'
         + "".join(rows)
         + "</svg>"
@@ -815,9 +815,9 @@ def _render_masvs_heatmap_svg(masvs_posture: dict[str, dict[str, Any]]) -> str:
     }
     cells: list[str] = []
     cell_w = 166
-    cell_h = 66
+    cell_h = 74
     gap_x = 12
-    gap_y = 12
+    gap_y = 10
     for idx, (code, label) in enumerate(MASVS_CATEGORIES):
         col = idx % 4
         row = idx // 4
@@ -833,14 +833,16 @@ def _render_masvs_heatmap_svg(masvs_posture: dict[str, dict[str, Any]]) -> str:
             f'<rect x="{x}" y="{y}" width="{cell_w}" height="{cell_h}" rx="5" '
             f'fill="{bg}" stroke="{fg}" stroke-width="1.2"/>'
             f'<rect x="{x}" y="{y}" width="{cell_w}" height="6" rx="2" fill="{fg}"/>'
-            f'<text x="{x + 10}" y="{y + 24}" font-size="10.5" font-weight="700" fill="#0F172A">{_esc(code)}</text>'
-            f'<text x="{x + 10}" y="{y + 39}" font-size="10" fill="#334155">{_esc(label)}</text>'
-            f'<text x="{x + 10}" y="{y + 55}" font-size="9.5" font-weight="600" fill="{fg}">'
-            f'{_esc(status_text)} ({_esc(detail)})</text>'
+            f'<text x="{x + 10}" y="{y + 23}" font-size="10.5" font-weight="700" fill="#0F172A">{_esc(code)}</text>'
+            f'<text x="{x + 10}" y="{y + 37}" font-size="9.8" fill="#334155">{_esc(label)}</text>'
+            f'<text x="{x + 10}" y="{y + 52}" font-size="9.5" font-weight="600" fill="{fg}">'
+            f'{_esc(status_text)}</text>'
+            f'<text x="{x + 10}" y="{y + 66}" font-size="8.8" fill="#475569">'
+            f'{_esc(detail)}</text>'
             f'</g>'
         )
     return (
-        '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 716 184" role="img" '
+        '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 716 196" role="img" '
         'aria-label="OWASP MASVS v2.1.0 8-category compliance heatmap" class="inline-chart">'
         '<title>OWASP MASVS v2.1.0 Category Posture</title>'
         '<desc>Eight-category heatmap showing open and verified fixed findings per MASVS domain.</desc>'
@@ -857,10 +859,10 @@ _REPORT_CSS = """
 @page {
   size: A4;
   margin: 15mm 13mm 16mm 13mm;
-  @top-left { content: "BULLET MOBILE SECURITY REPORT"; font-size: 7.5pt; color: #475569; letter-spacing: 0.06em; }
-  @top-right { content: "OWASP MASVS v2.1.0"; font-size: 7.5pt; color: #475569; }
-  @bottom-left { content: "Generated from verified findings data"; font-size: 7.5pt; color: #475569; }
-  @bottom-right { content: "Page " counter(page) " of " counter(pages); font-size: 7.5pt; color: #475569; }
+  @top-left { content: "BULLET MOBILE SECURITY REPORT"; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif; font-size: 7.5pt; color: #475569; letter-spacing: 0.06em; }
+  @top-right { content: "OWASP MASVS v2.1.0"; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif; font-size: 7.5pt; color: #475569; }
+  @bottom-left { content: "Generated from verified findings data"; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif; font-size: 7.5pt; color: #475569; }
+  @bottom-right { content: "Page " counter(page) " of " counter(pages); font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif; font-size: 7.5pt; color: #475569; }
 }
 @page :first {
   margin-top: 10mm;
@@ -877,16 +879,17 @@ body {
   line-height: 1.48;
 }
 h1, h2, h3, h4 { color: #0F172A; margin: 0; font-weight: 700; }
+h2, h3, h4 { break-after: avoid; page-break-after: avoid; }
 h2 {
   font-size: 13pt;
   border-bottom: 2px solid #0F172A;
   padding-bottom: 4px;
-  margin: 18px 0 10px 0;
+  margin: 14px 0 8px 0;
 }
-h3 { font-size: 10.5pt; margin: 12px 0 6px 0; }
-p { margin: 0 0 8px 0; }
-ul { margin: 0 0 10px 18px; padding: 0; }
-li { margin-bottom: 4px; }
+h3 { font-size: 10.5pt; margin: 10px 0 5px 0; }
+p { margin: 0 0 7px 0; }
+ul { margin: 0 0 8px 18px; padding: 0; }
+li { margin-bottom: 3px; }
 .cover {
   min-height: 240mm;
   display: flex;
@@ -1008,8 +1011,8 @@ li { margin-bottom: 4px; }
   border: 1px solid #CBD5E1;
   background: #F8FAFC;
   border-radius: 6px;
-  padding: 10px 12px;
-  margin: 10px 0 14px 0;
+  padding: 8px 10px;
+  margin: 8px 0 10px 0;
   break-inside: avoid;
   page-break-inside: avoid;
 }
@@ -1017,23 +1020,37 @@ li { margin-bottom: 4px; }
 .data-table {
   width: 100%;
   border-collapse: collapse;
-  margin: 8px 0 14px 0;
-  font-size: 8.4pt;
+  margin: 6px 0 10px 0;
+  font-size: 8.2pt;
 }
+.data-table-compact {
+  font-size: 7.7pt;
+}
+.data-table thead { display: table-header-group; }
 .data-table th {
   background: #0F172A;
   color: #FFFFFF;
   text-align: left;
-  padding: 6px 8px;
+  padding: 5px 6px;
   font-weight: 700;
   border: 1px solid #0F172A;
 }
 .data-table td {
-  padding: 6px 8px;
+  padding: 4px 6px;
   border: 1px solid #CBD5E1;
   vertical-align: top;
   word-break: break-word;
 }
+.data-table td.nowrap,
+.data-table th.nowrap,
+.data-table code.nowrap,
+.data-table .nowrap code,
+.nowrap {
+  white-space: nowrap;
+  word-break: normal;
+}
+.data-table-compact code { font-size: 7.3pt; }
+.data-table-compact .badge { font-size: 7pt; padding: 1px 5px; }
 .data-table tbody tr:nth-child(even) td { background: #F8FAFC; }
 .data-table tr { break-inside: avoid; page-break-inside: avoid; }
 .badge {
@@ -1044,6 +1061,7 @@ li { margin-bottom: 4px; }
   border-radius: 3px;
   color: #FFFFFF;
   vertical-align: middle;
+  white-space: nowrap;
 }
 .pill {
   display: inline-block;
@@ -1055,6 +1073,7 @@ li { margin-bottom: 4px; }
   border-radius: 3px;
   padding: 1px 5px;
   margin: 0 4px 3px 0;
+  white-space: nowrap;
 }
 .status-fixed { background: #166534; color: #FFFFFF; }
 .status-escalated { background: #92400E; color: #FFFFFF; }
@@ -1064,18 +1083,18 @@ li { margin-bottom: 4px; }
 .finding-card {
   border: 1px solid #CBD5E1;
   border-radius: 6px;
-  margin: 10px 0 12px 0;
+  margin: 7px 0 9px 0;
   overflow: hidden;
   break-inside: avoid;
   page-break-inside: avoid;
 }
 .finding-head {
-  padding: 8px 12px;
+  padding: 6px 10px;
   background: #F8FAFC;
   border-bottom: 1px solid #CBD5E1;
 }
 .finding-title-line { font-size: 10pt; font-weight: 700; color: #0F172A; margin-top: 4px; }
-.finding-body { padding: 9px 12px; }
+.finding-body { padding: 7px 10px; }
 .finding-meta { font-size: 8pt; color: #334155; margin-bottom: 6px; }
 .notes-grid {
   width: 100%;
@@ -1136,7 +1155,9 @@ code {
   padding: 1px 4px;
   border-radius: 3px;
 }
-.section-block { margin-bottom: 14px; }
+.section-block { margin-bottom: 10px; }
+.no-break { break-inside: avoid; page-break-inside: avoid; }
+.keep-with-next { break-after: avoid; page-break-after: avoid; }
 """
 
 
@@ -1320,10 +1341,18 @@ def _render_remediation_section_html(
     )
 
 
+def _format_coverage_status(value: Any) -> str:
+    if isinstance(value, bool):
+        return "Completed" if value else "Not run"
+    if value is None or str(value).strip() == "":
+        return "Not run"
+    return str(value)
+
+
 def _render_coverage_section_html(doc: dict[str, Any]) -> str:
     cov = doc.get("coverage") or {}
-    mobsf_static = str(cov.get("mobsf_static"))
-    mobsf_dynamic = str(cov.get("mobsf_dynamic"))
+    mobsf_static = _format_coverage_status(cov.get("mobsf_static"))
+    mobsf_dynamic = _format_coverage_status(cov.get("mobsf_dynamic"))
     local_static = ", ".join(cov.get("local_static_tools") or []) or "None"
     local_dynamic = ", ".join(cov.get("local_dynamic_tools") or []) or "None"
     gaps = cov.get("gaps") or []
@@ -1333,7 +1362,7 @@ def _render_coverage_section_html(doc: dict[str, Any]) -> str:
         else "None recorded."
     )
     return (
-        '<section class="section-block">'
+        '<section class="section-block no-break">'
         '<h2>Assessment Scope and Coverage Gaps</h2>'
         '<table class="data-table">'
         '<thead><tr><th>Capability</th><th>Status or Tools Used</th></tr></thead>'
@@ -1422,22 +1451,30 @@ def _render_compliance_matrix_html(
 
     mapping_rows = []
     for f in _sorted_active_findings(doc):
-        mastg = ", ".join(f.get("mastg") or []) or "-"
+        mastg_ids = f.get("mastg") or []
+        mastg_html = (
+            " ".join(f'<code class="nowrap">{_esc(m)}</code>' for m in mastg_ids)
+            if mastg_ids
+            else "-"
+        )
         mapping_rows.append(
             "<tr>"
-            f'<td><code>{_esc(f.get("masvs"))}</code></td>'
-            f'<td><code>{_esc(f.get("maswe") or "-")}</code></td>'
-            f'<td><code>{_esc(mastg)}</code></td>'
-            f'<td><code>{_esc(f.get("cwe") or "-")}</code></td>'
-            f'<td><code>{_esc(f.get("id"))}</code></td>'
-            f'<td>{_severity_badge_html(str(f.get("severity") or "info"))}</td>'
-            f'<td>{_esc((f.get("triage") or {}).get("status") or "untriaged")}</td>'
-            f'<td>{_status_badge_html(str((f.get("resolution") or {}).get("status") or "open"))}</td>'
+            f'<td class="nowrap"><code>{_esc(f.get("masvs"))}</code></td>'
+            f'<td class="nowrap"><code>{_esc(f.get("maswe") or "-")}</code></td>'
+            f'<td>{mastg_html}</td>'
+            f'<td class="nowrap"><code>{_esc(f.get("cwe") or "-")}</code></td>'
+            f'<td class="nowrap"><code>{_esc(f.get("id"))}</code></td>'
+            f'<td class="nowrap">{_severity_badge_html(str(f.get("severity") or "info"))}</td>'
+            f'<td class="nowrap">{_esc((f.get("triage") or {}).get("status") or "untriaged")}</td>'
+            f'<td class="nowrap">{_status_badge_html(str((f.get("resolution") or {}).get("status") or "open"))}</td>'
             "</tr>"
         )
     detail_table = (
-        '<table class="data-table">'
-        '<thead><tr><th>MASVS</th><th>MASWE</th><th>MASTG</th><th>CWE</th><th>Finding ID</th><th>Severity</th><th>Triage</th><th>Resolution</th></tr></thead>'
+        '<table class="data-table data-table-compact">'
+        '<thead><tr><th class="nowrap">MASVS</th><th class="nowrap">MASWE</th>'
+        '<th class="nowrap">MASTG</th><th class="nowrap">CWE</th>'
+        '<th class="nowrap">Finding ID</th><th class="nowrap">Severity</th>'
+        '<th class="nowrap">Triage</th><th class="nowrap">Resolution</th></tr></thead>'
         f'<tbody>{"".join(mapping_rows)}</tbody></table>'
         if mapping_rows
         else '<div class="note-box">No active findings mapped to OWASP MASVS controls.</div>'
@@ -1469,13 +1506,14 @@ def _render_findings_section_html(
         )
 
     notes_map = narrative.get("finding_notes") or {}
-    blocks: list[str] = ['<section class="section-block"><h2>Detailed Technical Findings</h2>']
+    blocks: list[str] = ['<section class="section-block">']
+    section_heading_pending = True
     for sev in SEVERITY_ORDER:
         group = [f for f in active if str(f.get("severity") or "info").lower() == sev]
         if not group:
             continue
-        blocks.append(f'<h3>{_esc(sev.title())} Severity ({len(group)})</h3>')
-        for f in group:
+        group_heading = f'<h3>{_esc(sev.title())} Severity ({len(group)})</h3>'
+        for idx, f in enumerate(group):
             fid = str(f.get("id") or "")
             border_color = SEVERITY_COLORS[sev][2]
             res = f.get("resolution") or {}
@@ -1516,7 +1554,7 @@ def _render_findings_section_html(
                 if proof_parts
                 else ""
             )
-            blocks.append(
+            card_html = (
                 f'<article class="finding-card" style="border-color:{border_color}">'
                 '<div class="finding-head">'
                 f'{_severity_badge_html(sev)} '
@@ -1542,6 +1580,12 @@ def _render_findings_section_html(
                 f"{proof_html}"
                 '</div></article>'
             )
+            if idx == 0:
+                lead = "<h2>Detailed Technical Findings</h2>" if section_heading_pending else ""
+                section_heading_pending = False
+                blocks.append(f'<div class="no-break">{lead}{group_heading}{card_html}</div>')
+            else:
+                blocks.append(card_html)
     blocks.append("</section>")
     return "".join(blocks)
 
@@ -1553,17 +1597,26 @@ def _render_appendices_html(doc: dict[str, Any]) -> str:
         for f in dismissed:
             rows.append(
                 "<tr>"
-                f'<td><code>{_esc(f.get("id"))}</code></td>'
+                f'<td class="nowrap"><code>{_esc(f.get("id"))}</code></td>'
                 f'<td>{_esc(f.get("title"))}</td>'
-                f'<td>{_severity_badge_html(str(f.get("severity") or "info"))}</td>'
-                f'<td><code>{_esc(f.get("masvs"))}</code></td>'
+                f'<td class="nowrap">{_severity_badge_html(str(f.get("severity") or "info"))}</td>'
+                f'<td class="nowrap"><code>{_esc(f.get("masvs"))}</code></td>'
                 f'<td><code>{_esc(_format_location(f.get("location") or {}))}</code></td>'
                 f'<td>{_esc((f.get("triage") or {}).get("rationale") or "No rationale recorded.")}</td>'
                 "</tr>"
             )
         app_a_body = (
-            '<table class="data-table">'
-            '<thead><tr><th>ID</th><th>Title</th><th>Severity</th><th>MASVS</th><th>Location</th><th>Triage Rationale</th></tr></thead>'
+            '<table class="data-table data-table-compact">'
+            '<colgroup>'
+            '<col style="width:12%">'
+            '<col style="width:19%">'
+            '<col style="width:10%">'
+            '<col style="width:18%">'
+            '<col style="width:18%">'
+            '<col style="width:23%">'
+            '</colgroup>'
+            '<thead><tr><th class="nowrap">ID</th><th>Title</th><th class="nowrap">Severity</th>'
+            '<th class="nowrap">MASVS</th><th>Location</th><th>Triage Rationale</th></tr></thead>'
             f'<tbody>{"".join(rows)}</tbody></table>'
         )
     else:
@@ -1574,7 +1627,7 @@ def _render_appendices_html(doc: dict[str, Any]) -> str:
         '<h2>Appendix A: Dismissed and False Positives Audit Trail</h2>'
         f"{app_a_body}"
         '</section>'
-        '<section class="section-block">'
+        '<section class="section-block no-break">'
         '<h2>Appendix B: Methodology and Standards</h2>'
         '<p>This assessment maps findings against OWASP MASVS v2.1.0, MASWE v1.0.0, and MASTG v2.0.0. '
         'Secret values are redacted to prefix, suffix, and a 12-character SHA-256 fingerprint prior to report generation. '
@@ -2362,7 +2415,8 @@ def write_stdlib_pdf(
         cov = safe_doc.get("coverage") or {}
         canvas.section_heading("Assessment Scope and Coverage Gaps")
         canvas.paragraph(
-            f"MobSF static: {cov.get('mobsf_static')} | MobSF dynamic: {cov.get('mobsf_dynamic')} | "
+            f"MobSF static: {_format_coverage_status(cov.get('mobsf_static'))} | "
+            f"MobSF dynamic: {_format_coverage_status(cov.get('mobsf_dynamic'))} | "
             f"Local static: {', '.join(cov.get('local_static_tools') or []) or 'None'} | "
             f"Local dynamic: {', '.join(cov.get('local_dynamic_tools') or []) or 'None'}",
             size=8.4,
