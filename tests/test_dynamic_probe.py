@@ -271,6 +271,27 @@ class TestAnalyzeSandboxDirectory(unittest.TestCase):
                 [SAMPLE_AUTH_TOKEN, SAMPLE_REFRESH_TOKEN, SAMPLE_GOOGLE_KEY, SAMPLE_JWT, SAMPLE_EMAIL, SAMPLE_PASSWORD],
             )
 
+    def test_ios_caches_do_not_starve_documents_or_snapshots(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            container = Path(tmp) / "ios_container"
+            caches_dir = container / "Library" / "Caches"
+            docs_dir = container / "Documents"
+            snap_dir = container / "Library" / "SplashBoard" / "Snapshots" / "sceneID-main"
+            for directory in (caches_dir, docs_dir, snap_dir):
+                directory.mkdir(parents=True)
+
+            for idx in range(550):
+                (caches_dir / f"cache_{idx:04d}.txt").write_text("benign cached entry", encoding="utf-8")
+
+            (docs_dir / "export.txt").write_text(f"password={SAMPLE_PASSWORD}\n", encoding="utf-8")
+            (snap_dir / "downscaled.png").write_bytes(PNG_MAGIC_BYTES)
+
+            findings = dynamic_probe.analyze_sandbox_directory(container, platform="ios")
+            rule_ids = {f["rule_id"] for f in findings}
+            self.assertIn("dyn_ios_documents_secret", rule_ids)
+            self.assertIn("dyn_ios_unmasked_snapshot", rule_ids)
+            _assert_no_raw_secrets(self, findings, [SAMPLE_PASSWORD])
+
     def test_sandbox_missing_directory_raises_file_not_found(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             with self.assertRaises(FileNotFoundError):
@@ -561,6 +582,36 @@ class TestRunDynamicProbeModes(unittest.TestCase):
             self.assertIn("dyn_ios_plist_secret", rule_ids)
             self.assertIn("dyn_log_bearer_token", rule_ids)
             _assert_no_raw_secrets(self, result, [SAMPLE_AUTH_TOKEN, SAMPLE_BEARER])
+
+    def test_ios_simctl_keeps_newest_log_lines_past_limit(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            container = Path(tmp) / "sim_data"
+            container.mkdir(parents=True)
+            older_lines = [f"Demo[100]: heartbeat {idx}" for idx in range(15)]
+            newest_line = f"Demo[100]: Authorization: Bearer {SAMPLE_BEARER}"
+            log_blob = "\n".join(older_lines + [newest_line]) + "\n"
+
+            def fake_run(cmd: list[str], **kwargs: object) -> subprocess.CompletedProcess[bytes]:
+                if "get_app_container" in cmd:
+                    return subprocess.CompletedProcess(cmd, 0, f"{container}\n".encode("utf-8"), b"")
+                if "log" in cmd and "show" in cmd:
+                    return subprocess.CompletedProcess(cmd, 0, log_blob.encode("utf-8"), b"")
+                return subprocess.CompletedProcess(cmd, 1, b"", b"unexpected")
+
+            with mock.patch.object(dynamic_probe.shutil, "which", return_value="/usr/bin/xcrun"), mock.patch.object(
+                dynamic_probe.subprocess, "run", side_effect=fake_run
+            ):
+                result = dynamic_probe.run_dynamic_probe(
+                    "ios-simctl",
+                    authorized=True,
+                    bundle_id="com.example.demo",
+                    max_log_lines=5,
+                )
+
+            _assert_envelope(self, result, "ios-simctl")
+            rule_ids = {f["rule_id"] for f in result["findings"]}
+            self.assertIn("dyn_log_bearer_token", rule_ids)
+            _assert_no_raw_secrets(self, result, [SAMPLE_BEARER])
 
     def test_ios_simctl_rejects_invalid_bundle_id(self) -> None:
         with self.assertRaises(ValueError):

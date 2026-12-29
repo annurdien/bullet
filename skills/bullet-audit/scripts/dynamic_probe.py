@@ -1000,11 +1000,13 @@ def analyze_sandbox_directory(container_dir: Path, platform: str) -> list[dict[s
         return findings
 
     if platform == "ios":
+        prefs_budget = [MAX_SANDBOX_TOTAL_BYTES]
+        prefs_remaining = [MAX_SANDBOX_FILES]
         prefs_dir = root_resolved / "Library" / "Preferences"
-        for fpath in _iter_safe_files(prefs_dir, root_resolved, remaining_files):
+        for fpath in _iter_safe_files(prefs_dir, root_resolved, prefs_remaining):
             if fpath.suffix.lower() != ".plist":
                 continue
-            raw = _read_bounded_bytes(fpath, budget)
+            raw = _read_bounded_bytes(fpath, prefs_budget)
             if not raw:
                 continue
             findings.extend(
@@ -1018,12 +1020,49 @@ def analyze_sandbox_directory(container_dir: Path, platform: str) -> list[dict[s
                 )
             )
 
+        snap_budget = [MAX_SANDBOX_TOTAL_BYTES]
+        snap_remaining = [MAX_SANDBOX_FILES]
+        snap_dir = root_resolved / "Library" / "SplashBoard" / "Snapshots"
+        for fpath in _iter_safe_files(snap_dir, root_resolved, snap_remaining):
+            if fpath.suffix.lower() not in SNAPSHOT_EXTENSIONS:
+                continue
+            raw = _read_bounded_bytes(fpath, snap_budget)
+            if not raw:
+                continue
+            magic_label = "IMAGE"
+            if raw.startswith(PNG_MAGIC):
+                magic_label = "PNG"
+            elif raw.startswith(JPEG_MAGIC):
+                magic_label = "JPEG"
+            elif raw.startswith(KTX_MAGIC):
+                magic_label = "KTX"
+            digest = hashlib.sha256(raw).hexdigest()[:12]
+            rel_path = _rel_posix(fpath, root_resolved)
+            findings.append(
+                _make_finding(
+                    rule_id="dyn_ios_unmasked_snapshot",
+                    title="Cached iOS App Switcher Snapshot Present",
+                    severity="medium",
+                    confidence="medium",
+                    platform="ios",
+                    description=(
+                        "An app switcher snapshot exists in Library/SplashBoard/Snapshots/. "
+                        "Verify visually that sensitive UI screens are obscured before backgrounding (MASTG-TEST-0296)."
+                    ),
+                    evidence=f"path={rel_path} size={len(raw)}B format={magic_label} (sha256:{digest})",
+                    file_path=rel_path,
+                    component="Library/SplashBoard/Snapshots",
+                )
+            )
+
         for rel_dir, rule_id, comp in (
-            (Path("Library") / "Caches", "dyn_ios_cache_secret", "Library/Caches"),
             (Path("Documents"), "dyn_ios_documents_secret", "Documents"),
+            (Path("Library") / "Caches", "dyn_ios_cache_secret", "Library/Caches"),
         ):
-            for fpath in _iter_safe_files(root_resolved / rel_dir, root_resolved, remaining_files):
-                raw = _read_bounded_bytes(fpath, budget)
+            dir_budget = [MAX_SANDBOX_TOTAL_BYTES]
+            dir_remaining = [MAX_SANDBOX_FILES]
+            for fpath in _iter_safe_files(root_resolved / rel_dir, root_resolved, dir_remaining):
+                raw = _read_bounded_bytes(fpath, dir_budget)
                 if not raw:
                     continue
                 if fpath.suffix.lower() == ".plist":
@@ -1060,39 +1099,6 @@ def analyze_sandbox_directory(container_dir: Path, platform: str) -> list[dict[s
                             seen=seen,
                         )
                     )
-
-        snap_dir = root_resolved / "Library" / "SplashBoard" / "Snapshots"
-        for fpath in _iter_safe_files(snap_dir, root_resolved, remaining_files):
-            if fpath.suffix.lower() not in SNAPSHOT_EXTENSIONS:
-                continue
-            raw = _read_bounded_bytes(fpath, budget)
-            if not raw:
-                continue
-            magic_label = "IMAGE"
-            if raw.startswith(PNG_MAGIC):
-                magic_label = "PNG"
-            elif raw.startswith(JPEG_MAGIC):
-                magic_label = "JPEG"
-            elif raw.startswith(KTX_MAGIC):
-                magic_label = "KTX"
-            digest = hashlib.sha256(raw).hexdigest()[:12]
-            rel_path = _rel_posix(fpath, root_resolved)
-            findings.append(
-                _make_finding(
-                    rule_id="dyn_ios_unmasked_snapshot",
-                    title="Cached iOS App Switcher Snapshot Present",
-                    severity="medium",
-                    confidence="medium",
-                    platform="ios",
-                    description=(
-                        "An app switcher snapshot exists in Library/SplashBoard/Snapshots/. "
-                        "Verify visually that sensitive UI screens are obscured before backgrounding (MASTG-TEST-0296)."
-                    ),
-                    evidence=f"path={rel_path} size={len(raw)}B format={magic_label} (sha256:{digest})",
-                    file_path=rel_path,
-                    component="Library/SplashBoard/Snapshots",
-                )
-            )
         return findings
 
     raise ValueError(f"Unsupported sandbox platform: {platform}")
@@ -1710,7 +1716,7 @@ def _run_ios_simctl_mode(kwargs: dict[str, Any]) -> tuple[list[dict[str, Any]], 
         detail = l_run_err or l_err.decode("utf-8", errors="replace").strip()
         gaps.append(f"iOS Simulator log capture failed: {detail}")
     else:
-        lines = l_out.decode("utf-8", errors="replace").splitlines()[:max_log_lines]
+        lines = l_out.decode("utf-8", errors="replace").splitlines()[-max_log_lines:]
         findings.extend(analyze_log_lines(lines, platform="ios"))
 
     return findings, gaps
