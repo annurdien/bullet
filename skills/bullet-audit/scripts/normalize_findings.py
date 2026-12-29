@@ -88,10 +88,10 @@ _LOCAL_STATIC_TOOLS = frozenset(
 )
 
 _MASVS_REF = "references/owasp-masvs-maswe.md"
-_ANDROID_REF = "references/android-security.md"
-_IOS_REF = "references/ios-security.md"
-_CROSS_REF = "references/flutter-rn-capacitor.md"
-_DYNAMIC_REF = "references/mobsf-dynamic.md"
+_ANDROID_REF = "references/android-audit.md"
+_IOS_REF = "references/ios-audit.md"
+_CROSS_REF = "references/flutter-crossplatform-audit.md"
+_DYNAMIC_REF = "references/dynamic-dast-playbook.md"
 
 
 def _entry(
