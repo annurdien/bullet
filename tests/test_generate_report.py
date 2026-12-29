@@ -1,0 +1,764 @@
+"""Unit tests for skills/bullet-report/scripts/generate_report.py."""
+
+from __future__ import annotations
+
+import ast
+from html.parser import HTMLParser
+import importlib.util
+import json
+from pathlib import Path
+import re
+import subprocess
+import sys
+import tempfile
+import unittest
+from unittest import mock
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
+SCRIPT_PATH = REPO_ROOT / "skills" / "bullet-report" / "scripts" / "generate_report.py"
+LOGO_PATH = REPO_ROOT / "skills" / "bullet-report" / "assets" / "bullet-logo.svg"
+
+
+def _load_module():
+    spec = importlib.util.spec_from_file_location("bullet_generate_report", SCRIPT_PATH)
+    if spec is None or spec.loader is None:
+        raise RuntimeError(f"Unable to load {SCRIPT_PATH}")
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = mod
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def _make_finding(
+    finding_id: str = "BLT-0001",
+    *,
+    title: str = "Android debuggable flag enabled",
+    severity: str = "high",
+    confidence: str = "high",
+    platform: str = "android",
+    layer: str = "config",
+    masvs: str = "MASVS-RESILIENCE-4",
+    maswe: str = "MASWE-0063",
+    mastg: list[str] | None = None,
+    cwe: str = "CWE-489",
+    rule_id: str = "bullet-android-manifest-debuggable",
+    source_tools: list[str] | None = None,
+    file_path: str | None = "app/src/main/AndroidManifest.xml",
+    start_line: int | None = 12,
+    end_line: int | None = 12,
+    symbol: str | None = None,
+    component: str | None = "application",
+    artifact: str | None = None,
+    evidence: str = 'android:debuggable="true"',
+    triage_status: str = "confirmed",
+    triage_rationale: str = "Confirmed in release manifest merge.",
+    fixability: str = "tier-1-auto",
+    remediation_summary: str = "Set android:debuggable to false for release builds.",
+    reference_doc: str = "references/remediation-android.md",
+    verification_hint: str = "Verify release manifest contains debuggable=false.",
+    resolution_status: str = "open",
+    files_modified: list[str] | None = None,
+    verified_at: str | None = None,
+    verification_evidence: str | None = None,
+) -> dict:
+    return {
+        "id": finding_id,
+        "title": title,
+        "severity": severity,
+        "confidence": confidence,
+        "platform": platform,
+        "layer": layer,
+        "masvs": masvs,
+        "maswe": maswe,
+        "mastg": ["MASTG-TEST-0250"] if mastg is None else mastg,
+        "cwe": cwe,
+        "rule_id": rule_id,
+        "source_tools": ["semgrep"] if source_tools is None else source_tools,
+        "location": {
+            "file": file_path,
+            "start_line": start_line,
+            "end_line": end_line,
+            "symbol": symbol,
+            "component": component,
+            "artifact": artifact,
+        },
+        "evidence": evidence,
+        "triage": {
+            "status": triage_status,
+            "rationale": triage_rationale,
+        },
+        "fixability": fixability,
+        "remediation": {
+            "summary": remediation_summary,
+            "reference_doc": reference_doc,
+            "verification_hint": verification_hint,
+        },
+        "resolution": {
+            "status": resolution_status,
+            "files_modified": [] if files_modified is None else files_modified,
+            "verified_at": verified_at,
+            "verification_evidence": verification_evidence,
+        },
+    }
+
+
+def _make_document(
+    findings: list[dict] | None = None,
+    *,
+    target: str = "/workspace/demo-mobile-app",
+    platforms: list[str] | None = None,
+    input_mode: str = "hybrid",
+    gaps: list[str] | None = None,
+) -> dict:
+    items = findings if findings is not None else [
+        _make_finding(
+            "BLT-0001",
+            title="Cleartext HTTP traffic allowed",
+            severity="critical",
+            masvs="MASVS-NETWORK-1",
+            maswe="MASWE-0026",
+            mastg=["MASTG-TEST-0235"],
+            cwe="CWE-319",
+            evidence='android:usesCleartextTraffic="true"',
+            triage_status="confirmed",
+            resolution_status="open",
+        ),
+        _make_finding(
+            "BLT-0002",
+            title="Backup enabled in release manifest",
+            severity="high",
+            masvs="MASVS-STORAGE-2",
+            maswe="MASWE-0006",
+            mastg=["MASTG-TEST-0203"],
+            cwe="CWE-530",
+            evidence='android:allowBackup="true"',
+            triage_status="confirmed",
+            resolution_status="verified_fixed",
+            files_modified=["app/src/main/AndroidManifest.xml"],
+            verified_at="2026-12-29T12:00:00Z",
+            verification_evidence="Manifest rescan passed and assembleDebug succeeded.",
+        ),
+        _make_finding(
+            "BLT-0003",
+            title="Legacy crypto dependency flagged",
+            severity="medium",
+            masvs="MASVS-CRYPTO-1",
+            maswe="MASWE-0010",
+            mastg=["MASTG-TEST-0211"],
+            cwe="CWE-327",
+            evidence="cipher = Cipher.getInstance(\"AES\")",
+            triage_status="confirmed",
+            resolution_status="escalated",
+        ),
+        _make_finding(
+            "BLT-0004",
+            title="Debug fixture token ignored",
+            severity="low",
+            masvs="MASVS-STORAGE-1",
+            maswe="MASWE-0004",
+            mastg=["MASTG-TEST-0209"],
+            cwe="CWE-798",
+            evidence="sample placeholder in test resource",
+            triage_status="false_positive",
+            triage_rationale="Test-only fixture not packaged in release builds.",
+            resolution_status="wont_fix",
+        ),
+    ]
+    by_sev = {"critical": 0, "high": 0, "medium": 0, "low": 0, "info": 0}
+    by_fix = {
+        "tier-1-auto": 0,
+        "tier-2-guided": 0,
+        "tier-3-human": 0,
+        "binary-only-advisory": 0,
+    }
+    fp_count = 0
+    vf_count = 0
+    esc_count = 0
+    for f in items:
+        if f["triage"]["status"] == "false_positive":
+            fp_count += 1
+            continue
+        if f["resolution"]["status"] == "verified_fixed":
+            vf_count += 1
+            continue
+        if f["resolution"]["status"] == "escalated":
+            esc_count += 1
+        by_sev[f["severity"]] += 1
+        by_fix[f["fixability"]] += 1
+    return {
+        "schema_version": "1.0.0",
+        "generated_at": "2026-12-29T12:30:00Z",
+        "target": target,
+        "platforms_detected": ["android", "ios"] if platforms is None else platforms,
+        "input_mode": input_mode,
+        "coverage": {
+            "mobsf_static": True,
+            "mobsf_dynamic": False,
+            "local_static_tools": ["semgrep", "gitleaks", "trivy"],
+            "local_dynamic_tools": ["adb"],
+            "gaps": ["iOS dynamic testing unavailable on headless runner"] if gaps is None else gaps,
+        },
+        "summary": {
+            "total_open": sum(by_sev.values()),
+            "by_severity": by_sev,
+            "by_fixability": by_fix,
+            "false_positives": fp_count,
+            "verified_fixed": vf_count,
+            "escalated": esc_count,
+        },
+        "findings": items,
+    }
+
+
+def _make_clean_narrative() -> dict:
+    return {
+        "executive_summary": (
+            "The mobile application passed static review with three confirmed findings "
+            "requiring action across network transport, backup settings, and cryptography. "
+            "Engineering verified one fix in the release manifest and escalated the "
+            "cryptography change for backend compatibility review. Release readiness "
+            "depends on closing the remaining critical cleartext traffic finding."
+        ),
+        "key_decisions": [
+            "Block release promotion until cleartext HTTP traffic is disabled across production domains.",
+            "Schedule the escalated cryptography update with the backend team before the next minor release.",
+        ],
+        "finding_notes": {
+            "BLT-0001": {
+                "what_is_wrong": "The release manifest permits unencrypted HTTP requests.",
+                "how_it_fails": "An attacker on the same Wi-Fi network can read or change traffic in transit.",
+                "how_to_fix": "Set usesCleartextTraffic to false and add a strict network security config.",
+                "how_to_verify": "Run the manifest check and confirm HTTP calls fail while HTTPS succeeds.",
+            },
+            "BLT-0002": {
+                "what_is_wrong": "Automatic cloud backup includes app private storage.",
+                "how_it_fails": "Extracted backup archives can expose local tokens and user settings.",
+                "how_to_fix": "Set allowBackup to false and define data_extraction_rules.xml.",
+                "how_to_verify": "Confirm the merged release manifest keeps allowBackup disabled.",
+            },
+        },
+    }
+
+
+def _verify_pdf_xref_and_structure(pdf_bytes: bytes) -> int:
+    """Validate PDF 1.4 header, EOF, exact xref byte offsets, and return page count."""
+    if not pdf_bytes.startswith(b"%PDF-1.4"):
+        raise AssertionError("PDF does not start with %PDF-1.4")
+    if b"%%EOF" not in pdf_bytes[-64:]:
+        raise AssertionError("PDF missing trailing %%EOF")
+    match = re.search(rb"startxref\s+(\d+)\s+%%EOF", pdf_bytes)
+    if not match:
+        raise AssertionError("PDF missing valid startxref/%%EOF block")
+    xref_offset = int(match.group(1))
+    if pdf_bytes[xref_offset : xref_offset + 4] != b"xref":
+        raise AssertionError(
+            f"startxref offset {xref_offset} points to {pdf_bytes[xref_offset:xref_offset+16]!r}, expected b'xref'"
+        )
+    xref_end = pdf_bytes.index(b"trailer", xref_offset)
+    xref_text = pdf_bytes[xref_offset:xref_end].decode("ascii")
+    lines = [line.strip() for line in xref_text.splitlines() if line.strip()]
+    header = lines[1].split()
+    first_obj = int(header[0])
+    count = int(header[1])
+    entries = lines[2:]
+    if len(entries) != count:
+        raise AssertionError(f"xref declared {count} entries, found {len(entries)}")
+    for idx, entry in enumerate(entries):
+        parts = entry.split()
+        offset = int(parts[0])
+        flag = parts[2]
+        obj_num = first_obj + idx
+        if flag == "n":
+            expected_prefix = f"{obj_num} 0 obj".encode("ascii")
+            actual = pdf_bytes[offset : offset + len(expected_prefix)]
+            if actual != expected_prefix:
+                raise AssertionError(
+                    f"xref object {obj_num} offset {offset} points to {actual!r}, expected {expected_prefix!r}"
+                )
+    pages = re.findall(rb"/Type\s*/Page\b(?!s)", pdf_bytes)
+    return len(pages)
+
+
+class TestGenerateReport(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.mod = _load_module()
+
+    def test_hostile_strings_escaped_and_csp_enforced(self) -> None:
+        payload_script = "<script>alert(1)</script>"
+        payload_img = "<img src=x onerror=fetch('http://evil')>"
+        payload_js = "javascript:alert(1)"
+        doc = _make_document(
+            [
+                _make_finding(
+                    "BLT-XSS1",
+                    title=f"Title {payload_script}",
+                    evidence=f"{payload_img} {payload_js}",
+                    triage_rationale=f"Rationale {payload_script} {payload_js}",
+                    remediation_summary=f"Fix {payload_img}",
+                    reference_doc=payload_js,
+                    verification_hint=payload_script,
+                    component=payload_img,
+                    file_path=f"src/{payload_script}.kt",
+                    symbol=payload_js,
+                    artifact=payload_img,
+                )
+            ],
+            target=f"/app/{payload_script}",
+            gaps=[f"Gap {payload_img} {payload_js}"],
+        )
+        branding = {
+            "client": f"Acme {payload_script}",
+            "app_name": f"BankApp {payload_img}",
+            "app_version": f"1.0 {payload_js}",
+            "assessor": f"Team {payload_script}",
+            "classification": f"Confidential {payload_img}",
+        }
+        narrative = {
+            "executive_summary": f"Summary {payload_script} {payload_img}",
+            "key_decisions": [f"Decision {payload_js}"],
+            "finding_notes": {
+                "BLT-XSS1": {
+                    "what_is_wrong": payload_script,
+                    "how_it_fails": payload_img,
+                    "how_to_fix": payload_js,
+                    "how_to_verify": payload_script,
+                }
+            },
+        }
+        html_out = self.mod.render_html_report(
+            doc, profile="full", branding=branding, narrative=narrative
+        )
+        self.assertIn(
+            'content="default-src \'none\'; style-src \'unsafe-inline\'; img-src data:;"',
+            html_out,
+        )
+        self.assertIn('http-equiv="Content-Security-Policy"', html_out)
+        self.assertNotIn("<script", html_out.lower())
+        self.assertNotIn("<img src=x", html_out.lower())
+        self.assertIn("&lt;script&gt;alert(1)&lt;/script&gt;", html_out)
+        self.assertIn("&lt;img src=x onerror=fetch(&#x27;http://evil&#x27;)&gt;", html_out)
+
+        class _SafetyParser(HTMLParser):
+            def __init__(self) -> None:
+                super().__init__()
+                self.tags: list[tuple[str, list[tuple[str, str | None]]]] = []
+
+            def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+                self.tags.append((tag.lower(), attrs))
+
+        parser = _SafetyParser()
+        parser.feed(html_out)
+        for tag, attrs in parser.tags:
+            self.assertNotEqual(tag, "script")
+            self.assertNotEqual(tag, "iframe")
+            self.assertNotEqual(tag, "object")
+            for attr_name, attr_val in attrs:
+                low_name = attr_name.lower()
+                val = (attr_val or "").strip().lower()
+                self.assertFalse(low_name.startswith("on"), f"Unexpected event handler {attr_name} on <{tag}>")
+                if low_name in ("src", "href", "xlink:href"):
+                    self.assertFalse(val.startswith(("http://", "https://", "javascript:")), f"Unsafe {attr_name}={val}")
+                    if low_name == "src":
+                        self.assertTrue(val.startswith("data:image/svg+xml;base64,"), f"Unexpected src={val}")
+
+        # Zero external src=/href= URLs and zero CSS external imports/urls
+        self.assertIsNone(re.search(r'\b(?:src|href)\s*=\s*["\']?\s*https?://', html_out, re.I))
+        self.assertIsNone(re.search(r'\bhref\s*=\s*["\']?\s*javascript:', html_out, re.I))
+        self.assertIsNone(re.search(r"@import\b", html_out, re.I))
+        self.assertIsNone(re.search(r"url\(\s*['\"]?https?://", html_out, re.I))
+
+    def test_pdf_redacts_raw_secrets(self) -> None:
+        raw_aws = "AKIAIOSFODNN7EXAMPLE"
+        raw_stripe = "sk_live_51H9xYzAbCdEfGhIjKlMnOp"
+        raw_jwt = "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.dozjgNryP4J3jVmNHl0w5N_XgL0n3I9PlFUP0THsR8U"
+        raw_xml = '<string name="api_key">super_secret_xml_token_999</string>'
+        doc = _make_document(
+            [
+                _make_finding(
+                    "BLT-SEC1",
+                    title=f"Hardcoded key {raw_aws}",
+                    evidence=f"aws={raw_aws} stripe={raw_stripe} jwt={raw_jwt} {raw_xml}",
+                    triage_rationale=f"Found live {raw_stripe}",
+                    remediation_summary=f"Rotate {raw_aws}",
+                    verification_evidence=f"Removed {raw_stripe}",
+                )
+            ]
+        )
+        narrative = {
+            "executive_summary": f"Exposed credential {raw_aws} requires rotation.",
+            "key_decisions": [f"Rotate {raw_stripe} immediately."],
+            "finding_notes": {
+                "BLT-SEC1": {
+                    "what_is_wrong": f"Key {raw_aws} committed to source.",
+                    "how_it_fails": f"Attackers can reuse {raw_stripe}.",
+                    "how_to_fix": "Move secrets to backend environment variables.",
+                    "how_to_verify": "Run secret scan and confirm zero matches.",
+                }
+            },
+        }
+        html_out = self.mod.render_html_report(doc, profile="full", narrative=narrative)
+        for secret in (raw_aws, raw_stripe, raw_jwt, "super_secret_xml_token_999"):
+            self.assertNotIn(secret, html_out)
+        self.assertIn("(sha256:", html_out)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            out_pdf = Path(tmp) / "redacted.pdf"
+            meta = self.mod.write_stdlib_pdf(doc, out_pdf, profile="full", narrative=narrative)
+            self.assertEqual(meta["engine_used"], "stdlib")
+            pdf_bytes = out_pdf.read_bytes()
+            for secret in (raw_aws, raw_stripe, raw_jwt, "super_secret_xml_token_999"):
+                self.assertNotIn(secret.encode("ascii"), pdf_bytes)
+            self.assertIn(b"(sha256:", pdf_bytes)
+
+    def test_lint_antislop_text_detects_and_passes(self) -> None:
+        sloppy = (
+            "🚀 Launch Summary\n"
+            "Great question! In today's rapidly evolving threat landscape — "
+            "this robust solution -- built for seamless security -- is TBD.\n"
+            "Lorem ipsum dolor sit amet. [INSERT CLIENT NAME].\n"
+            "I hope this helps!"
+        )
+        violations = self.mod.lint_antislop_text(sloppy)
+        codes = {v["code"] for v in violations}
+        self.assertIn("em_dash", codes)
+        self.assertIn("spaced_double_hyphen", codes)
+        self.assertIn("buzzword", codes)
+        self.assertIn("emoji_heading", codes)
+        self.assertIn("chatbot_phrase", codes)
+        self.assertIn("placeholder", codes)
+
+        matched_text = " ".join(v["match"].lower() for v in violations)
+        self.assertIn("rapidly evolving", matched_text)
+        self.assertIn("threat landscape", matched_text)
+        self.assertIn("seamless", matched_text)
+        self.assertIn("robust", matched_text)
+        self.assertIn("tbd", matched_text)
+
+        clean_narrative = _make_clean_narrative()
+        all_clean_chunks = [clean_narrative["executive_summary"]] + clean_narrative["key_decisions"]
+        for note in clean_narrative["finding_notes"].values():
+            all_clean_chunks.extend(note.values())
+        self.assertEqual(self.mod.lint_antislop_text("\n".join(all_clean_chunks)), [])
+
+    def test_strict_copy_raises_and_cli_exits_nonzero(self) -> None:
+        doc = _make_document()
+        bad_narrative = {
+            "executive_summary": "In today's rapidly evolving threat landscape — this is seamless and TBD.",
+            "key_decisions": [],
+            "finding_notes": {},
+        }
+        with tempfile.TemporaryDirectory() as tmp:
+            findings_path = Path(tmp) / "findings.json"
+            narrative_path = Path(tmp) / "narrative.json"
+            out_pdf = Path(tmp) / "out.pdf"
+            findings_path.write_text(json.dumps(doc), encoding="utf-8")
+            narrative_path.write_text(json.dumps(bad_narrative), encoding="utf-8")
+
+            with self.assertRaises(ValueError):
+                self.mod.generate_pdf_report(
+                    findings_path=findings_path,
+                    out_pdf=out_pdf,
+                    narrative_path=narrative_path,
+                    engine="stdlib",
+                    strict_copy=True,
+                )
+
+            proc = subprocess.run(
+                [
+                    sys.executable,
+                    str(SCRIPT_PATH),
+                    "--findings",
+                    str(findings_path),
+                    "--narrative",
+                    str(narrative_path),
+                    "--out",
+                    str(out_pdf),
+                    "--engine",
+                    "stdlib",
+                    "--strict-copy",
+                ],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertNotEqual(proc.returncode, 0)
+            self.assertIn("antislop", (proc.stderr + proc.stdout).lower())
+
+    def test_compute_risk_posture_measures_open_resolved_and_masvs(self) -> None:
+        doc = _make_document()
+        posture = self.mod.compute_risk_posture(doc)
+        self.assertEqual(posture["open_counts"]["critical"], 1)
+        self.assertEqual(posture["open_counts"]["high"], 0)
+        self.assertEqual(posture["open_counts"]["medium"], 1)
+        self.assertEqual(posture["open_counts"]["low"], 0)
+        self.assertEqual(posture["open_counts"]["total"], 2)
+        self.assertEqual(posture["resolved_counts"]["verified_fixed"], 1)
+        self.assertEqual(posture["resolved_counts"]["escalated"], 1)
+        self.assertEqual(posture["resolved_counts"]["false_positive"], 1)
+        self.assertEqual(posture["score"], 70)
+        self.assertEqual(posture["grade"], "C")
+        expected_cats = {
+            "MASVS-STORAGE",
+            "MASVS-CRYPTO",
+            "MASVS-AUTH",
+            "MASVS-NETWORK",
+            "MASVS-PLATFORM",
+            "MASVS-CODE",
+            "MASVS-RESILIENCE",
+            "MASVS-PRIVACY",
+        }
+        self.assertEqual(set(posture["masvs_posture"].keys()), expected_cats)
+        self.assertEqual(posture["masvs_posture"]["MASVS-NETWORK"]["status"], "fail")
+        self.assertEqual(posture["masvs_posture"]["MASVS-CRYPTO"]["status"], "warn")
+        self.assertEqual(posture["masvs_posture"]["MASVS-STORAGE"]["verified_fixed"], 1)
+        self.assertEqual(posture["masvs_posture"]["MASVS-STORAGE"]["false_positive"], 1)
+        self.assertEqual(posture["masvs_posture"]["MASVS-AUTH"]["open"], 0)
+
+        # Clean document scores 100 / A
+        clean_doc = _make_document([])
+        clean_posture = self.mod.compute_risk_posture(clean_doc)
+        self.assertEqual(clean_posture["score"], 100)
+        self.assertEqual(clean_posture["grade"], "A")
+
+    def test_all_three_profiles_with_and_without_narrative(self) -> None:
+        doc = _make_document()
+        narrative = _make_clean_narrative()
+        logo_svg = LOGO_PATH.read_text(encoding="utf-8")
+
+        for profile in ("full", "executive", "compliance"):
+            for use_narrative in (False, True):
+                with self.subTest(profile=profile, narrative=use_narrative):
+                    html_out = self.mod.render_html_report(
+                        doc,
+                        profile=profile,
+                        branding={
+                            "client": "Northwind Mobile",
+                            "app_name": "Wallet",
+                            "app_version": "4.2.0",
+                            "assessor": "Bullet QA",
+                            "classification": "Internal",
+                        },
+                        narrative=narrative if use_narrative else None,
+                        logo_svg=logo_svg,
+                    )
+                    self.assertIn("data:image/svg+xml;base64,", html_out)
+                    self.assertIn("Bullet", html_out)
+                    self.assertIn("Northwind Mobile", html_out)
+                    self.assertIn("<svg", html_out)
+                    for cat in (
+                        "MASVS-STORAGE",
+                        "MASVS-CRYPTO",
+                        "MASVS-AUTH",
+                        "MASVS-NETWORK",
+                        "MASVS-PLATFORM",
+                        "MASVS-CODE",
+                        "MASVS-RESILIENCE",
+                        "MASVS-PRIVACY",
+                    ):
+                        self.assertIn(cat, html_out)
+                    # Remediation delta shown because verified_fixed == 1
+                    self.assertIn("Remediation Progress", html_out)
+                    self.assertIn("Verified Fixed", html_out)
+                    if profile == "full":
+                        self.assertIn("Detailed Technical Findings", html_out)
+                        self.assertIn("Appendix A: Dismissed", html_out)
+                        self.assertIn("Appendix B: Methodology", html_out)
+                    elif profile == "executive":
+                        self.assertIn("Executive", html_out)
+                    elif profile == "compliance":
+                        self.assertIn("Compliance Matrix", html_out)
+                        self.assertIn("MASWE-0026", html_out)
+                    if use_narrative and profile in ("full", "executive"):
+                        self.assertIn("Block release promotion", html_out)
+                    if use_narrative and profile == "full":
+                        self.assertIn("An attacker on the same Wi-Fi network", html_out)
+
+    def test_stdlib_pdf_valid_multipage_with_xref_and_eof(self) -> None:
+        many_findings = [
+            _make_finding(
+                f"BLT-{idx:04d}",
+                title=f"Security issue #{idx} affecting mobile storage and networking",
+                severity=("critical", "high", "medium", "low", "info")[idx % 5],
+                evidence=f"line_{idx} = 'sample evidence string (with parens) \\ backslash' " * 3,
+                remediation_summary=(
+                    "Replace the insecure configuration with a hardened alternative, "
+                    "add regression tests, and confirm the release bundle passes verification."
+                ),
+                resolution_status="verified_fixed" if idx % 6 == 0 else "open",
+            )
+            for idx in range(1, 20)
+        ]
+        doc = _make_document(many_findings)
+        with tempfile.TemporaryDirectory() as tmp:
+            out_pdf = Path(tmp) / "multipage.pdf"
+            result = self.mod.write_stdlib_pdf(
+                doc,
+                out_pdf,
+                profile="full",
+                branding={"client": "Test Corp", "app_name": "Demo", "app_version": "1.0"},
+                narrative=_make_clean_narrative(),
+            )
+            pdf_bytes = out_pdf.read_bytes()
+            page_count = _verify_pdf_xref_and_structure(pdf_bytes)
+            self.assertGreaterEqual(page_count, 2)
+            self.assertEqual(result["page_count"], page_count)
+            self.assertEqual(result["engine_used"], "stdlib")
+            self.assertEqual(result["bytes"], len(pdf_bytes))
+            self.assertIn(f"Page 1 of {page_count}".encode("ascii"), pdf_bytes)
+            self.assertIn(f"Page {page_count} of {page_count}".encode("ascii"), pdf_bytes)
+
+    def test_detect_pdf_engine_and_auto_fallback(self) -> None:
+        with mock.patch.object(self.mod, "_weasyprint_available", return_value=False):
+            with mock.patch.object(self.mod.shutil, "which", return_value=None):
+                with mock.patch.object(
+                    Path,
+                    "exists",
+                    autospec=True,
+                    side_effect=lambda p: str(p)
+                    == "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
+                ):
+                    info = self.mod.detect_pdf_engine("auto")
+                    self.assertEqual(info["engine"], "chromium")
+                    self.assertTrue(info["available"])
+                    self.assertIn("Google Chrome", info["executable"])
+
+        with mock.patch.object(self.mod, "_weasyprint_available", return_value=False):
+            with mock.patch.object(self.mod.shutil, "which", return_value=None):
+                with mock.patch.object(Path, "exists", return_value=False):
+                    info = self.mod.detect_pdf_engine("auto")
+                    self.assertEqual(info["engine"], "stdlib")
+                    self.assertTrue(info["available"])
+
+        # Auto fallback when detected browser fails to render
+        doc = _make_document()
+        with tempfile.TemporaryDirectory() as tmp:
+            findings_path = Path(tmp) / "findings.json"
+            out_pdf = Path(tmp) / "fallback.pdf"
+            findings_path.write_text(json.dumps(doc), encoding="utf-8")
+            with mock.patch.object(
+                self.mod,
+                "detect_pdf_engine",
+                return_value={
+                    "engine": "chromium",
+                    "executable": "/fake/chrome",
+                    "available": True,
+                    "reason": "mocked",
+                },
+            ):
+                with mock.patch.object(
+                    self.mod,
+                    "_render_with_chromium",
+                    side_effect=RuntimeError("sandbox blocked"),
+                ):
+                    res = self.mod.generate_pdf_report(
+                        findings_path=findings_path,
+                        out_pdf=out_pdf,
+                        engine="auto",
+                    )
+            self.assertEqual(res["engine_used"], "stdlib")
+            self.assertTrue(res["warnings"])
+            self.assertGreaterEqual(res["page_count"], 1)
+            self.assertTrue(out_pdf.read_bytes().startswith(b"%PDF-1.4"))
+
+    def test_live_headless_engine_when_available(self) -> None:
+        info = self.mod.detect_pdf_engine("auto")
+        if info["engine"] not in ("weasyprint", "chromium", "wkhtmltopdf"):
+            self.skipTest("No external PDF engine (weasyprint/chromium/wkhtmltopdf) installed")
+
+        doc = _make_document()
+        with tempfile.TemporaryDirectory() as tmp:
+            findings_path = Path(tmp) / "findings.json"
+            out_pdf = Path(tmp) / "live.pdf"
+            findings_path.write_text(json.dumps(doc), encoding="utf-8")
+            try:
+                res = self.mod.generate_pdf_report(
+                    findings_path=findings_path,
+                    out_pdf=out_pdf,
+                    profile="full",
+                    narrative_path=None,
+                    engine=info["engine"],
+                )
+            except RuntimeError as exc:
+                self.skipTest(f"External engine {info['engine']} blocked in current environment: {exc}")
+            pdf_bytes = out_pdf.read_bytes()
+            self.assertTrue(pdf_bytes.startswith(b"%PDF-"))
+            self.assertGreater(len(pdf_bytes), 10240)
+            self.assertGreaterEqual(res["page_count"], 1)
+            self.assertEqual(res["engine_used"], info["engine"])
+
+    def test_cli_help_and_html_output(self) -> None:
+        help_proc = subprocess.run(
+            [sys.executable, str(SCRIPT_PATH), "--help"],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(help_proc.returncode, 0)
+        for flag in ("--findings", "--out", "--profile", "--narrative", "--html", "--engine", "--strict-copy"):
+            self.assertIn(flag, help_proc.stdout)
+
+        doc = _make_document()
+        with tempfile.TemporaryDirectory() as tmp:
+            findings_path = Path(tmp) / "findings.json"
+            narrative_path = Path(tmp) / "narrative.json"
+            out_pdf = Path(tmp) / "report.pdf"
+            findings_path.write_text(json.dumps(doc), encoding="utf-8")
+            narrative_path.write_text(json.dumps(_make_clean_narrative()), encoding="utf-8")
+            proc = subprocess.run(
+                [
+                    sys.executable,
+                    str(SCRIPT_PATH),
+                    "--findings",
+                    str(findings_path),
+                    "--out",
+                    str(out_pdf),
+                    "--profile",
+                    "full",
+                    "--narrative",
+                    str(narrative_path),
+                    "--client",
+                    "Acme Corp",
+                    "--app-name",
+                    "PayMobile",
+                    "--app-version",
+                    "2.1.0",
+                    "--assessor",
+                    "Bullet AppSec",
+                    "--classification",
+                    "Confidential",
+                    "--html",
+                    "--engine",
+                    "stdlib",
+                    "--strict-copy",
+                ],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(proc.returncode, 0, msg=proc.stderr)
+            summary = json.loads(proc.stdout)
+            self.assertEqual(summary["engine_used"], "stdlib")
+            self.assertGreaterEqual(summary["page_count"], 1)
+            self.assertTrue(out_pdf.exists())
+            html_path = out_pdf.with_suffix(".html")
+            self.assertTrue(html_path.exists())
+            html_text = html_path.read_text(encoding="utf-8")
+            self.assertIn("Acme Corp", html_text)
+            self.assertIn("PayMobile", html_text)
+
+    def test_standalone_no_cross_skill_imports(self) -> None:
+        source = SCRIPT_PATH.read_text(encoding="utf-8")
+        tree = ast.parse(source)
+        forbidden = {"mobsf_client", "normalize_findings", "binary_inspect", "dynamic_probe", "preflight", "verify_fix"}
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Import):
+                for alias in node.names:
+                    self.assertNotIn(alias.name.split(".")[0], forbidden)
+            elif isinstance(node, ast.ImportFrom) and node.module:
+                self.assertNotIn(node.module.split(".")[0], forbidden)
+        self.assertNotIn("../..", source)
+
+
+if __name__ == "__main__":
+    unittest.main()

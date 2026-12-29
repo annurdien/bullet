@@ -1,0 +1,2593 @@
+#!/usr/bin/env python3
+"""Hardened PDF report generator and antislop copy linter for Bullet."""
+
+from __future__ import annotations
+
+import argparse
+import base64
+from dataclasses import dataclass
+import hashlib
+import html
+import json
+from pathlib import Path
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import textwrap
+from typing import Any, Optional, Sequence
+import xml.etree.ElementTree as ET
+
+VALID_PROFILES = ("full", "executive", "compliance")
+VALID_ENGINES = ("auto", "weasyprint", "chromium", "wkhtmltopdf", "stdlib")
+SEVERITY_ORDER = ("critical", "high", "medium", "low", "info")
+SEVERITY_WEIGHTS = {
+    "critical": 25,
+    "high": 12,
+    "medium": 5,
+    "low": 2,
+    "info": 0,
+}
+
+# Deliberate 3-color core palette (#0F172A slate, #FFFFFF/#F8FAFC paper, #C2410C copper)
+# plus restrained WCAG AA (>=4.5:1) semantic severity markers.
+PALETTE = {
+    "slate": "#0F172A",
+    "slate_mid": "#1E293B",
+    "ink": "#1E293B",
+    "muted": "#475569",
+    "border": "#CBD5E1",
+    "border_soft": "#E2E8F0",
+    "paper": "#FFFFFF",
+    "tint": "#F8FAFC",
+    "accent": "#C2410C",
+    "accent_tint": "#FFF7ED",
+    "pass": "#166534",
+    "pass_tint": "#F0FDF4",
+}
+
+SEVERITY_COLORS = {
+    "critical": ("#991B1B", "#FEF2F2", "#FECACA"),
+    "high": ("#C2410C", "#FFF7ED", "#FED7AA"),
+    "medium": ("#92400E", "#FFFBEB", "#FDE68A"),
+    "low": ("#1E40AF", "#EFF6FF", "#BFDBFE"),
+    "info": ("#334155", "#F1F5F9", "#CBD5E1"),
+}
+
+SEVERITY_RGB = {
+    "critical": (0.600, 0.106, 0.106),
+    "high": (0.761, 0.255, 0.047),
+    "medium": (0.573, 0.251, 0.055),
+    "low": (0.118, 0.251, 0.686),
+    "info": (0.200, 0.255, 0.333),
+    "pass": (0.086, 0.396, 0.204),
+    "slate": (0.059, 0.090, 0.165),
+    "muted": (0.278, 0.333, 0.412),
+    "accent": (0.761, 0.255, 0.047),
+    "tint": (0.973, 0.980, 0.988),
+    "border": (0.796, 0.835, 0.882),
+    "white": (1.0, 1.0, 1.0),
+    "dark_ink": (0.118, 0.161, 0.231),
+}
+
+MASVS_CATEGORIES = (
+    ("MASVS-STORAGE", "Storage"),
+    ("MASVS-CRYPTO", "Cryptography"),
+    ("MASVS-AUTH", "Authentication"),
+    ("MASVS-NETWORK", "Network"),
+    ("MASVS-PLATFORM", "Platform"),
+    ("MASVS-CODE", "Code Quality"),
+    ("MASVS-RESILIENCE", "Resilience"),
+    ("MASVS-PRIVACY", "Privacy"),
+)
+
+RESOLUTION_LABELS = {
+    "open": "Open",
+    "patched_unverified_toolchain": "Patched (Unverified Toolchain)",
+    "patched_awaiting_dynamic_retest": "Patched (Awaiting Dynamic Retest)",
+    "verified_fixed": "Verified Fixed",
+    "verification_failed": "Verification Failed",
+    "escalated": "Escalated",
+    "wont_fix": "Won't Fix",
+}
+
+FIXABILITY_LABELS = {
+    "tier-1-auto": "Tier 1: Auto",
+    "tier-2-guided": "Tier 2: Guided",
+    "tier-3-human": "Tier 3: Human",
+    "binary-only-advisory": "Binary Advisory",
+}
+
+CSP_POLICY = "default-src 'none'; style-src 'unsafe-inline'; img-src data:;"
+
+CHROMIUM_BINARIES = (
+    "google-chrome",
+    "chromium",
+    "chromium-browser",
+    "msedge",
+    "brave-browser",
+)
+
+MACOS_CHROMIUM_PATHS = (
+    "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
+    "/Applications/Chromium.app/Contents/MacOS/Chromium",
+    "/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge",
+    "/Applications/Brave Browser.app/Contents/MacOS/Brave Browser",
+)
+
+DEFAULT_LOGO_PATH = Path(__file__).resolve().parents[1] / "assets" / "bullet-logo.svg"
+
+# --- Secret redaction (standalone mirror of Bullet redaction contract) ---
+
+_REDACTED_TAIL_RE = re.compile(r"^\s*\(sha256:[0-9a-f]{12}\)")
+_REDACTED_VALUE_RE = re.compile(r"^(?:.{1,6}\.\.\..{1,6}|<redacted>|\[redacted\])$")
+_SHA256_MARKER_RE = re.compile(r"\(sha256:[0-9a-f]{12}\)")
+_XML_SECRET_RE = re.compile(
+    r"""(?is)(<string\b[^>]*\bname\s*=\s*["'][^"']*(?:password|passwd|client_?secret|secret|api_?key|auth_?token|access_?token|refresh_?token|token)[^"']*["'][^>]*>)([^<]+)(</string>)"""
+)
+_PEM_RE = re.compile(
+    r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----.*?-----END [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----",
+    re.DOTALL,
+)
+_PREFIX_SECRET_RES = (
+    re.compile(r"\b(?:AKIA|ASIA)[0-9A-Z]{16}\b"),
+    re.compile(r"\bAIza[0-9A-Za-z_-]{35}\b"),
+    re.compile(r"\bgh[po]_[A-Za-z0-9]{20,}\b"),
+    re.compile(r"\bgithub_pat_[A-Za-z0-9_]{20,}\b"),
+    re.compile(r"\bsk_(?:live|test)_[A-Za-z0-9_-]{12,}\b"),
+    re.compile(r"\beyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{4,}\b"),
+)
+_BEARER_RE = re.compile(r"\b(Bearer\s+)([A-Za-z0-9._~+/=-]{8,})")
+_KV_SECRET_RE = re.compile(
+    r"""(?i)\b(password|passwd|client[_-]?secret|secret|api[_-]?key|apikey|access[_-]?token|auth[_-]?token|private[_-]?key|x-api-key|token)\b(["']?\s*[:=]\s*)(["']?)([^\s"',;}\]\)<>&]{4,})"""
+)
+_IGNORED_KV_VALUES = frozenset({"true", "false", "null", "none", "undefined", "redacted"})
+
+# --- Antislop copy linter rules ---
+
+_BUZZWORD_RE = re.compile(
+    r"(?i)\b(?:"
+    r"delve\w*|seamless\w*|robust\w*|holistic\w*|"
+    r"cutting[- ]edge|next[- ]generation|revolutionary|"
+    r"game[- ]changer|testament|tapestry|"
+    r"rapidly evolving|threat landscape|peace of mind|"
+    r"at its core|let['\u2019]?s dive in|in conclusion"
+    r")\b"
+)
+_CHATBOT_RE = re.compile(
+    r"(?i)(?:"
+    r"\bgreat question\b|"
+    r"\bcertainly!|"
+    r"\babsolutely!|"
+    r"\bi hope this helps\b|"
+    r"\blet me know if\b|"
+    r"\bi['\u2019]d be happy to help\b|"
+    r"\bwould you like me to\b|"
+    r"\byou['\u2019]re welcome\b"
+    r")"
+)
+_PLACEHOLDER_RE = re.compile(
+    r"(?i)(?:\bTBD\b|\blorem ipsum\b|\[INSERT[^\]]*\])"
+)
+_EMOJI_CHAR_CLASS = r"[\U0001F300-\U0001FAFF\U00002600-\U000027BF\U00002B50]"
+_EMOJI_HEADING_RE = re.compile(
+    rf"^(?:\s*#{{1,6}}\s*|\s*<h[1-6][^>]*>\s*|\s*){_EMOJI_CHAR_CLASS}"
+)
+_MD_HEADING_EMOJI_RE = re.compile(rf"^\s*#{{1,6}}\s+.*{_EMOJI_CHAR_CLASS}")
+_HTML_HEADING_EMOJI_RE = re.compile(rf"(?is)<h[1-6][^>]*>[^<]*{_EMOJI_CHAR_CLASS}")
+_SPACED_DOUBLE_HYPHEN_RE = re.compile(r"(?<!-) -- (?!-)")
+
+_DISALLOWED_SVG_RE = re.compile(
+    r"(?is)<script\b|<foreignObject\b|\bon[a-z]+\s*=|javascript:|data:text/html|"
+    r"""(?:xlink:)?href\s*=\s*["']?\s*https?:|url\(\s*['"]?\s*https?:"""
+)
+
+
+def _mask_secret(secret: str) -> str:
+    """Mask a secret value as prefix...suffix (sha256:<first12>)."""
+    cleaned = secret.strip()
+    digest = hashlib.sha256(cleaned.encode("utf-8", errors="replace")).hexdigest()[:12]
+    if cleaned.startswith("-----BEGIN "):
+        return f"-----BEGIN...KEY----- (sha256:{digest})"
+    if len(cleaned) <= 6:
+        return f"[redacted] (sha256:{digest})"
+    if len(cleaned) <= 10:
+        return f"{cleaned[:2]}...{cleaned[-2:]} (sha256:{digest})"
+    return f"{cleaned[:4]}...{cleaned[-4:]} (sha256:{digest})"
+
+
+def _is_already_redacted(text: str, end_pos: int, candidate: str) -> bool:
+    if _REDACTED_TAIL_RE.match(text[end_pos:]):
+        return True
+    if _REDACTED_VALUE_RE.match(candidate) and "(sha256:" in text[end_pos : end_pos + 24]:
+        return True
+    return False
+
+
+def redact_secrets(text: str) -> str:
+    """Redact credentials, tokens, JWTs, PEM blocks, XML secret entries, and KV secrets."""
+    if not text:
+        return ""
+    result = _PEM_RE.sub(lambda m: _mask_secret(m.group(0)), str(text))
+
+    for pattern in _PREFIX_SECRET_RES:
+        def _replace_prefix(match: re.Match[str]) -> str:
+            val = match.group(0)
+            if _is_already_redacted(match.string, match.end(), val):
+                return val
+            return _mask_secret(val)
+
+        result = pattern.sub(_replace_prefix, result)
+
+    def _replace_bearer(match: re.Match[str]) -> str:
+        prefix, val = match.group(1), match.group(2)
+        if _is_already_redacted(match.string, match.end(), val):
+            return match.group(0)
+        return f"{prefix}{_mask_secret(val)}"
+
+    result = _BEARER_RE.sub(_replace_bearer, result)
+
+    def _replace_kv(match: re.Match[str]) -> str:
+        key, sep, quote, val = match.group(1), match.group(2), match.group(3), match.group(4)
+        if _is_already_redacted(match.string, match.end(), val):
+            return match.group(0)
+        if val.lower() in _IGNORED_KV_VALUES:
+            return match.group(0)
+        if val.startswith("${") or val.startswith("$"):
+            return match.group(0)
+        return f"{key}{sep}{quote}{_mask_secret(val)}"
+
+    result = _KV_SECRET_RE.sub(_replace_kv, result)
+    result = _redact_xml_secrets(result)
+    return result
+
+
+def _redact_xml_secrets(text: str) -> str:
+    if not text or "<string" not in text.lower():
+        return text
+
+    def _replace_xml_secret(match: re.Match[str]) -> str:
+        open_tag, raw_val, close_tag = match.group(1), match.group(2), match.group(3)
+        stripped = raw_val.strip()
+        if not stripped or stripped.lower() in _IGNORED_KV_VALUES:
+            return match.group(0)
+        if _SHA256_MARKER_RE.search(stripped):
+            return match.group(0)
+        return f"{open_tag}{_mask_secret(stripped)}{close_tag}"
+
+    return _XML_SECRET_RE.sub(_replace_xml_secret, text)
+
+
+def _redact_finding(finding: dict[str, Any]) -> dict[str, Any]:
+    loc = dict(finding.get("location") or {})
+    for key in ("file", "symbol", "component", "artifact"):
+        if loc.get(key) is not None:
+            loc[key] = redact_secrets(str(loc[key]))
+    triage = dict(finding.get("triage") or {})
+    triage["rationale"] = redact_secrets(str(triage.get("rationale") or ""))
+    remediation = dict(finding.get("remediation") or {})
+    for key in ("summary", "reference_doc", "verification_hint"):
+        remediation[key] = redact_secrets(str(remediation.get(key) or ""))
+    resolution = dict(finding.get("resolution") or {})
+    resolution["files_modified"] = [
+        redact_secrets(str(p)) for p in (resolution.get("files_modified") or [])
+    ]
+    if resolution.get("verification_evidence") is not None:
+        resolution["verification_evidence"] = redact_secrets(str(resolution["verification_evidence"]))
+
+    copied = dict(finding)
+    copied["title"] = redact_secrets(str(copied.get("title") or ""))
+    copied["evidence"] = redact_secrets(str(copied.get("evidence") or ""))
+    copied["masvs"] = redact_secrets(str(copied.get("masvs") or ""))
+    copied["maswe"] = redact_secrets(str(copied.get("maswe") or ""))
+    copied["cwe"] = redact_secrets(str(copied.get("cwe") or ""))
+    copied["rule_id"] = redact_secrets(str(copied.get("rule_id") or ""))
+    copied["mastg"] = [redact_secrets(str(m)) for m in (copied.get("mastg") or [])]
+    copied["source_tools"] = [redact_secrets(str(t)) for t in (copied.get("source_tools") or [])]
+    copied["location"] = loc
+    copied["triage"] = triage
+    copied["remediation"] = remediation
+    copied["resolution"] = resolution
+    return copied
+
+
+def _redact_document(document: dict[str, Any]) -> dict[str, Any]:
+    doc = dict(document)
+    doc["target"] = redact_secrets(str(doc.get("target") or ""))
+    coverage = dict(doc.get("coverage") or {})
+    coverage["local_static_tools"] = [
+        redact_secrets(str(t)) for t in (coverage.get("local_static_tools") or [])
+    ]
+    coverage["local_dynamic_tools"] = [
+        redact_secrets(str(t)) for t in (coverage.get("local_dynamic_tools") or [])
+    ]
+    coverage["gaps"] = [redact_secrets(str(g)) for g in (coverage.get("gaps") or [])]
+    doc["coverage"] = coverage
+    doc["findings"] = [_redact_finding(f) for f in (doc.get("findings") or [])]
+    return doc
+
+
+def _redact_branding(branding: Optional[dict[str, Any]], doc: dict[str, Any]) -> dict[str, str]:
+    raw = branding or {}
+    target_name = Path(str(doc.get("target") or "Mobile Application")).name or "Mobile Application"
+    return {
+        "client": redact_secrets(str(raw.get("client") or "").strip()) or "Unspecified Client",
+        "app_name": redact_secrets(str(raw.get("app_name") or "").strip()) or target_name,
+        "app_version": redact_secrets(str(raw.get("app_version") or "").strip()) or "Not specified",
+        "assessor": redact_secrets(str(raw.get("assessor") or "").strip()) or "Bullet Security Assessment",
+        "classification": redact_secrets(str(raw.get("classification") or "").strip()) or "Confidential",
+    }
+
+
+def _redact_narrative(narrative: Optional[dict[str, Any]]) -> dict[str, Any]:
+    if not narrative:
+        return {"executive_summary": [], "key_decisions": [], "finding_notes": {}}
+    raw_exec = narrative.get("executive_summary")
+    if isinstance(raw_exec, list):
+        exec_paragraphs = [redact_secrets(str(p).strip()) for p in raw_exec if str(p).strip()]
+    elif isinstance(raw_exec, str) and raw_exec.strip():
+        exec_paragraphs = [
+            redact_secrets(p.strip())
+            for p in re.split(r"\n\s*\n", raw_exec.strip())
+            if p.strip()
+        ]
+    else:
+        exec_paragraphs = []
+
+    raw_decisions = narrative.get("key_decisions") or []
+    key_decisions = [redact_secrets(str(item).strip()) for item in raw_decisions if str(item).strip()]
+
+    raw_notes = narrative.get("finding_notes") or {}
+    finding_notes: dict[str, dict[str, str]] = {}
+    if isinstance(raw_notes, dict):
+        for fid, note in raw_notes.items():
+            if isinstance(note, dict):
+                finding_notes[str(fid)] = {
+                    "what_is_wrong": redact_secrets(str(note.get("what_is_wrong") or "").strip()),
+                    "how_it_fails": redact_secrets(str(note.get("how_it_fails") or "").strip()),
+                    "how_to_fix": redact_secrets(str(note.get("how_to_fix") or "").strip()),
+                    "how_to_verify": redact_secrets(str(note.get("how_to_verify") or "").strip()),
+                }
+            elif isinstance(note, str) and note.strip():
+                finding_notes[str(fid)] = {
+                    "what_is_wrong": redact_secrets(note.strip()),
+                    "how_it_fails": "",
+                    "how_to_fix": "",
+                    "how_to_verify": "",
+                }
+    return {
+        "executive_summary": exec_paragraphs,
+        "key_decisions": key_decisions,
+        "finding_notes": finding_notes,
+    }
+
+
+# --- Antislop Copy Linter ---
+
+def lint_antislop_text(text: str) -> list[dict[str, Any]]:
+    """Scan prose for AI-slop tells, em dashes, emoji headings, chatbot phrasing, and placeholders."""
+    if not text:
+        return []
+    violations: list[dict[str, Any]] = []
+    in_code_fence = False
+
+    for line_no, line in enumerate(text.splitlines(), start=1):
+        stripped = line.strip()
+        if stripped.startswith("```"):
+            in_code_fence = not in_code_fence
+            continue
+        if in_code_fence:
+            continue
+
+        if "\u2014" in line:
+            violations.append(
+                {
+                    "rule": "R-02",
+                    "code": "em_dash",
+                    "match": "\u2014",
+                    "line": line_no,
+                    "message": "Em dash found; replace with comma, period, colon, or parentheses.",
+                }
+            )
+        for m in _SPACED_DOUBLE_HYPHEN_RE.finditer(line):
+            violations.append(
+                {
+                    "rule": "R-02",
+                    "code": "spaced_double_hyphen",
+                    "match": m.group(0),
+                    "line": line_no,
+                    "message": "Spaced double hyphen used as dash; rewrite punctuation.",
+                }
+            )
+        for m in _BUZZWORD_RE.finditer(line):
+            violations.append(
+                {
+                    "rule": "R-16",
+                    "code": "buzzword",
+                    "match": m.group(0),
+                    "line": line_no,
+                    "message": f"Banned AI buzzword or cliche: '{m.group(0)}'.",
+                }
+            )
+        if (
+            _EMOJI_HEADING_RE.search(line)
+            or _MD_HEADING_EMOJI_RE.search(line)
+            or _HTML_HEADING_EMOJI_RE.search(line)
+        ):
+            violations.append(
+                {
+                    "rule": "R-36",
+                    "code": "emoji_heading",
+                    "match": stripped[:40],
+                    "line": line_no,
+                    "message": "Decorative emoji found in heading or line start.",
+                }
+            )
+        for m in _CHATBOT_RE.finditer(line):
+            violations.append(
+                {
+                    "rule": "R-02",
+                    "code": "chatbot_phrase",
+                    "match": m.group(0),
+                    "line": line_no,
+                    "message": f"Chatbot opener or closer found: '{m.group(0)}'.",
+                }
+            )
+        for m in _PLACEHOLDER_RE.finditer(line):
+            violations.append(
+                {
+                    "rule": "R-38",
+                    "code": "placeholder",
+                    "match": m.group(0),
+                    "line": line_no,
+                    "message": f"Unreplaced placeholder found: '{m.group(0)}'.",
+                }
+            )
+    return violations
+
+
+def _lint_report_copy(
+    narrative: dict[str, Any],
+    branding: dict[str, str],
+) -> list[dict[str, Any]]:
+    chunks: list[tuple[str, str]] = []
+    for idx, para in enumerate(narrative.get("executive_summary") or []):
+        chunks.append((f"executive_summary[{idx}]", para))
+    for idx, dec in enumerate(narrative.get("key_decisions") or []):
+        chunks.append((f"key_decisions[{idx}]", dec))
+    for fid, note in (narrative.get("finding_notes") or {}).items():
+        for field, val in note.items():
+            if val:
+                chunks.append((f"finding_notes.{fid}.{field}", val))
+    for field, val in branding.items():
+        if val:
+            chunks.append((f"branding.{field}", val))
+
+    all_violations: list[dict[str, Any]] = []
+    for source, text in chunks:
+        for item in lint_antislop_text(text):
+            enriched = dict(item)
+            enriched["source"] = source
+            all_violations.append(enriched)
+    return all_violations
+
+
+# --- Posture & Metrics ---
+
+def _masvs_category(masvs_id: str) -> Optional[str]:
+    upper = str(masvs_id or "").upper().strip()
+    for code, _label in MASVS_CATEGORIES:
+        if upper == code or upper.startswith(code + "-"):
+            return code
+    return None
+
+
+def compute_risk_posture(document: dict[str, Any]) -> dict[str, Any]:
+    """Compute risk score (0-100), grade (A-F), open/resolved counts, and 8-category MASVS posture."""
+    open_counts = {sev: 0 for sev in SEVERITY_ORDER}
+    resolved_counts = {
+        "verified_fixed": 0,
+        "escalated": 0,
+        "patched_unverified_toolchain": 0,
+        "patched_awaiting_dynamic_retest": 0,
+        "verification_failed": 0,
+        "wont_fix": 0,
+        "false_positive": 0,
+    }
+    sev_rank = {sev: idx for idx, sev in enumerate(SEVERITY_ORDER)}
+
+    masvs_posture: dict[str, dict[str, Any]] = {
+        code: {
+            "category": code,
+            "label": label,
+            "open": 0,
+            "verified_fixed": 0,
+            "false_positive": 0,
+            "highest_severity": "none",
+            "status": "pass",
+            "controls": [],
+        }
+        for code, label in MASVS_CATEGORIES
+    }
+    masvs_controls: dict[str, set[str]] = {code: set() for code, _ in MASVS_CATEGORIES}
+
+    for finding in document.get("findings") or []:
+        triage_status = str((finding.get("triage") or {}).get("status") or "untriaged")
+        res_status = str((finding.get("resolution") or {}).get("status") or "open")
+        severity = str(finding.get("severity") or "info").lower()
+        if severity not in open_counts:
+            severity = "info"
+        masvs_id = str(finding.get("masvs") or "").strip()
+        cat = _masvs_category(masvs_id)
+        if cat and masvs_id:
+            masvs_controls[cat].add(masvs_id)
+
+        if triage_status == "false_positive":
+            resolved_counts["false_positive"] += 1
+            if cat:
+                masvs_posture[cat]["false_positive"] += 1
+            continue
+
+        if res_status == "verified_fixed":
+            resolved_counts["verified_fixed"] += 1
+            if cat:
+                masvs_posture[cat]["verified_fixed"] += 1
+            continue
+
+        if res_status == "wont_fix":
+            resolved_counts["wont_fix"] += 1
+            continue
+
+        if res_status in resolved_counts:
+            resolved_counts[res_status] += 1
+
+        open_counts[severity] += 1
+        if cat:
+            entry = masvs_posture[cat]
+            entry["open"] += 1
+            current = entry["highest_severity"]
+            if current == "none" or sev_rank[severity] < sev_rank[current]:
+                entry["highest_severity"] = severity
+
+    for code, _label in MASVS_CATEGORIES:
+        entry = masvs_posture[code]
+        entry["controls"] = sorted(masvs_controls[code])
+        highest = entry["highest_severity"]
+        if highest in ("critical", "high"):
+            entry["status"] = "fail"
+        elif highest in ("medium", "low"):
+            entry["status"] = "warn"
+        elif highest == "info":
+            entry["status"] = "info"
+        else:
+            entry["status"] = "pass"
+
+    penalty = sum(open_counts[sev] * SEVERITY_WEIGHTS[sev] for sev in SEVERITY_ORDER)
+    score = max(0, min(100, 100 - penalty))
+
+    if score >= 90 and open_counts["critical"] == 0:
+        grade = "A"
+    elif score >= 80 and open_counts["critical"] == 0:
+        grade = "B"
+    elif score >= 65:
+        grade = "C"
+    elif score >= 45:
+        grade = "D"
+    else:
+        grade = "F"
+
+    open_counts["total"] = sum(open_counts[sev] for sev in SEVERITY_ORDER)
+    return {
+        "score": score,
+        "grade": grade,
+        "open_counts": open_counts,
+        "resolved_counts": resolved_counts,
+        "masvs_posture": masvs_posture,
+    }
+
+
+def _has_remediation_activity(posture: dict[str, Any]) -> bool:
+    rc = posture["resolved_counts"]
+    return any(
+        rc.get(key, 0) > 0
+        for key in (
+            "verified_fixed",
+            "escalated",
+            "patched_unverified_toolchain",
+            "patched_awaiting_dynamic_retest",
+            "verification_failed",
+        )
+    )
+
+
+def _format_location(loc: dict[str, Any]) -> str:
+    parts: list[str] = []
+    if loc.get("file"):
+        path_str = str(loc["file"])
+        start = loc.get("start_line")
+        end = loc.get("end_line")
+        if start is not None and end is not None and end != start:
+            path_str = f"{path_str}:{start}-{end}"
+        elif start is not None:
+            path_str = f"{path_str}:{start}"
+        parts.append(path_str)
+    if loc.get("artifact"):
+        parts.append(f"artifact={loc['artifact']}")
+    if loc.get("component"):
+        parts.append(f"component={loc['component']}")
+    if loc.get("symbol"):
+        parts.append(f"symbol={loc['symbol']}")
+    return " | ".join(parts) if parts else "Not specified"
+
+
+def _default_executive_summary(
+    doc: dict[str, Any],
+    posture: dict[str, Any],
+    branding: dict[str, str],
+) -> tuple[list[str], list[str]]:
+    oc = posture["open_counts"]
+    rc = posture["resolved_counts"]
+    platforms = ", ".join(doc.get("platforms_detected") or []) or "unspecified platform"
+    mode = str(doc.get("input_mode") or "source")
+
+    if oc["total"] == 0:
+        first = (
+            f"Bullet completed a {mode} security assessment of {branding['app_name']} "
+            f"({platforms}) with zero open confirmed or untriaged findings recorded. "
+            f"The measured posture score is {posture['score']}/100 (Grade {posture['grade']})."
+        )
+    else:
+        first = (
+            f"Bullet completed a {mode} security assessment of {branding['app_name']} "
+            f"({platforms}) and recorded {oc['total']} open finding(s): "
+            f"{oc['critical']} critical, {oc['high']} high, {oc['medium']} medium, "
+            f"{oc['low']} low, and {oc['info']} informational. "
+            f"The measured posture score is {posture['score']}/100 (Grade {posture['grade']})."
+        )
+
+    paragraphs = [first]
+    if rc["verified_fixed"] or rc["escalated"] or rc["false_positive"]:
+        paragraphs.append(
+            f"Remediation tracking shows {rc['verified_fixed']} finding(s) verified fixed, "
+            f"{rc['escalated']} escalated for manual engineering or backend action, and "
+            f"{rc['false_positive']} dismissed as false positive(s) with recorded rationale."
+        )
+    gaps = (doc.get("coverage") or {}).get("gaps") or []
+    if gaps:
+        paragraphs.append(
+            f"Assessment coverage includes {len(gaps)} documented gap(s) listed in the scope table. "
+            f"Findings reflect the automated and manual checks actually executed in this run."
+        )
+
+    decisions: list[str] = []
+    if oc["critical"] > 0:
+        decisions.append(
+            f"Resolve {oc['critical']} open critical finding(s) before promoting this build to production."
+        )
+    if oc["high"] > 0:
+        decisions.append(
+            f"Assign owners and target dates for {oc['high']} open high-severity finding(s)."
+        )
+    if rc["escalated"] > 0:
+        decisions.append(
+            f"Coordinate remediation for {rc['escalated']} escalated finding(s) requiring architectural or credential rotation steps."
+        )
+    if gaps:
+        decisions.append(
+            "Schedule follow-up testing to close the recorded coverage gaps before formal sign-off."
+        )
+    if not decisions:
+        decisions.append("Retain this report as the baseline and re-run Bullet prior to the next major release.")
+    return paragraphs, decisions
+
+
+def _default_finding_notes(finding: dict[str, Any]) -> dict[str, str]:
+    triage = finding.get("triage") or {}
+    rem = finding.get("remediation") or {}
+    res = finding.get("resolution") or {}
+    sev = str(finding.get("severity") or "info")
+    layer = str(finding.get("layer") or "source")
+    return {
+        "what_is_wrong": str(finding.get("title") or "Security issue reported."),
+        "how_it_fails": (
+            str(triage.get("rationale") or "").strip()
+            or f"This {sev}-severity issue in the {layer} layer weakens control {finding.get('masvs', 'OWASP MASVS')}."
+        ),
+        "how_to_fix": (
+            str(rem.get("summary") or "").strip()
+            or "Apply the platform hardening control described in the mapped MASVS reference."
+        ),
+        "how_to_verify": (
+            str(res.get("verification_evidence") or "").strip()
+            or str(rem.get("verification_hint") or "").strip()
+            or "Re-run the relevant check and platform test suite after applying the fix."
+        ),
+    }
+
+
+def _sorted_active_findings(document: dict[str, Any]) -> list[dict[str, Any]]:
+    rank = {sev: idx for idx, sev in enumerate(SEVERITY_ORDER)}
+    active = [
+        f
+        for f in (document.get("findings") or [])
+        if str((f.get("triage") or {}).get("status") or "") != "false_positive"
+    ]
+    return sorted(
+        active,
+        key=lambda f: (
+            rank.get(str(f.get("severity") or "info").lower(), 99),
+            0 if str((f.get("resolution") or {}).get("status") or "open") != "verified_fixed" else 1,
+            str(f.get("id") or ""),
+        ),
+    )
+
+
+def _dismissed_findings(document: dict[str, Any]) -> list[dict[str, Any]]:
+    return sorted(
+        [
+            f
+            for f in (document.get("findings") or [])
+            if str((f.get("triage") or {}).get("status") or "") == "false_positive"
+        ],
+        key=lambda f: str(f.get("id") or ""),
+    )
+
+
+# --- SVG Asset & Chart Generators ---
+
+def _esc(value: Any) -> str:
+    return html.escape(str(value if value is not None else ""), quote=True)
+
+
+def _encode_logo_data_uri(logo_svg: Optional[str]) -> Optional[str]:
+    svg_text = logo_svg
+    if svg_text is None and DEFAULT_LOGO_PATH.exists():
+        svg_text = DEFAULT_LOGO_PATH.read_text(encoding="utf-8")
+    if not svg_text or not svg_text.strip():
+        return None
+    if _DISALLOWED_SVG_RE.search(svg_text):
+        return None
+    try:
+        root = ET.fromstring(svg_text)
+    except ET.ParseError:
+        return None
+    if not root.tag.lower().endswith("svg"):
+        return None
+    encoded = base64.b64encode(svg_text.encode("utf-8")).decode("ascii")
+    return f"data:image/svg+xml;base64,{encoded}"
+
+
+def _render_severity_chart_svg(open_counts: dict[str, int]) -> str:
+    max_count = max([open_counts.get(s, 0) for s in SEVERITY_ORDER] + [1])
+    bar_max_w = 270
+    label_x = 86
+    rows: list[str] = []
+    for idx, sev in enumerate(SEVERITY_ORDER):
+        y = 32 + idx * 30
+        count = int(open_counts.get(sev, 0))
+        color = SEVERITY_COLORS[sev][0]
+        width = 0 if count == 0 else max(8, int(round((count / max_count) * bar_max_w)))
+        rows.append(
+            f'<text x="76" y="{y + 14}" text-anchor="end" font-size="11" font-weight="600" '
+            f'fill="#1E293B">{_esc(sev.title())}</text>'
+            f'<rect x="{label_x}" y="{y}" width="{bar_max_w}" height="18" rx="3" fill="#E2E8F0"/>'
+            + (
+                f'<rect x="{label_x}" y="{y}" width="{width}" height="18" rx="3" fill="{color}"/>'
+                if width > 0
+                else ""
+            )
+            + f'<text x="{label_x + bar_max_w + 10}" y="{y + 14}" font-size="11" font-weight="700" '
+            f'fill="#0F172A">{count}</text>'
+        )
+    return (
+        '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 400 190" role="img" '
+        'aria-label="Open findings severity distribution chart" class="inline-chart">'
+        '<title>Open Findings by Severity</title>'
+        '<desc>Horizontal bar chart of measured open findings grouped by severity level.</desc>'
+        '<text x="10" y="18" font-size="12" font-weight="700" fill="#0F172A">'
+        'Open Findings by Severity</text>'
+        + "".join(rows)
+        + "</svg>"
+    )
+
+
+def _render_masvs_heatmap_svg(masvs_posture: dict[str, dict[str, Any]]) -> str:
+    status_style = {
+        "fail": ("#FEF2F2", "#991B1B", "Action Required"),
+        "warn": ("#FFFBEB", "#92400E", "Review"),
+        "info": ("#F1F5F9", "#334155", "Info Only"),
+        "pass": ("#F0FDF4", "#166534", "No Open Findings"),
+    }
+    cells: list[str] = []
+    cell_w = 166
+    cell_h = 66
+    gap_x = 12
+    gap_y = 12
+    for idx, (code, label) in enumerate(MASVS_CATEGORIES):
+        col = idx % 4
+        row = idx // 4
+        x = 8 + col * (cell_w + gap_x)
+        y = 30 + row * (cell_h + gap_y)
+        entry = masvs_posture[code]
+        bg, fg, status_text = status_style[entry["status"]]
+        open_n = entry["open"]
+        fixed_n = entry["verified_fixed"]
+        detail = f"Open: {open_n} | Fixed: {fixed_n}"
+        cells.append(
+            f'<g>'
+            f'<rect x="{x}" y="{y}" width="{cell_w}" height="{cell_h}" rx="5" '
+            f'fill="{bg}" stroke="{fg}" stroke-width="1.2"/>'
+            f'<rect x="{x}" y="{y}" width="{cell_w}" height="6" rx="2" fill="{fg}"/>'
+            f'<text x="{x + 10}" y="{y + 24}" font-size="10.5" font-weight="700" fill="#0F172A">{_esc(code)}</text>'
+            f'<text x="{x + 10}" y="{y + 39}" font-size="10" fill="#334155">{_esc(label)}</text>'
+            f'<text x="{x + 10}" y="{y + 55}" font-size="9.5" font-weight="600" fill="{fg}">'
+            f'{_esc(status_text)} ({_esc(detail)})</text>'
+            f'</g>'
+        )
+    return (
+        '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 716 184" role="img" '
+        'aria-label="OWASP MASVS v2.1.0 8-category compliance heatmap" class="inline-chart">'
+        '<title>OWASP MASVS v2.1.0 Category Posture</title>'
+        '<desc>Eight-category heatmap showing open and verified fixed findings per MASVS domain.</desc>'
+        '<text x="8" y="18" font-size="12" font-weight="700" fill="#0F172A">'
+        'OWASP MASVS v2.1.0 Category Posture</text>'
+        + "".join(cells)
+        + "</svg>"
+    )
+
+
+# --- HTML Renderer ---
+
+_REPORT_CSS = """
+@page {
+  size: A4;
+  margin: 15mm 13mm 16mm 13mm;
+  @top-left { content: "BULLET MOBILE SECURITY REPORT"; font-size: 7.5pt; color: #475569; letter-spacing: 0.06em; }
+  @top-right { content: "OWASP MASVS v2.1.0"; font-size: 7.5pt; color: #475569; }
+  @bottom-left { content: "Generated from verified findings data"; font-size: 7.5pt; color: #475569; }
+  @bottom-right { content: "Page " counter(page) " of " counter(pages); font-size: 7.5pt; color: #475569; }
+}
+@page :first {
+  margin-top: 10mm;
+  @top-left { content: none; }
+  @top-right { content: none; }
+}
+* { box-sizing: border-box; }
+body {
+  margin: 0;
+  font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
+  color: #1E293B;
+  background: #FFFFFF;
+  font-size: 9.5pt;
+  line-height: 1.48;
+}
+h1, h2, h3, h4 { color: #0F172A; margin: 0; font-weight: 700; }
+h2 {
+  font-size: 13pt;
+  border-bottom: 2px solid #0F172A;
+  padding-bottom: 4px;
+  margin: 18px 0 10px 0;
+}
+h3 { font-size: 10.5pt; margin: 12px 0 6px 0; }
+p { margin: 0 0 8px 0; }
+ul { margin: 0 0 10px 18px; padding: 0; }
+li { margin-bottom: 4px; }
+.cover {
+  min-height: 240mm;
+  display: flex;
+  flex-direction: column;
+  justify-content: space-between;
+  page-break-after: always;
+  break-after: page;
+}
+.cover-banner {
+  background: #0F172A;
+  color: #FFFFFF;
+  padding: 28px 26px 24px 26px;
+  border-radius: 8px;
+  border-bottom: 5px solid #C2410C;
+}
+.brand-logo { display: block; width: 230px; height: auto; margin-bottom: 20px; }
+.brand-wordmark {
+  font-size: 26pt;
+  font-weight: 800;
+  letter-spacing: 0.14em;
+  color: #FFFFFF;
+  margin-bottom: 14px;
+}
+.classification-pill {
+  display: inline-block;
+  background: #C2410C;
+  color: #FFFFFF;
+  font-size: 7.8pt;
+  font-weight: 700;
+  padding: 3px 9px;
+  border-radius: 3px;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+  margin-bottom: 12px;
+}
+.cover-title {
+  color: #FFFFFF;
+  font-size: 24pt;
+  line-height: 1.18;
+  margin-bottom: 8px;
+}
+.cover-subtitle {
+  color: #E2E8F0;
+  font-size: 11pt;
+  margin: 0;
+}
+.meta-grid {
+  width: 100%;
+  border-collapse: collapse;
+  margin-top: 24px;
+  border: 1px solid #CBD5E1;
+}
+.meta-grid th, .meta-grid td {
+  text-align: left;
+  padding: 9px 12px;
+  border: 1px solid #E2E8F0;
+  font-size: 9.2pt;
+  vertical-align: top;
+}
+.meta-grid th {
+  width: 24%;
+  background: #F8FAFC;
+  color: #0F172A;
+  font-weight: 700;
+}
+.cover-footer {
+  border-top: 1px solid #CBD5E1;
+  padding-top: 12px;
+  color: #475569;
+  font-size: 8.5pt;
+  display: flex;
+  justify-content: space-between;
+}
+.score-strip {
+  display: table;
+  width: 100%;
+  border-collapse: separate;
+  border-spacing: 8px 0;
+  margin: 10px -8px 14px -8px;
+  break-inside: avoid;
+}
+.score-card {
+  display: table-cell;
+  vertical-align: top;
+  background: #F8FAFC;
+  border: 1px solid #CBD5E1;
+  border-radius: 6px;
+  padding: 10px 12px;
+}
+.score-card-primary {
+  background: #0F172A;
+  color: #FFFFFF;
+  border-color: #0F172A;
+  width: 26%;
+}
+.score-label {
+  font-size: 7.8pt;
+  font-weight: 700;
+  text-transform: uppercase;
+  letter-spacing: 0.05em;
+  color: #475569;
+}
+.score-card-primary .score-label { color: #E2E8F0; }
+.score-value { font-size: 20pt; font-weight: 800; color: #0F172A; line-height: 1.15; margin-top: 2px; }
+.score-card-primary .score-value { color: #FFFFFF; }
+.score-sub { font-size: 8.2pt; color: #475569; margin-top: 2px; }
+.score-card-primary .score-sub { color: #FED7AA; }
+.sev-row { margin-top: 6px; }
+.sev-chip {
+  display: inline-block;
+  font-size: 7.6pt;
+  font-weight: 700;
+  padding: 2px 6px;
+  border-radius: 3px;
+  margin: 0 4px 3px 0;
+  color: #FFFFFF;
+}
+.chart-panel {
+  border: 1px solid #CBD5E1;
+  background: #F8FAFC;
+  border-radius: 6px;
+  padding: 10px 12px;
+  margin: 10px 0 14px 0;
+  break-inside: avoid;
+  page-break-inside: avoid;
+}
+.inline-chart { display: block; width: 100%; height: auto; }
+.data-table {
+  width: 100%;
+  border-collapse: collapse;
+  margin: 8px 0 14px 0;
+  font-size: 8.4pt;
+}
+.data-table th {
+  background: #0F172A;
+  color: #FFFFFF;
+  text-align: left;
+  padding: 6px 8px;
+  font-weight: 700;
+  border: 1px solid #0F172A;
+}
+.data-table td {
+  padding: 6px 8px;
+  border: 1px solid #CBD5E1;
+  vertical-align: top;
+  word-break: break-word;
+}
+.data-table tbody tr:nth-child(even) td { background: #F8FAFC; }
+.data-table tr { break-inside: avoid; page-break-inside: avoid; }
+.badge {
+  display: inline-block;
+  font-size: 7.4pt;
+  font-weight: 700;
+  padding: 2px 6px;
+  border-radius: 3px;
+  color: #FFFFFF;
+  vertical-align: middle;
+}
+.pill {
+  display: inline-block;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  font-size: 7.4pt;
+  background: #F1F5F9;
+  color: #0F172A;
+  border: 1px solid #CBD5E1;
+  border-radius: 3px;
+  padding: 1px 5px;
+  margin: 0 4px 3px 0;
+}
+.status-fixed { background: #166534; color: #FFFFFF; }
+.status-escalated { background: #92400E; color: #FFFFFF; }
+.status-open { background: #334155; color: #FFFFFF; }
+.status-failed { background: #991B1B; color: #FFFFFF; }
+.status-pending { background: #1E40AF; color: #FFFFFF; }
+.finding-card {
+  border: 1px solid #CBD5E1;
+  border-radius: 6px;
+  margin: 10px 0 12px 0;
+  overflow: hidden;
+  break-inside: avoid;
+  page-break-inside: avoid;
+}
+.finding-head {
+  padding: 8px 12px;
+  background: #F8FAFC;
+  border-bottom: 1px solid #CBD5E1;
+}
+.finding-title-line { font-size: 10pt; font-weight: 700; color: #0F172A; margin-top: 4px; }
+.finding-body { padding: 9px 12px; }
+.finding-meta { font-size: 8pt; color: #334155; margin-bottom: 6px; }
+.notes-grid {
+  width: 100%;
+  border-collapse: collapse;
+  margin: 6px 0 8px 0;
+  font-size: 8.5pt;
+}
+.notes-grid th {
+  width: 19%;
+  text-align: left;
+  padding: 4px 6px;
+  color: #0F172A;
+  font-weight: 700;
+  vertical-align: top;
+  background: #F8FAFC;
+  border: 1px solid #E2E8F0;
+}
+.notes-grid td {
+  padding: 4px 8px;
+  vertical-align: top;
+  border: 1px solid #E2E8F0;
+}
+pre.evidence {
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  font-size: 7.7pt;
+  line-height: 1.4;
+  background: #0F172A;
+  color: #F8FAFC;
+  padding: 8px 10px;
+  border-radius: 4px;
+  white-space: pre-wrap;
+  word-break: break-all;
+  margin: 6px 0 0 0;
+}
+.proof-box {
+  background: #F0FDF4;
+  border: 1px solid #BBF7D0;
+  color: #14532D;
+  padding: 6px 9px;
+  border-radius: 4px;
+  font-size: 8.1pt;
+  margin-top: 6px;
+}
+.note-box {
+  background: #F8FAFC;
+  border: 1px solid #CBD5E1;
+  padding: 8px 10px;
+  border-radius: 4px;
+  font-size: 8.6pt;
+  color: #334155;
+  margin: 8px 0;
+}
+code {
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  font-size: 8pt;
+  background: #F1F5F9;
+  color: #0F172A;
+  padding: 1px 4px;
+  border-radius: 3px;
+}
+.section-block { margin-bottom: 14px; }
+"""
+
+
+def _status_badge_html(status: str) -> str:
+    label = RESOLUTION_LABELS.get(status, status.replace("_", " ").title())
+    css = "status-open"
+    if status == "verified_fixed":
+        css = "status-fixed"
+    elif status == "escalated":
+        css = "status-escalated"
+    elif status == "verification_failed":
+        css = "status-failed"
+    elif status in ("patched_unverified_toolchain", "patched_awaiting_dynamic_retest"):
+        css = "status-pending"
+    return f'<span class="badge {css}">{_esc(label)}</span>'
+
+
+def _severity_badge_html(severity: str) -> str:
+    sev = severity.lower() if severity.lower() in SEVERITY_COLORS else "info"
+    bg = SEVERITY_COLORS[sev][0]
+    return f'<span class="badge" style="background:{bg}">{_esc(sev.upper())}</span>'
+
+
+def _render_cover_html(
+    doc: dict[str, Any],
+    profile: str,
+    branding: dict[str, str],
+    logo_uri: Optional[str],
+) -> str:
+    titles = {
+        "full": ("Mobile Security Assessment Report", "Technical findings, OWASP MASVS v2.1.0 posture, and remediation verification"),
+        "executive": ("Executive Security Brief", "Risk scorecard, business priorities, and remediation progress"),
+        "compliance": ("OWASP MASVS v2.1.0 Compliance Matrix", "Control-by-control assessment mapping across MASWE v1.0.0 and MASTG v2.0.0"),
+    }
+    title, subtitle = titles[profile]
+    logo_html = (
+        f'<img class="brand-logo" src="{logo_uri}" alt="Bullet logo" width="230" height="58">'
+        if logo_uri
+        else '<div class="brand-wordmark">BULLET</div>'
+    )
+    platforms = ", ".join(doc.get("platforms_detected") or []) or "Not detected"
+    generated_at = str(doc.get("generated_at") or "Not specified")
+    return (
+        '<section class="cover">'
+        '<div>'
+        '<div class="cover-banner">'
+        f"{logo_html}"
+        f'<div class="classification-pill">{_esc(branding["classification"])}</div>'
+        f'<h1 class="cover-title">{_esc(title)}</h1>'
+        f'<p class="cover-subtitle">{_esc(subtitle)}</p>'
+        '</div>'
+        '<table class="meta-grid">'
+        f'<tr><th>Client</th><td>{_esc(branding["client"])}</td><th>Application</th><td>{_esc(branding["app_name"])}</td></tr>'
+        f'<tr><th>App Version</th><td>{_esc(branding["app_version"])}</td><th>Assessor</th><td>{_esc(branding["assessor"])}</td></tr>'
+        f'<tr><th>Assessment Date</th><td>{_esc(generated_at)}</td><th>Profile</th><td>{_esc(profile.title())}</td></tr>'
+        f'<tr><th>Platforms</th><td>{_esc(platforms)}</td><th>Input Mode</th><td>{_esc(doc.get("input_mode") or "source")}</td></tr>'
+        f'<tr><th>Target</th><td colspan="3"><code>{_esc(doc.get("target") or "Not specified")}</code></td></tr>'
+        '</table>'
+        '</div>'
+        '<div class="cover-footer">'
+        '<span>Aligned with OWASP MASVS v2.1.0, MASWE v1.0.0, and MASTG v2.0.0</span>'
+        f'<span>{_esc(branding["classification"])} | Schema v{_esc(doc.get("schema_version") or "1.0.0")}</span>'
+        '</div>'
+        '</section>'
+    )
+
+
+def _render_executive_section_html(
+    doc: dict[str, Any],
+    posture: dict[str, Any],
+    branding: dict[str, str],
+    narrative: dict[str, Any],
+) -> str:
+    oc = posture["open_counts"]
+    rc = posture["resolved_counts"]
+    exec_paras = narrative.get("executive_summary") or []
+    decisions = narrative.get("key_decisions") or []
+    if not exec_paras:
+        exec_paras, default_decisions = _default_executive_summary(doc, posture, branding)
+        if not decisions:
+            decisions = default_decisions
+
+    sev_chips = "".join(
+        f'<span class="sev-chip" style="background:{SEVERITY_COLORS[s][0]}">'
+        f'{_esc(s.upper())}: {oc[s]}</span>'
+        for s in SEVERITY_ORDER
+    )
+    decisions_html = (
+        "<h3>Priority Decisions</h3><ul>"
+        + "".join(f"<li>{_esc(item)}</li>" for item in decisions)
+        + "</ul>"
+        if decisions
+        else ""
+    )
+    para_html = "".join(f"<p>{_esc(p)}</p>" for p in exec_paras)
+    return (
+        '<section class="section-block">'
+        '<h2>Executive Summary and Risk Scorecard</h2>'
+        '<div class="score-strip">'
+        '<div class="score-card score-card-primary">'
+        '<div class="score-label">Security Posture</div>'
+        f'<div class="score-value">{posture["score"]}/100</div>'
+        f'<div class="score-sub">Grade {_esc(posture["grade"])} (measured open findings)</div>'
+        '</div>'
+        '<div class="score-card">'
+        '<div class="score-label">Open Findings</div>'
+        f'<div class="score-value">{oc["total"]}</div>'
+        f'<div class="sev-row">{sev_chips}</div>'
+        '</div>'
+        '<div class="score-card">'
+        '<div class="score-label">Remediation Status</div>'
+        f'<div class="score-value">{rc["verified_fixed"]}</div>'
+        f'<div class="score-sub">Verified fixed | {rc["escalated"]} escalated | {rc["false_positive"]} dismissed</div>'
+        '</div>'
+        '</div>'
+        f"{para_html}"
+        f"{decisions_html}"
+        '<div class="chart-panel">'
+        f"{_render_severity_chart_svg(oc)}"
+        '</div>'
+        '<div class="chart-panel">'
+        f"{_render_masvs_heatmap_svg(posture['masvs_posture'])}"
+        '</div>'
+        '</section>'
+    )
+
+
+def _render_remediation_section_html(
+    doc: dict[str, Any],
+    posture: dict[str, Any],
+) -> str:
+    if not _has_remediation_activity(posture):
+        return ""
+    rc = posture["resolved_counts"]
+    tracked_statuses = {
+        "verified_fixed",
+        "escalated",
+        "patched_unverified_toolchain",
+        "patched_awaiting_dynamic_retest",
+        "verification_failed",
+    }
+    rows_data = [
+        f
+        for f in (doc.get("findings") or [])
+        if str((f.get("triage") or {}).get("status") or "") != "false_positive"
+        and str((f.get("resolution") or {}).get("status") or "") in tracked_statuses
+    ]
+    rows_html = []
+    for f in rows_data:
+        res = f.get("resolution") or {}
+        files = ", ".join(res.get("files_modified") or []) or "None recorded"
+        verified_at = str(res.get("verified_at") or "Not verified")
+        rows_html.append(
+            "<tr>"
+            f'<td><code>{_esc(f.get("id"))}</code></td>'
+            f'<td>{_esc(f.get("title"))}</td>'
+            f'<td>{_severity_badge_html(str(f.get("severity") or "info"))}</td>'
+            f'<td>{_status_badge_html(str(res.get("status") or "open"))}</td>'
+            f'<td>{_esc(files)}</td>'
+            f'<td>{_esc(verified_at)}</td>'
+            "</tr>"
+        )
+    initial_triaged = posture["open_counts"]["total"] + rc["verified_fixed"] + rc["wont_fix"]
+    table_html = (
+        '<table class="data-table">'
+        '<thead><tr><th>ID</th><th>Finding</th><th>Severity</th><th>Status</th><th>Files Modified</th><th>Verified At</th></tr></thead>'
+        f'<tbody>{"".join(rows_html)}</tbody></table>'
+        if rows_html
+        else ""
+    )
+    return (
+        '<section class="section-block">'
+        '<h2>Remediation Progress Summary</h2>'
+        f'<p>Before-and-after remediation delta: {initial_triaged} active triaged finding(s) tracked, '
+        f'{rc["verified_fixed"]} verified fixed, {rc["escalated"]} escalated, '
+        f'{rc["patched_unverified_toolchain"]} awaiting local toolchain verification, '
+        f'{rc["patched_awaiting_dynamic_retest"]} awaiting dynamic retest, '
+        f'{rc["verification_failed"]} failed verification, and {posture["open_counts"]["total"]} remaining open.</p>'
+        f"{table_html}"
+        '</section>'
+    )
+
+
+def _render_coverage_section_html(doc: dict[str, Any]) -> str:
+    cov = doc.get("coverage") or {}
+    mobsf_static = str(cov.get("mobsf_static"))
+    mobsf_dynamic = str(cov.get("mobsf_dynamic"))
+    local_static = ", ".join(cov.get("local_static_tools") or []) or "None"
+    local_dynamic = ", ".join(cov.get("local_dynamic_tools") or []) or "None"
+    gaps = cov.get("gaps") or []
+    gaps_html = (
+        "<ul>" + "".join(f"<li>{_esc(g)}</li>" for g in gaps) + "</ul>"
+        if gaps
+        else "None recorded."
+    )
+    return (
+        '<section class="section-block">'
+        '<h2>Assessment Scope and Coverage Gaps</h2>'
+        '<table class="data-table">'
+        '<thead><tr><th>Capability</th><th>Status or Tools Used</th></tr></thead>'
+        '<tbody>'
+        f'<tr><td>MobSF Static Analysis</td><td>{_esc(mobsf_static)}</td></tr>'
+        f'<tr><td>MobSF Dynamic Analysis</td><td>{_esc(mobsf_dynamic)}</td></tr>'
+        f'<tr><td>Local Static Tools</td><td>{_esc(local_static)}</td></tr>'
+        f'<tr><td>Local Dynamic Tools</td><td>{_esc(local_dynamic)}</td></tr>'
+        f'<tr><td>Recorded Coverage Gaps</td><td>{gaps_html}</td></tr>'
+        '</tbody></table>'
+        '</section>'
+    )
+
+
+def _render_executive_highlights_html(doc: dict[str, Any]) -> str:
+    open_findings = [
+        f
+        for f in _sorted_active_findings(doc)
+        if str((f.get("resolution") or {}).get("status") or "open") not in ("verified_fixed", "wont_fix")
+    ]
+    priority = [f for f in open_findings if str(f.get("severity") or "").lower() in ("critical", "high")]
+    if not priority:
+        priority = open_findings[:5]
+    if not priority:
+        return (
+            '<section class="section-block">'
+            '<h2>Priority Risk Highlights</h2>'
+            '<div class="note-box">Zero open findings remain after triage and remediation checks.</div>'
+            '</section>'
+        )
+    rows = []
+    for f in priority:
+        res_status = str((f.get("resolution") or {}).get("status") or "open")
+        fix_label = FIXABILITY_LABELS.get(str(f.get("fixability") or ""), str(f.get("fixability") or ""))
+        rows.append(
+            "<tr>"
+            f'<td><code>{_esc(f.get("id"))}</code></td>'
+            f'<td>{_severity_badge_html(str(f.get("severity") or "info"))}</td>'
+            f'<td>{_esc(f.get("title"))}</td>'
+            f'<td><code>{_esc(f.get("masvs"))}</code></td>'
+            f'<td>{_esc(fix_label)}</td>'
+            f'<td>{_status_badge_html(res_status)}</td>'
+            "</tr>"
+        )
+    return (
+        '<section class="section-block">'
+        '<h2>Priority Risk Highlights</h2>'
+        '<table class="data-table">'
+        '<thead><tr><th>ID</th><th>Severity</th><th>Issue</th><th>MASVS</th><th>Remediation Tier</th><th>Status</th></tr></thead>'
+        f'<tbody>{"".join(rows)}</tbody></table>'
+        '</section>'
+    )
+
+
+def _render_compliance_matrix_html(
+    doc: dict[str, Any],
+    posture: dict[str, Any],
+    include_chart: bool,
+) -> str:
+    chart_html = (
+        f'<div class="chart-panel">{_render_masvs_heatmap_svg(posture["masvs_posture"])}</div>'
+        if include_chart
+        else ""
+    )
+    summary_rows = []
+    for code, label in MASVS_CATEGORIES:
+        entry = posture["masvs_posture"][code]
+        controls = ", ".join(entry["controls"]) or "No findings mapped"
+        status_label = {
+            "fail": "Action Required",
+            "warn": "Review",
+            "info": "Info Only",
+            "pass": "No Open Findings",
+        }[entry["status"]]
+        summary_rows.append(
+            "<tr>"
+            f'<td><code>{_esc(code)}</code></td>'
+            f'<td>{_esc(label)}</td>'
+            f'<td>{_esc(status_label)}</td>'
+            f'<td>{entry["open"]}</td>'
+            f'<td>{entry["verified_fixed"]}</td>'
+            f'<td>{entry["false_positive"]}</td>'
+            f'<td>{_esc(controls)}</td>'
+            "</tr>"
+        )
+
+    mapping_rows = []
+    for f in _sorted_active_findings(doc):
+        mastg = ", ".join(f.get("mastg") or []) or "-"
+        mapping_rows.append(
+            "<tr>"
+            f'<td><code>{_esc(f.get("masvs"))}</code></td>'
+            f'<td><code>{_esc(f.get("maswe") or "-")}</code></td>'
+            f'<td><code>{_esc(mastg)}</code></td>'
+            f'<td><code>{_esc(f.get("cwe") or "-")}</code></td>'
+            f'<td><code>{_esc(f.get("id"))}</code></td>'
+            f'<td>{_severity_badge_html(str(f.get("severity") or "info"))}</td>'
+            f'<td>{_esc((f.get("triage") or {}).get("status") or "untriaged")}</td>'
+            f'<td>{_status_badge_html(str((f.get("resolution") or {}).get("status") or "open"))}</td>'
+            "</tr>"
+        )
+    detail_table = (
+        '<table class="data-table">'
+        '<thead><tr><th>MASVS</th><th>MASWE</th><th>MASTG</th><th>CWE</th><th>Finding ID</th><th>Severity</th><th>Triage</th><th>Resolution</th></tr></thead>'
+        f'<tbody>{"".join(mapping_rows)}</tbody></table>'
+        if mapping_rows
+        else '<div class="note-box">No active findings mapped to OWASP MASVS controls.</div>'
+    )
+    return (
+        '<section class="section-block">'
+        '<h2>OWASP MASVS v2.1.0 Compliance Matrix</h2>'
+        f"{chart_html}"
+        '<table class="data-table">'
+        '<thead><tr><th>Category</th><th>Domain</th><th>Posture</th><th>Open</th><th>Fixed</th><th>Dismissed</th><th>Mapped Controls</th></tr></thead>'
+        f'<tbody>{"".join(summary_rows)}</tbody></table>'
+        '<h3>Control-Level Finding Mapping</h3>'
+        f"{detail_table}"
+        '</section>'
+    )
+
+
+def _render_findings_section_html(
+    doc: dict[str, Any],
+    narrative: dict[str, Any],
+) -> str:
+    active = _sorted_active_findings(doc)
+    if not active:
+        return (
+            '<section class="section-block">'
+            '<h2>Detailed Technical Findings</h2>'
+            '<div class="note-box">Zero active findings remained after triage.</div>'
+            '</section>'
+        )
+
+    notes_map = narrative.get("finding_notes") or {}
+    blocks: list[str] = ['<section class="section-block"><h2>Detailed Technical Findings</h2>']
+    for sev in SEVERITY_ORDER:
+        group = [f for f in active if str(f.get("severity") or "info").lower() == sev]
+        if not group:
+            continue
+        blocks.append(f'<h3>{_esc(sev.title())} Severity ({len(group)})</h3>')
+        for f in group:
+            fid = str(f.get("id") or "")
+            border_color = SEVERITY_COLORS[sev][2]
+            res = f.get("resolution") or {}
+            res_status = str(res.get("status") or "open")
+            triage = f.get("triage") or {}
+            loc_text = _format_location(f.get("location") or {})
+            fix_label = FIXABILITY_LABELS.get(str(f.get("fixability") or ""), str(f.get("fixability") or ""))
+            pills = [f'<span class="pill">{_esc(f.get("masvs"))}</span>']
+            if f.get("maswe"):
+                pills.append(f'<span class="pill">{_esc(f.get("maswe"))}</span>')
+            for mastg_id in f.get("mastg") or []:
+                pills.append(f'<span class="pill">{_esc(mastg_id)}</span>')
+            if f.get("cwe"):
+                pills.append(f'<span class="pill">{_esc(f.get("cwe"))}</span>')
+
+            note = dict(_default_finding_notes(f))
+            custom = notes_map.get(fid)
+            if isinstance(custom, dict):
+                for key in ("what_is_wrong", "how_it_fails", "how_to_fix", "how_to_verify"):
+                    if custom.get(key):
+                        note[key] = custom[key]
+
+            evidence = str(f.get("evidence") or "").strip()
+            evidence_html = (
+                f'<pre class="evidence">{_esc(evidence)}</pre>'
+                if evidence
+                else ""
+            )
+            proof_parts: list[str] = []
+            if res.get("files_modified"):
+                proof_parts.append(f"Files modified: {', '.join(res['files_modified'])}")
+            if res.get("verified_at"):
+                proof_parts.append(f"Verified at: {res['verified_at']}")
+            if res.get("verification_evidence"):
+                proof_parts.append(f"Verification evidence: {res['verification_evidence']}")
+            proof_html = (
+                f'<div class="proof-box">{_esc(" | ".join(proof_parts))}</div>'
+                if proof_parts
+                else ""
+            )
+            blocks.append(
+                f'<article class="finding-card" style="border-color:{border_color}">'
+                '<div class="finding-head">'
+                f'{_severity_badge_html(sev)} '
+                f'<span class="pill">{_esc(fid)}</span> '
+                f'{_status_badge_html(res_status)} '
+                f'<span class="pill">{_esc(fix_label)}</span>'
+                f'<div class="finding-title-line">{_esc(f.get("title"))}</div>'
+                '</div>'
+                '<div class="finding-body">'
+                f'<div class="finding-meta">Platform: <strong>{_esc(f.get("platform"))}</strong> | '
+                f'Layer: <strong>{_esc(f.get("layer"))}</strong> | '
+                f'Confidence: <strong>{_esc(f.get("confidence"))}</strong> | '
+                f'Triage: <strong>{_esc(triage.get("status") or "untriaged")}</strong></div>'
+                f'<div class="finding-meta">Location: <code>{_esc(loc_text)}</code></div>'
+                f'<div class="finding-meta">{"".join(pills)}</div>'
+                '<table class="notes-grid">'
+                f'<tr><th>What is wrong</th><td>{_esc(note["what_is_wrong"])}</td></tr>'
+                f'<tr><th>How it fails</th><td>{_esc(note["how_it_fails"])}</td></tr>'
+                f'<tr><th>How to fix</th><td>{_esc(note["how_to_fix"])}</td></tr>'
+                f'<tr><th>How to verify</th><td>{_esc(note["how_to_verify"])}</td></tr>'
+                '</table>'
+                f"{evidence_html}"
+                f"{proof_html}"
+                '</div></article>'
+            )
+    blocks.append("</section>")
+    return "".join(blocks)
+
+
+def _render_appendices_html(doc: dict[str, Any]) -> str:
+    dismissed = _dismissed_findings(doc)
+    if dismissed:
+        rows = []
+        for f in dismissed:
+            rows.append(
+                "<tr>"
+                f'<td><code>{_esc(f.get("id"))}</code></td>'
+                f'<td>{_esc(f.get("title"))}</td>'
+                f'<td>{_severity_badge_html(str(f.get("severity") or "info"))}</td>'
+                f'<td><code>{_esc(f.get("masvs"))}</code></td>'
+                f'<td><code>{_esc(_format_location(f.get("location") or {}))}</code></td>'
+                f'<td>{_esc((f.get("triage") or {}).get("rationale") or "No rationale recorded.")}</td>'
+                "</tr>"
+            )
+        app_a_body = (
+            '<table class="data-table">'
+            '<thead><tr><th>ID</th><th>Title</th><th>Severity</th><th>MASVS</th><th>Location</th><th>Triage Rationale</th></tr></thead>'
+            f'<tbody>{"".join(rows)}</tbody></table>'
+        )
+    else:
+        app_a_body = '<div class="note-box">No findings were dismissed as false positives during triage.</div>'
+
+    return (
+        '<section class="section-block">'
+        '<h2>Appendix A: Dismissed and False Positives Audit Trail</h2>'
+        f"{app_a_body}"
+        '</section>'
+        '<section class="section-block">'
+        '<h2>Appendix B: Methodology and Standards</h2>'
+        '<p>This assessment maps findings against OWASP MASVS v2.1.0, MASWE v1.0.0, and MASTG v2.0.0. '
+        'Secret values are redacted to prefix, suffix, and a 12-character SHA-256 fingerprint prior to report generation. '
+        'All counts and posture scores are calculated directly from the findings JSON without synthetic metrics.</p>'
+        '<table class="data-table">'
+        '<thead><tr><th>Scoring or Remediation Rule</th><th>Definition</th></tr></thead>'
+        '<tbody>'
+        '<tr><td>Posture Score (0 to 100)</td><td>Starts at 100 and subtracts 25 per open critical, 12 per high, 5 per medium, 2 per low, and 0 per informational finding (clamped at 0).</td></tr>'
+        '<tr><td>Grade Scale</td><td>A: 90+ with 0 critical. B: 80+ with 0 critical. C: 65+. D: 45+. F: below 45.</td></tr>'
+        '<tr><td>Tier 1 (Auto)</td><td>Deterministic manifest, plist, XML, or build configuration hardening verified by build and rescan gates.</td></tr>'
+        '<tr><td>Tier 2 (Guided)</td><td>Code refactors requiring migration review and explicit developer confirmation before editing.</td></tr>'
+        '<tr><td>Tier 3 (Human)</td><td>Credential rotation, backend architecture, certificate pinning, or attestation work requiring human ownership.</td></tr>'
+        '</tbody></table>'
+        '</section>'
+    )
+
+
+def render_html_report(
+    document: dict[str, Any],
+    profile: str = "full",
+    branding: Optional[dict[str, Any]] = None,
+    narrative: Optional[dict[str, Any]] = None,
+    logo_svg: Optional[str] = None,
+) -> str:
+    """Render a hardened, self-contained HTML report with strict CSP and escaped dynamic content."""
+    if profile not in VALID_PROFILES:
+        raise ValueError(f"Unsupported profile '{profile}'. Expected one of: {', '.join(VALID_PROFILES)}")
+
+    safe_doc = _redact_document(document)
+    safe_branding = _redact_branding(branding, safe_doc)
+    safe_narrative = _redact_narrative(narrative)
+    posture = compute_risk_posture(safe_doc)
+    logo_uri = _encode_logo_data_uri(logo_svg)
+
+    sections: list[str] = [_render_cover_html(safe_doc, profile, safe_branding, logo_uri)]
+    if profile == "executive":
+        sections.append(_render_executive_section_html(safe_doc, posture, safe_branding, safe_narrative))
+        sections.append(_render_remediation_section_html(safe_doc, posture))
+        sections.append(_render_executive_highlights_html(safe_doc))
+    elif profile == "compliance":
+        sections.append(_render_compliance_matrix_html(safe_doc, posture, include_chart=True))
+        sections.append(_render_remediation_section_html(safe_doc, posture))
+        sections.append(_render_coverage_section_html(safe_doc))
+        sections.append(_render_appendices_html(safe_doc))
+    else:
+        sections.append(_render_executive_section_html(safe_doc, posture, safe_branding, safe_narrative))
+        sections.append(_render_remediation_section_html(safe_doc, posture))
+        sections.append(_render_coverage_section_html(safe_doc))
+        sections.append(_render_compliance_matrix_html(safe_doc, posture, include_chart=False))
+        sections.append(_render_findings_section_html(safe_doc, safe_narrative))
+        sections.append(_render_appendices_html(safe_doc))
+
+    page_title = f"Bullet Security Report: {safe_branding['app_name']}"
+    return (
+        "<!DOCTYPE html>"
+        '<html lang="en">'
+        "<head>"
+        '<meta charset="utf-8">'
+        f'<meta http-equiv="Content-Security-Policy" content="{CSP_POLICY}">'
+        '<meta name="viewport" content="width=device-width, initial-scale=1">'
+        f"<title>{_esc(page_title)}</title>"
+        f"<style>{_REPORT_CSS}</style>"
+        "</head>"
+        f"<body><main>{''.join(sections)}</main></body>"
+        "</html>"
+    )
+
+
+# --- PDF Engine Detection & External Runners ---
+
+def _weasyprint_available() -> bool:
+    try:
+        import weasyprint  # noqa: F401
+        return True
+    except Exception:
+        return False
+
+
+def _find_chromium_executable() -> Optional[str]:
+    for name in CHROMIUM_BINARIES:
+        found = shutil.which(name)
+        if found:
+            return found
+    for raw_path in MACOS_CHROMIUM_PATHS:
+        candidate = Path(raw_path)
+        if candidate.exists():
+            return str(candidate)
+    return None
+
+
+def detect_pdf_engine(preferred: str = "auto") -> dict[str, Any]:
+    """Detect available PDF rendering engines in priority order."""
+    if preferred not in VALID_ENGINES:
+        raise ValueError(f"Unsupported engine '{preferred}'. Expected one of: {', '.join(VALID_ENGINES)}")
+
+    if preferred != "auto":
+        return _detect_single_engine(preferred)
+
+    for candidate in ("weasyprint", "chromium", "wkhtmltopdf", "stdlib"):
+        info = _detect_single_engine(candidate)
+        if info["available"]:
+            return info
+    return _detect_single_engine("stdlib")
+
+
+def _count_pdf_pages(pdf_bytes: bytes) -> int:
+    pages = re.findall(rb"/Type\s*/Page\b(?!s)", pdf_bytes)
+    return len(pages)
+
+
+def _validate_pdf_file(out_pdf: Path) -> tuple[int, int]:
+    if not out_pdf.exists():
+        raise RuntimeError(f"Expected PDF output was not created: {out_pdf}")
+    pdf_bytes = out_pdf.read_bytes()
+    if not pdf_bytes.startswith(b"%PDF-"):
+        raise RuntimeError(f"Output file is not a valid PDF (missing %PDF- header): {out_pdf}")
+    page_count = _count_pdf_pages(pdf_bytes)
+    if page_count < 1:
+        raise RuntimeError(f"Generated PDF contains zero pages: {out_pdf}")
+    return page_count, len(pdf_bytes)
+
+
+def _render_with_weasyprint(html_content: str, out_pdf: Path) -> None:
+    import weasyprint  # type: ignore[import-not-found]
+    weasyprint.HTML(string=html_content, base_url=None).write_pdf(str(out_pdf))
+
+
+def _render_with_chromium(executable: str, html_content: str, out_pdf: Path) -> None:
+    out_resolved = out_pdf.resolve()
+    out_resolved.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory() as tmp:
+        tmp_path = Path(tmp)
+        temp_html = tmp_path / "report.html"
+        profile_dir = tmp_path / "chrome-profile"
+        profile_dir.mkdir()
+        temp_html.write_text(html_content, encoding="utf-8")
+        cmd = [
+            executable,
+            "--headless",
+            "--disable-gpu",
+            "--no-pdf-header-footer",
+            f"--user-data-dir={profile_dir}",
+            f"--print-to-pdf={out_resolved}",
+            temp_html.as_uri(),
+        ]
+        try:
+            proc = subprocess.run(cmd, capture_output=True, text=True, timeout=60, check=False)
+        except subprocess.TimeoutExpired as exc:
+            raise RuntimeError(f"Chromium PDF rendering timed out after 60s: {exc}") from exc
+        if proc.returncode != 0:
+            err = (proc.stderr or proc.stdout or "").strip()[:400]
+            raise RuntimeError(f"Chromium exited with status {proc.returncode}: {err}")
+
+
+def _render_with_wkhtmltopdf(executable: str, html_content: str, out_pdf: Path) -> None:
+    out_resolved = out_pdf.resolve()
+    out_resolved.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory() as tmp:
+        temp_html = Path(tmp) / "report.html"
+        temp_html.write_text(html_content, encoding="utf-8")
+        cmd = [
+            executable,
+            "--disable-javascript",
+            "--disable-external-links",
+            "--disable-local-file-access",
+            str(temp_html),
+            str(out_resolved),
+        ]
+        try:
+            proc = subprocess.run(cmd, capture_output=True, text=True, timeout=60, check=False)
+        except subprocess.TimeoutExpired as exc:
+            raise RuntimeError(f"wkhtmltopdf timed out after 60s: {exc}") from exc
+        if proc.returncode != 0:
+            err = (proc.stderr or proc.stdout or "").strip()[:400]
+            raise RuntimeError(f"wkhtmltopdf exited with status {proc.returncode}: {err}")
+
+
+# --- Pure-Python Stdlib PDF 1.4 Vector Writer ---
+
+_PDF_UNICODE_MAP = str.maketrans(
+    {
+        "\u2014": "-",
+        "\u2013": "-",
+        "\u2018": "'",
+        "\u2019": "'",
+        "\u201c": '"',
+        "\u201d": '"',
+        "\u2022": "*",
+        "\u00a0": " ",
+    }
+)
+
+
+def _pdf_escape(text: str) -> str:
+    cleaned = str(text or "").translate(_PDF_UNICODE_MAP)
+    cleaned = cleaned.replace("\r", " ").replace("\n", " ").replace("\t", " ")
+    ascii_text = cleaned.encode("ascii", errors="replace").decode("ascii")
+    return ascii_text.replace("\\", "\\\\").replace("(", "\\(").replace(")", "\\)")
+
+
+def _wrap_pdf_lines(text: str, max_chars: int) -> list[str]:
+    normalized = str(text or "").translate(_PDF_UNICODE_MAP).replace("\r\n", "\n")
+    lines: list[str] = []
+    width = max(12, max_chars)
+    for raw_para in normalized.split("\n"):
+        if not raw_para.strip():
+            continue
+        wrapped = textwrap.wrap(
+            raw_para.strip(),
+            width=width,
+            break_long_words=True,
+            break_on_hyphens=True,
+        )
+        lines.extend(wrapped if wrapped else [""])
+    return lines or [""]
+
+
+@dataclass
+class _PdfCanvas:
+    width: float = 595.0
+    height: float = 842.0
+    margin_x: float = 38.0
+    margin_top: float = 42.0
+    margin_bottom: float = 44.0
+
+    def __post_init__(self) -> None:
+        self.pages: list[list[str]] = []
+        self.y: float = 0.0
+        self.new_page()
+
+    @property
+    def content_w(self) -> float:
+        return self.width - 2 * self.margin_x
+
+    def new_page(self) -> None:
+        self.pages.append([])
+        self.y = self.height - self.margin_top
+
+    def cmd(self, instruction: str) -> None:
+        self.pages[-1].append(instruction)
+
+    def ensure_space(self, needed: float) -> None:
+        if self.y - needed < self.margin_bottom:
+            self.new_page()
+
+    def fill_rect(self, x: float, y: float, w: float, h: float, rgb: tuple[float, float, float]) -> None:
+        r, g, b = rgb
+        self.cmd(f"{r:.3f} {g:.3f} {b:.3f} rg {x:.2f} {y:.2f} {w:.2f} {h:.2f} re f")
+
+    def stroke_rect(
+        self,
+        x: float,
+        y: float,
+        w: float,
+        h: float,
+        rgb: tuple[float, float, float],
+        line_w: float = 0.7,
+    ) -> None:
+        r, g, b = rgb
+        self.cmd(f"{line_w:.2f} w {r:.3f} {g:.3f} {b:.3f} RG {x:.2f} {y:.2f} {w:.2f} {h:.2f} re S")
+
+    def line(
+        self,
+        x1: float,
+        y1: float,
+        x2: float,
+        y2: float,
+        rgb: tuple[float, float, float],
+        line_w: float = 0.8,
+    ) -> None:
+        r, g, b = rgb
+        self.cmd(
+            f"{line_w:.2f} w {r:.3f} {g:.3f} {b:.3f} RG "
+            f"{x1:.2f} {y1:.2f} m {x2:.2f} {y2:.2f} l S"
+        )
+
+    def text(
+        self,
+        x: float,
+        y: float,
+        value: str,
+        font: str = "F1",
+        size: float = 9.0,
+        rgb: tuple[float, float, float] = SEVERITY_RGB["dark_ink"],
+    ) -> None:
+        r, g, b = rgb
+        self.cmd(
+            f"BT /{font} {size:.2f} Tf {r:.3f} {g:.3f} {b:.3f} rg "
+            f"1 0 0 1 {x:.2f} {y:.2f} Tm ({_pdf_escape(value)}) Tj ET"
+        )
+
+    def badge(
+        self,
+        x: float,
+        y: float,
+        label: str,
+        rgb: tuple[float, float, float],
+        min_w: float = 48.0,
+    ) -> float:
+        text_w = max(min_w, len(label) * 4.7 + 10.0)
+        self.fill_rect(x, y, text_w, 13.0, rgb)
+        self.text(x + 5.0, y + 3.6, label, font="F2", size=7.2, rgb=SEVERITY_RGB["white"])
+        return text_w
+
+    def section_heading(self, title: str) -> None:
+        self.ensure_space(34.0)
+        self.y -= 8.0
+        self.text(self.margin_x, self.y, title, font="F2", size=12.0, rgb=SEVERITY_RGB["slate"])
+        self.y -= 5.0
+        self.line(self.margin_x, self.y, self.margin_x + self.content_w, self.y, SEVERITY_RGB["slate"], 1.3)
+        self.y -= 13.0
+
+    def paragraph(self, value: str, size: float = 9.0, font: str = "F1") -> None:
+        max_chars = int(self.content_w / (size * 0.50))
+        lines = _wrap_pdf_lines(value, max_chars)
+        leading = size + 3.4
+        for line_text in lines:
+            self.ensure_space(leading + 2.0)
+            self.text(self.margin_x, self.y, line_text, font=font, size=size)
+            self.y -= leading
+        self.y -= 3.0
+
+    def finalize_bytes(self, header_label: str) -> bytes:
+        total = len(self.pages)
+        rendered_streams: list[bytes] = []
+        for idx, cmds in enumerate(self.pages, start=1):
+            page_cmds = list(cmds)
+            if idx > 1:
+                hy = self.height - 22.0
+                r, g, b = SEVERITY_RGB["muted"]
+                page_cmds.append(
+                    f"BT /F1 7.50 Tf {r:.3f} {g:.3f} {b:.3f} rg "
+                    f"1 0 0 1 {self.margin_x:.2f} {hy:.2f} Tm ({_pdf_escape(header_label)}) Tj ET"
+                )
+                lr, lg, lb = SEVERITY_RGB["border"]
+                page_cmds.append(
+                    f"0.50 w {lr:.3f} {lg:.3f} {lb:.3f} RG "
+                    f"{self.margin_x:.2f} {hy - 5.0:.2f} m "
+                    f"{self.margin_x + self.content_w:.2f} {hy - 5.0:.2f} l S"
+                )
+            fy = 20.0
+            lr, lg, lb = SEVERITY_RGB["border"]
+            page_cmds.append(
+                f"0.50 w {lr:.3f} {lg:.3f} {lb:.3f} RG "
+                f"{self.margin_x:.2f} {fy + 11.0:.2f} m "
+                f"{self.margin_x + self.content_w:.2f} {fy + 11.0:.2f} l S"
+            )
+            r, g, b = SEVERITY_RGB["muted"]
+            left_note = "Bullet Mobile Security Report (OWASP MASVS v2.1.0)"
+            page_label = f"Page {idx} of {total}"
+            page_cmds.append(
+                f"BT /F1 7.50 Tf {r:.3f} {g:.3f} {b:.3f} rg "
+                f"1 0 0 1 {self.margin_x:.2f} {fy:.2f} Tm ({_pdf_escape(left_note)}) Tj ET"
+            )
+            right_x = self.width - self.margin_x - (len(page_label) * 3.9)
+            page_cmds.append(
+                f"BT /F1 7.50 Tf {r:.3f} {g:.3f} {b:.3f} rg "
+                f"1 0 0 1 {right_x:.2f} {fy:.2f} Tm ({_pdf_escape(page_label)}) Tj ET"
+            )
+            rendered_streams.append(("\n".join(page_cmds) + "\n").encode("latin-1"))
+
+        objects: list[bytes] = []
+        objects.append(b"<< /Type /Catalog /Pages 2 0 R >>")
+        page_obj_ids = [6 + idx * 2 + 1 for idx in range(total)]
+        kids_str = " ".join(f"{pid} 0 R" for pid in page_obj_ids)
+        objects.append(f"<< /Type /Pages /Kids [{kids_str}] /Count {total} >>".encode("ascii"))
+        objects.append(b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>")
+        objects.append(b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica-Bold >>")
+        objects.append(b"<< /Type /Font /Subtype /Type1 /BaseFont /Courier >>")
+
+        for idx, stream_data in enumerate(rendered_streams):
+            stream_obj_id = 6 + idx * 2
+            objects.append(
+                f"<< /Length {len(stream_data)} >>\nstream\n".encode("ascii")
+                + stream_data
+                + b"endstream"
+            )
+            objects.append(
+                (
+                    f"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 {int(self.width)} {int(self.height)}] "
+                    f"/Resources << /Font << /F1 3 0 R /F2 4 0 R /F3 5 0 R >> >> "
+                    f"/Contents {stream_obj_id} 0 R >>"
+                ).encode("ascii")
+            )
+
+        buf = bytearray(b"%PDF-1.4\n%\xe2\xe3\xcf\xd3\n")
+        offsets: list[int] = [0]
+        for obj_id, body in enumerate(objects, start=1):
+            offsets.append(len(buf))
+            buf.extend(f"{obj_id} 0 obj\n".encode("ascii"))
+            buf.extend(body)
+            buf.extend(b"\nendobj\n")
+
+        xref_offset = len(buf)
+        buf.extend(f"xref\n0 {len(objects) + 1}\n".encode("ascii"))
+        buf.extend(b"0000000000 65535 f \n")
+        for off in offsets[1:]:
+            buf.extend(f"{off:010d} 00000 n \n".encode("ascii"))
+        buf.extend(
+            (
+                f"trailer\n<< /Size {len(objects) + 1} /Root 1 0 R >>\n"
+                f"startxref\n{xref_offset}\n%%EOF\n"
+            ).encode("ascii")
+        )
+        return bytes(buf)
+
+
+def _draw_stdlib_cover_banner(
+    canvas: _PdfCanvas,
+    profile: str,
+    branding: dict[str, str],
+) -> None:
+    banner_h = 92.0
+    banner_y = canvas.y - banner_h
+    canvas.fill_rect(canvas.margin_x, banner_y, canvas.content_w, banner_h, SEVERITY_RGB["slate"])
+    canvas.fill_rect(canvas.margin_x, banner_y, canvas.content_w, 5.0, SEVERITY_RGB["accent"])
+
+    # Minimal vector bullet mark beside wordmark
+    canvas.line(canvas.margin_x + 18, banner_y + 67, canvas.margin_x + 112, banner_y + 67, SEVERITY_RGB["accent"], 1.8)
+    canvas.text(canvas.margin_x + 18, banner_y + 58, "BULLET", font="F2", size=21.0, rgb=SEVERITY_RGB["white"])
+    canvas.fill_rect(canvas.margin_x + 112, banner_y + 63, 18, 8, (0.851, 0.467, 0.024))
+    canvas.cmd(
+        f"0.961 0.620 0.043 rg {canvas.margin_x + 130:.2f} {banner_y + 63:.2f} m "
+        f"{canvas.margin_x + 144:.2f} {banner_y + 67:.2f} l "
+        f"{canvas.margin_x + 130:.2f} {banner_y + 71:.2f} l f"
+    )
+
+    canvas.badge(canvas.margin_x + canvas.content_w - 92, banner_y + 61, branding["classification"].upper()[:14], SEVERITY_RGB["accent"], min_w=74.0)
+    titles = {
+        "full": "Mobile Security Assessment Report",
+        "executive": "Executive Security Brief",
+        "compliance": "OWASP MASVS v2.1.0 Compliance Matrix",
+    }
+    canvas.text(canvas.margin_x + 18, banner_y + 33, titles[profile], font="F2", size=14.0, rgb=SEVERITY_RGB["white"])
+    canvas.text(
+        canvas.margin_x + 18,
+        banner_y + 16,
+        f"Client: {branding['client']}  |  App: {branding['app_name']} ({branding['app_version']})",
+        font="F1",
+        size=8.8,
+        rgb=(0.886, 0.910, 0.941),
+    )
+    canvas.y = banner_y - 16.0
+
+
+def _draw_stdlib_scorecard(
+    canvas: _PdfCanvas,
+    doc: dict[str, Any],
+    posture: dict[str, Any],
+    branding: dict[str, str],
+) -> None:
+    canvas.ensure_space(102.0)
+    # Metadata strip
+    meta_h = 34.0
+    meta_y = canvas.y - meta_h
+    canvas.fill_rect(canvas.margin_x, meta_y, canvas.content_w, meta_h, SEVERITY_RGB["tint"])
+    canvas.stroke_rect(canvas.margin_x, meta_y, canvas.content_w, meta_h, SEVERITY_RGB["border"])
+    platforms = ", ".join(doc.get("platforms_detected") or []) or "Not detected"
+    canvas.text(canvas.margin_x + 8, meta_y + 20, f"Assessor: {branding['assessor']}  |  Date: {doc.get('generated_at', '')}", font="F1", size=8.0)
+    canvas.text(canvas.margin_x + 8, meta_y + 8, f"Platforms: {platforms}  |  Mode: {doc.get('input_mode', 'source')}  |  Target: {str(doc.get('target', ''))[:64]}", font="F3", size=7.2, rgb=SEVERITY_RGB["muted"])
+    canvas.y = meta_y - 12.0
+
+    # Risk score box + severity pills
+    box_h = 54.0
+    box_y = canvas.y - box_h
+    score_w = 136.0
+    canvas.fill_rect(canvas.margin_x, box_y, score_w, box_h, SEVERITY_RGB["slate"])
+    canvas.text(canvas.margin_x + 10, box_y + 39, "SECURITY POSTURE", font="F2", size=7.2, rgb=(0.886, 0.910, 0.941))
+    canvas.text(canvas.margin_x + 10, box_y + 17, f"{posture['score']}/100  ({posture['grade']})", font="F2", size=16.0, rgb=SEVERITY_RGB["white"])
+    canvas.text(canvas.margin_x + 10, box_y + 6, f"Open: {posture['open_counts']['total']} finding(s)", font="F1", size=7.6, rgb=(0.996, 0.843, 0.667))
+
+    rx = canvas.margin_x + score_w + 10.0
+    rw = canvas.content_w - score_w - 10.0
+    canvas.fill_rect(rx, box_y, rw, box_h, SEVERITY_RGB["tint"])
+    canvas.stroke_rect(rx, box_y, rw, box_h, SEVERITY_RGB["border"])
+    canvas.text(rx + 10, box_y + 39, "OPEN COUNTS BY SEVERITY", font="F2", size=7.2, rgb=SEVERITY_RGB["muted"])
+    bx = rx + 10.0
+    for sev in SEVERITY_ORDER:
+        bx += canvas.badge(bx, box_y + 20, f"{sev.upper()}:{posture['open_counts'][sev]}", SEVERITY_RGB[sev], min_w=54.0) + 5.0
+    rc = posture["resolved_counts"]
+    canvas.text(
+        rx + 10,
+        box_y + 7,
+        f"Verified Fixed: {rc['verified_fixed']}  |  Escalated: {rc['escalated']}  |  Dismissed FP: {rc['false_positive']}",
+        font="F1",
+        size=7.8,
+        rgb=SEVERITY_RGB["dark_ink"],
+    )
+    canvas.y = box_y - 12.0
+
+
+def _draw_stdlib_bar_chart(canvas: _PdfCanvas, open_counts: dict[str, int]) -> None:
+    canvas.ensure_space(102.0)
+    chart_h = 92.0
+    chart_y = canvas.y - chart_h
+    canvas.fill_rect(canvas.margin_x, chart_y, canvas.content_w, chart_h, SEVERITY_RGB["tint"])
+    canvas.stroke_rect(canvas.margin_x, chart_y, canvas.content_w, chart_h, SEVERITY_RGB["border"])
+    canvas.text(canvas.margin_x + 10, chart_y + chart_h - 14, "Open Findings Severity Distribution", font="F2", size=8.6, rgb=SEVERITY_RGB["slate"])
+
+    max_count = max([open_counts.get(s, 0) for s in SEVERITY_ORDER] + [1])
+    bar_x = canvas.margin_x + 76.0
+    bar_max_w = canvas.content_w - 118.0
+    for idx, sev in enumerate(SEVERITY_ORDER):
+        ry = chart_y + chart_h - 32.0 - idx * 14.0
+        count = int(open_counts.get(sev, 0))
+        canvas.text(canvas.margin_x + 12, ry + 1.5, sev.title(), font="F2", size=7.8, rgb=SEVERITY_RGB["dark_ink"])
+        canvas.fill_rect(bar_x, ry, bar_max_w, 8.5, SEVERITY_RGB["border"])
+        if count > 0:
+            fill_w = max(6.0, (count / max_count) * bar_max_w)
+            canvas.fill_rect(bar_x, ry, fill_w, 8.5, SEVERITY_RGB[sev])
+        canvas.text(bar_x + bar_max_w + 8, ry + 1.5, str(count), font="F2", size=7.8, rgb=SEVERITY_RGB["slate"])
+    canvas.y = chart_y - 12.0
+
+
+def _draw_stdlib_masvs_table(canvas: _PdfCanvas, masvs_posture: dict[str, dict[str, Any]]) -> None:
+    canvas.section_heading("OWASP MASVS v2.1.0 Category Posture")
+    row_h = 15.0
+    headers = [("Category", 0), ("Domain", 118), ("Posture", 220), ("Open", 336), ("Fixed", 386), ("Dismissed", 438)]
+    canvas.ensure_space(row_h * 9 + 10)
+    hy = canvas.y - row_h
+    canvas.fill_rect(canvas.margin_x, hy, canvas.content_w, row_h, SEVERITY_RGB["slate"])
+    for label, off in headers:
+        canvas.text(canvas.margin_x + off + 6, hy + 4.2, label, font="F2", size=7.6, rgb=SEVERITY_RGB["white"])
+    canvas.y = hy
+
+    for idx, (code, label) in enumerate(MASVS_CATEGORIES):
+        entry = masvs_posture[code]
+        ry = canvas.y - row_h
+        if idx % 2 == 1:
+            canvas.fill_rect(canvas.margin_x, ry, canvas.content_w, row_h, SEVERITY_RGB["tint"])
+        canvas.stroke_rect(canvas.margin_x, ry, canvas.content_w, row_h, SEVERITY_RGB["border"], 0.4)
+        status_text, status_rgb = {
+            "fail": ("Action Required", SEVERITY_RGB["critical"]),
+            "warn": ("Review", SEVERITY_RGB["medium"]),
+            "info": ("Info Only", SEVERITY_RGB["info"]),
+            "pass": ("No Open Findings", SEVERITY_RGB["pass"]),
+        }[entry["status"]]
+        canvas.text(canvas.margin_x + 6, ry + 4.2, code, font="F3", size=7.2, rgb=SEVERITY_RGB["slate"])
+        canvas.text(canvas.margin_x + 124, ry + 4.2, label, font="F1", size=7.8)
+        canvas.text(canvas.margin_x + 226, ry + 4.2, status_text, font="F2", size=7.5, rgb=status_rgb)
+        canvas.text(canvas.margin_x + 342, ry + 4.2, str(entry["open"]), font="F1", size=7.8)
+        canvas.text(canvas.margin_x + 392, ry + 4.2, str(entry["verified_fixed"]), font="F1", size=7.8)
+        canvas.text(canvas.margin_x + 444, ry + 4.2, str(entry["false_positive"]), font="F1", size=7.8)
+        canvas.y = ry
+    canvas.y -= 10.0
+
+
+def _draw_stdlib_finding_card(
+    canvas: _PdfCanvas,
+    finding: dict[str, Any],
+    notes_map: dict[str, dict[str, str]],
+) -> None:
+    fid = str(finding.get("id") or "")
+    sev = str(finding.get("severity") or "info").lower()
+    if sev not in SEVERITY_RGB:
+        sev = "info"
+    res = finding.get("resolution") or {}
+    res_status = str(res.get("status") or "open")
+    notes = dict(_default_finding_notes(finding))
+    if isinstance(notes_map.get(fid), dict):
+        for key in ("what_is_wrong", "how_it_fails", "how_to_fix", "how_to_verify"):
+            if notes_map[fid].get(key):
+                notes[key] = notes_map[fid][key]
+
+    title_lines = _wrap_pdf_lines(f"{fid}: {finding.get('title', '')}", 82)
+    meta_line = (
+        f"MASVS: {finding.get('masvs', '-')} | MASWE: {finding.get('maswe') or '-'} | "
+        f"CWE: {finding.get('cwe') or '-'} | Platform: {finding.get('platform', '-')}"
+    )
+    loc_lines = _wrap_pdf_lines(f"Location: {_format_location(finding.get('location') or {})}", 90)
+    body_lines: list[tuple[str, str, float]] = []
+    for label, key in (
+        ("What is wrong", "what_is_wrong"),
+        ("How it fails", "how_it_fails"),
+        ("How to fix", "how_to_fix"),
+        ("How to verify", "how_to_verify"),
+    ):
+        for wline in _wrap_pdf_lines(f"{label}: {notes[key]}", 94):
+            body_lines.append(("F1", wline, 10.5))
+
+    evidence = str(finding.get("evidence") or "").strip()
+    ev_lines = _wrap_pdf_lines(evidence, 84)[:6] if evidence else []
+
+    card_h = (
+        28.0
+        + len(title_lines) * 11.5
+        + 12.0
+        + len(loc_lines) * 10.0
+        + len(body_lines) * 10.5
+        + (len(ev_lines) * 9.8 + 10.0 if ev_lines else 0.0)
+        + 12.0
+    )
+    canvas.ensure_space(min(card_h, canvas.height - canvas.margin_top - canvas.margin_bottom - 10))
+    top_y = canvas.y
+    bottom_y = top_y - card_h
+
+    canvas.fill_rect(canvas.margin_x, bottom_y, canvas.content_w, card_h, SEVERITY_RGB["white"])
+    canvas.stroke_rect(canvas.margin_x, bottom_y, canvas.content_w, card_h, SEVERITY_RGB["border"], 0.8)
+    canvas.fill_rect(canvas.margin_x, top_y - 22.0, canvas.content_w, 22.0, SEVERITY_RGB["tint"])
+
+    bx = canvas.margin_x + 8.0
+    bx += canvas.badge(bx, top_y - 17.5, sev.upper(), SEVERITY_RGB[sev], min_w=46.0) + 6.0
+    res_label = RESOLUTION_LABELS.get(res_status, res_status)
+    res_rgb = SEVERITY_RGB["pass"] if res_status == "verified_fixed" else SEVERITY_RGB["slate"]
+    canvas.badge(bx, top_y - 17.5, res_label.upper()[:24], res_rgb, min_w=48.0)
+
+    cy = top_y - 34.0
+    for tline in title_lines:
+        canvas.text(canvas.margin_x + 8.0, cy, tline, font="F2", size=9.6, rgb=SEVERITY_RGB["slate"])
+        cy -= 11.5
+    canvas.text(canvas.margin_x + 8.0, cy, meta_line[:108], font="F3", size=7.2, rgb=SEVERITY_RGB["muted"])
+    cy -= 10.5
+    for lline in loc_lines:
+        canvas.text(canvas.margin_x + 8.0, cy, lline, font="F3", size=7.2, rgb=SEVERITY_RGB["dark_ink"])
+        cy -= 10.0
+    cy -= 2.0
+    for font_name, btext, step in body_lines:
+        canvas.text(canvas.margin_x + 8.0, cy, btext, font=font_name, size=7.8, rgb=SEVERITY_RGB["dark_ink"])
+        cy -= step
+    if ev_lines:
+        ev_box_h = len(ev_lines) * 9.8 + 8.0
+        ev_y = cy - ev_box_h + 6.0
+        canvas.fill_rect(canvas.margin_x + 8.0, ev_y, canvas.content_w - 16.0, ev_box_h, SEVERITY_RGB["slate"])
+        ey = ev_y + ev_box_h - 10.5
+        for eline in ev_lines:
+            canvas.text(canvas.margin_x + 14.0, ey, eline, font="F3", size=7.0, rgb=SEVERITY_RGB["white"])
+            ey -= 9.8
+
+    canvas.y = bottom_y - 10.0
+
+
+def write_stdlib_pdf(
+    document: dict[str, Any],
+    out_pdf: Path,
+    profile: str = "full",
+    branding: Optional[dict[str, Any]] = None,
+    narrative: Optional[dict[str, Any]] = None,
+) -> dict[str, Any]:
+    """Generate a valid multi-page PDF 1.4 report using only Python standard library."""
+    if profile not in VALID_PROFILES:
+        raise ValueError(f"Unsupported profile '{profile}'. Expected one of: {', '.join(VALID_PROFILES)}")
+
+    safe_doc = _redact_document(document)
+    safe_branding = _redact_branding(branding, safe_doc)
+    safe_narrative = _redact_narrative(narrative)
+    posture = compute_risk_posture(safe_doc)
+    canvas = _PdfCanvas()
+
+    _draw_stdlib_cover_banner(canvas, profile, safe_branding)
+    _draw_stdlib_scorecard(canvas, safe_doc, posture, safe_branding)
+
+    if profile in ("full", "executive"):
+        canvas.section_heading("Executive Summary")
+        exec_paras = safe_narrative["executive_summary"]
+        decisions = safe_narrative["key_decisions"]
+        if not exec_paras:
+            exec_paras, def_decisions = _default_executive_summary(safe_doc, posture, safe_branding)
+            if not decisions:
+                decisions = def_decisions
+        for para in exec_paras:
+            canvas.paragraph(para, size=8.8)
+        for item in decisions:
+            canvas.paragraph(f"* {item}", size=8.4)
+        _draw_stdlib_bar_chart(canvas, posture["open_counts"])
+
+    _draw_stdlib_masvs_table(canvas, posture["masvs_posture"])
+
+    if _has_remediation_activity(posture):
+        rc = posture["resolved_counts"]
+        canvas.section_heading("Remediation Progress Summary")
+        canvas.paragraph(
+            f"Verified fixed: {rc['verified_fixed']} | Escalated: {rc['escalated']} | "
+            f"Unverified toolchain: {rc['patched_unverified_toolchain']} | "
+            f"Awaiting dynamic retest: {rc['patched_awaiting_dynamic_retest']} | "
+            f"Failed verification: {rc['verification_failed']} | "
+            f"Remaining open: {posture['open_counts']['total']}.",
+            size=8.6,
+        )
+
+    if profile in ("full", "compliance"):
+        cov = safe_doc.get("coverage") or {}
+        canvas.section_heading("Assessment Scope and Coverage Gaps")
+        canvas.paragraph(
+            f"MobSF static: {cov.get('mobsf_static')} | MobSF dynamic: {cov.get('mobsf_dynamic')} | "
+            f"Local static: {', '.join(cov.get('local_static_tools') or []) or 'None'} | "
+            f"Local dynamic: {', '.join(cov.get('local_dynamic_tools') or []) or 'None'}",
+            size=8.4,
+        )
+        gaps = cov.get("gaps") or []
+        canvas.paragraph(
+            f"Coverage gaps: {'; '.join(gaps) if gaps else 'None recorded.'}",
+            size=8.4,
+        )
+
+    if profile == "executive":
+        canvas.section_heading("Priority Risk Highlights")
+        open_items = [
+            f for f in _sorted_active_findings(safe_doc)
+            if str((f.get("resolution") or {}).get("status") or "open") not in ("verified_fixed", "wont_fix")
+        ]
+        if not open_items:
+            canvas.paragraph("Zero open findings remain after triage and remediation checks.", size=8.6)
+        else:
+            for item in open_items[:8]:
+                canvas.paragraph(
+                    f"[{str(item.get('severity', 'info')).upper()}] {item.get('id')}: "
+                    f"{item.get('title')} ({item.get('masvs', '-')})",
+                    size=8.4,
+                )
+    elif profile == "compliance":
+        canvas.section_heading("Control-Level Finding Mapping")
+        active = _sorted_active_findings(safe_doc)
+        if not active:
+            canvas.paragraph("No active findings mapped to OWASP MASVS controls.", size=8.6)
+        else:
+            for item in active:
+                res_status = str((item.get("resolution") or {}).get("status") or "open")
+                canvas.paragraph(
+                    f"{item.get('masvs', '-')} | {item.get('maswe') or '-'} | "
+                    f"{item.get('cwe') or '-'} | {item.get('id')} | "
+                    f"{str(item.get('severity', 'info')).upper()} | {res_status}",
+                    size=7.6,
+                    font="F3",
+                )
+    else:
+        canvas.section_heading("Detailed Technical Findings")
+        active = _sorted_active_findings(safe_doc)
+        if not active:
+            canvas.paragraph("Zero active findings remained after triage.", size=8.8)
+        else:
+            for item in active:
+                _draw_stdlib_finding_card(canvas, item, safe_narrative["finding_notes"])
+
+    if profile in ("full", "compliance"):
+        canvas.section_heading("Appendix A: Dismissed and False Positives")
+        dismissed = _dismissed_findings(safe_doc)
+        if not dismissed:
+            canvas.paragraph("No findings were dismissed as false positives during triage.", size=8.4)
+        else:
+            for item in dismissed:
+                rationale = str((item.get("triage") or {}).get("rationale") or "No rationale recorded.")
+                canvas.paragraph(
+                    f"{item.get('id')} ({str(item.get('severity', 'info')).upper()}): "
+                    f"{item.get('title')} - {rationale}",
+                    size=8.1,
+                )
+
+    out_path = Path(out_pdf)
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    header_label = f"BULLET | {safe_branding['app_name']} | {safe_branding['classification']}"
+    pdf_bytes = canvas.finalize_bytes(header_label)
+    out_path.write_bytes(pdf_bytes)
+    return {
+        "engine_used": "stdlib",
+        "out_pdf": str(out_path),
+        "page_count": len(canvas.pages),
+        "bytes": len(pdf_bytes),
+        "warnings": [],
+    }
+
+
+# --- Orchestrator & CLI ---
+
+def _load_json_object(path: Path, label: str) -> dict[str, Any]:
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except OSError as exc:
+        raise RuntimeError(f"Unable to read {label} file '{path}': {exc}") from exc
+    except json.JSONDecodeError as exc:
+        raise RuntimeError(f"Invalid JSON in {label} file '{path}': {exc}") from exc
+    if not isinstance(data, dict):
+        raise ValueError(f"Expected JSON object in {label} file '{path}'.")
+    return data
+
+
+def _detect_single_engine(name: str) -> dict[str, Any]:
+    if name == "weasyprint":
+        if _weasyprint_available():
+            return {
+                "engine": "weasyprint",
+                "executable": "python:weasyprint",
+                "available": True,
+                "reason": "WeasyPrint Python module is importable.",
+            }
+        return {
+            "engine": "weasyprint",
+            "executable": None,
+            "available": False,
+            "reason": "WeasyPrint is not installed in this Python environment.",
+        }
+    if name == "chromium":
+        chrome = _find_chromium_executable()
+        if chrome:
+            return {
+                "engine": "chromium",
+                "executable": chrome,
+                "available": True,
+                "reason": f"Found Chromium-family executable at {chrome}.",
+            }
+        return {
+            "engine": "chromium",
+            "executable": None,
+            "available": False,
+            "reason": "No Chromium-family browser found on PATH or standard macOS app paths.",
+        }
+    if name == "wkhtmltopdf":
+        wk = shutil.which("wkhtmltopdf")
+        if wk:
+            return {
+                "engine": "wkhtmltopdf",
+                "executable": wk,
+                "available": True,
+                "reason": f"Found wkhtmltopdf at {wk}.",
+            }
+        return {
+            "engine": "wkhtmltopdf",
+            "executable": None,
+            "available": False,
+            "reason": "wkhtmltopdf is not installed on PATH.",
+        }
+    return {
+        "engine": "stdlib",
+        "executable": "builtin:stdlib-pdf-1.4",
+        "available": True,
+        "reason": "Using built-in zero-dependency PDF 1.4 vector writer.",
+    }
+
+
+def _engine_order(preferred: str) -> list[dict[str, Any]]:
+    primary = detect_pdf_engine(preferred)
+    if preferred != "auto":
+        if not primary["available"]:
+            raise RuntimeError(primary["reason"])
+        return [primary]
+
+    candidates = [primary]
+    order = ("weasyprint", "chromium", "wkhtmltopdf", "stdlib")
+    start_idx = order.index(primary["engine"]) + 1 if primary["engine"] in order else len(order)
+    for eng in order[start_idx:]:
+        info = _detect_single_engine(eng)
+        if info["available"]:
+            candidates.append(info)
+    return candidates
+
+
+def generate_pdf_report(
+    findings_path: Path,
+    out_pdf: Path,
+    profile: str = "full",
+    branding: Optional[dict[str, Any]] = None,
+    narrative_path: Optional[Path] = None,
+    engine: str = "auto",
+    save_html: bool = False,
+    antislop_check: bool = True,
+    strict_copy: bool = False,
+) -> dict[str, Any]:
+    """Build a hardened PDF deliverable (and optional HTML) from bullet-findings.json."""
+    if profile not in VALID_PROFILES:
+        raise ValueError(f"Unsupported profile '{profile}'. Expected one of: {', '.join(VALID_PROFILES)}")
+    if engine not in VALID_ENGINES:
+        raise ValueError(f"Unsupported engine '{engine}'. Expected one of: {', '.join(VALID_ENGINES)}")
+
+    findings_file = Path(findings_path)
+    out_file = Path(out_pdf)
+    raw_doc = _load_json_object(findings_file, "findings")
+    raw_narrative = _load_json_object(Path(narrative_path), "narrative") if narrative_path else None
+
+    safe_doc = _redact_document(raw_doc)
+    safe_branding = _redact_branding(branding, safe_doc)
+    safe_narrative = _redact_narrative(raw_narrative)
+    posture = compute_risk_posture(safe_doc)
+
+    lint_violations: list[dict[str, Any]] = []
+    if antislop_check or strict_copy:
+        lint_violations = _lint_report_copy(safe_narrative, safe_branding)
+        if strict_copy and lint_violations:
+            preview = "; ".join(
+                f"{v.get('source', 'text')}:{v['line']} [{v['code']}] {v['match']}"
+                for v in lint_violations[:6]
+            )
+            raise ValueError(
+                f"Antislop copy check failed with {len(lint_violations)} violation(s): {preview}"
+            )
+
+    html_content = render_html_report(
+        safe_doc,
+        profile=profile,
+        branding=safe_branding,
+        narrative=safe_narrative,
+    )
+    html_path: Optional[Path] = None
+    if save_html:
+        html_path = out_file.with_suffix(".html")
+        html_path.parent.mkdir(parents=True, exist_ok=True)
+        html_path.write_text(html_content, encoding="utf-8")
+
+    warnings: list[str] = []
+    engine_used = "stdlib"
+    page_count = 0
+    size_bytes = 0
+    candidates = _engine_order(engine)
+
+    for candidate in candidates:
+        name = candidate["engine"]
+        try:
+            if name == "weasyprint":
+                _render_with_weasyprint(html_content, out_file)
+                page_count, size_bytes = _validate_pdf_file(out_file)
+                engine_used = "weasyprint"
+                break
+            if name == "chromium":
+                _render_with_chromium(str(candidate["executable"]), html_content, out_file)
+                page_count, size_bytes = _validate_pdf_file(out_file)
+                engine_used = "chromium"
+                break
+            if name == "wkhtmltopdf":
+                _render_with_wkhtmltopdf(str(candidate["executable"]), html_content, out_file)
+                page_count, size_bytes = _validate_pdf_file(out_file)
+                engine_used = "wkhtmltopdf"
+                break
+            stdlib_meta = write_stdlib_pdf(
+                safe_doc,
+                out_file,
+                profile=profile,
+                branding=safe_branding,
+                narrative=safe_narrative,
+            )
+            page_count, size_bytes = _validate_pdf_file(out_file)
+            engine_used = stdlib_meta["engine_used"]
+            break
+        except Exception as exc:
+            if engine != "auto":
+                raise RuntimeError(f"PDF engine '{name}' failed: {exc}") from exc
+            warnings.append(f"PDF engine '{name}' failed ({exc}); falling back to next engine.")
+    else:
+        raise RuntimeError("No PDF rendering engine succeeded.")
+
+    if engine_used == "stdlib" and engine == "auto":
+        warnings.append(
+            "Generated with pure-Python stdlib PDF 1.4 fallback. "
+            "Install WeasyPrint or Chrome/Chromium for full HTML/SVG print styling."
+        )
+
+    return {
+        "engine_used": engine_used,
+        "out_pdf": str(out_file),
+        "html_path": str(html_path) if html_path else None,
+        "profile": profile,
+        "page_count": page_count,
+        "bytes": size_bytes,
+        "risk_posture": posture,
+        "antislop_violations": lint_violations,
+        "warnings": warnings,
+    }
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="generate_report.py",
+        description="Generate hardened, consultancy-grade PDF mobile security reports from bullet-findings.json.",
+    )
+    parser.add_argument("--findings", required=True, help="Path to .bullet/bullet-findings.json.")
+    parser.add_argument("--out", required=True, help="Destination PDF output path.")
+    parser.add_argument(
+        "--profile",
+        choices=VALID_PROFILES,
+        default="full",
+        help="Report layout profile (default: full).",
+    )
+    parser.add_argument("--narrative", default=None, help="Optional narrative overlay JSON file.")
+    parser.add_argument("--client", default="", help="Client or organization name for cover metadata.")
+    parser.add_argument("--app-name", default="", help="Application display name.")
+    parser.add_argument("--app-version", default="", help="Application version string.")
+    parser.add_argument("--assessor", default="Bullet Security Assessment", help="Assessor name or team.")
+    parser.add_argument("--classification", default="Confidential", help="Report classification banner label.")
+    parser.add_argument("--html", action="store_true", help="Also write standalone print-ready HTML beside the PDF.")
+    parser.add_argument(
+        "--engine",
+        choices=VALID_ENGINES,
+        default="auto",
+        help="PDF rendering engine preference (default: auto).",
+    )
+    parser.add_argument(
+        "--strict-copy",
+        action="store_true",
+        help="Fail with a non-zero exit code if antislop copy linter finds violations.",
+    )
+    parser.add_argument(
+        "--no-antislop-check",
+        action="store_true",
+        help="Skip antislop linting on narrative and branding fields.",
+    )
+    return parser
+
+
+def main(argv: Optional[Sequence[str]] = None) -> int:
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    branding = {
+        "client": args.client,
+        "app_name": args.app_name,
+        "app_version": args.app_version,
+        "assessor": args.assessor,
+        "classification": args.classification,
+    }
+    try:
+        result = generate_pdf_report(
+            findings_path=Path(args.findings),
+            out_pdf=Path(args.out),
+            profile=args.profile,
+            branding=branding,
+            narrative_path=Path(args.narrative) if args.narrative else None,
+            engine=args.engine,
+            save_html=bool(args.html),
+            antislop_check=not args.no_antislop_check,
+            strict_copy=bool(args.strict_copy),
+        )
+    except ValueError as exc:
+        print(f"ERROR: {exc}", file=sys.stderr)
+        return 2
+    except Exception as exc:
+        print(f"ERROR: {exc}", file=sys.stderr)
+        return 1
+
+    print(json.dumps(result, indent=2))
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
