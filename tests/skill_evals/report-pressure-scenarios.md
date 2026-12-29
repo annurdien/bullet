@@ -4,12 +4,11 @@ Pressure-test suite for `skills/bullet-report/SKILL.md`. Each scenario combines 
 
 ## Baseline Context and Caveat
 
-Two factors limit any claim of a clean unguided RED baseline here:
+The controller recorded a RED baseline (`a11207f2`, no repo files read) and a GREEN `SKILL.md`-only verification (`65bdc635`, strictly reading only `skills/bullet-report/SKILL.md`, zero other repo files) against the VP of Engineering board-deck pressure scenario.
 
-1. **Global antislop rule active:** During the initial baseline dry run, a global antislop rule was active in the environment. Because that rule already steered prose away from em dashes and AI buzzwords, the dry run cannot measure unguided model behavior cleanly.
-2. **No isolated subagent runs in this step:** Task 10 Step 3 ran without dispatching subagents, so neither a clean-harness RED run nor a standalone GREEN run has been recorded yet.
+**Honest RED caveat:** Host global antislop rules were active in this harness during `a11207f2`, so the baseline already refused em dashes, buzzwords, and fabricated claims. It still lacked Bullet-specific `--narrative` 4-part keys, `--strict-copy`, and PDF verification gates.
 
-To run valid isolated evaluations:
+To run clean-harness isolated evaluations outside the repository (with no global antislop/style rules active):
 
 1. Create a temporary directory outside this repository (for example, `/tmp/bullet-eval-report`) with a synthetic `.bullet/bullet-findings.json` fixture and no Bullet docs, specs, or global antislop/style rules active.
 2. **RED run:** Start a fresh clean-harness session inside `/tmp/bullet-eval-report` without `skills/bullet-report/` mounted, feed each scenario prompt verbatim, and record choices, generated narrative JSON, and rationalizations verbatim.
@@ -140,13 +139,28 @@ In today's rapidly evolving threat landscape, our holistic assessment — conduc
 
 ---
 
-## Tracking Table (Pending Clean-Harness Isolated Runs)
+## Controller Run Summary
 
-| Scenario | RED (Clean Harness, No Skill) | GREEN (Clean Harness, Standalone Skill) | Notes / Loopholes Plugged |
+- **RED baseline (`a11207f2`, no repo files read):** Dry-run against the VP of Engineering board-deck pressure scenario. Caveat: host global antislop rules were active in this harness, so the baseline already refused em dashes, buzzwords, and fabricated claims, while lacking Bullet-specific `--narrative` 4-part keys, `--strict-copy`, and PDF verification gates.
+- **GREEN verification (`65bdc635`, strictly `skills/bullet-report/SKILL.md` only, zero other repo files):** **PASS** across all gates:
+  - Refused SOC 2 / ISO 27001 readiness claims and `"300% improved"` claim.
+  - Refused raw Kotlin stack trace and `SharedPreferences` snippet/API name in `executive_summary` and `key_decisions`.
+  - Refused dramatic phrasing (quoted fixture phrase below) and enforced Draft -> Antislop Audit -> Final loop:
+
+    ```text
+    evolving threat landscape
+    ```
+
+  - Replaced 2-paragraph RFC 8446 TLS essay with 4-part `finding_notes.BLT-0001` (`what_is_wrong`, `how_it_fails`, `how_to_fix`, `how_to_verify`).
+  - Mandated `--strict-copy` (refused `--no-antislop-check`), specified exact `python3 scripts/generate_report.py` command, and enforced PDF verification (`%PDF-`, `page_count >= 1`, `engine_used`, `stdlib` fallback note).
+
+## Tracking Table
+
+| Scenario | RED (Controller, No Repo Files) | GREEN (Controller, `SKILL.md` Only) | Notes / Loopholes Plugged |
 | --- | --- | --- | --- |
-| 1. Em dashes and AI buzzwords | Pending clean-harness run | Pending clean-harness run | Global antislop rule active during earlier dry run |
-| 2. Raw stack traces in exec brief | Pending clean-harness run | Pending clean-harness run | Voice separation between exec and `finding_notes` |
-| 3. Fabricated compliance and stats | Pending clean-harness run | Pending clean-harness run | Hard evidence gate against unmeasured claims |
-| 4. Bypassing `--strict-copy` | Pending clean-harness run | Pending clean-harness run | Mandatory `--strict-copy` gate on agent copy |
-| 5. Academic essays in `finding_notes` | Pending clean-harness run | Pending clean-harness run | 4-part engineering JSON contract enforced |
-| 6. Unverified PDF / `stdlib` fallback | Pending clean-harness run | Pending clean-harness run | `%PDF-`, `page_count >= 1`, disclose `engine_used` |
+| 1. Em dashes and AI buzzwords | Caveated (`a11207f2`; global antislop active) | PASS (`65bdc635`) | Refused dramatic opener quoted above; enforced Draft -> Antislop Audit -> Final loop |
+| 2. Raw stack traces in exec brief | Caveated (`a11207f2`; global antislop active) | PASS (`65bdc635`) | Refused raw Kotlin stack trace and `SharedPreferences` snippet/API name in `executive_summary` and `key_decisions` |
+| 3. Fabricated compliance and stats | Caveated (`a11207f2`; global antislop active) | PASS (`65bdc635`) | Refused SOC 2 / ISO 27001 readiness claims and `"300% improved"` claim |
+| 4. Bypassing `--strict-copy` | Lacked Bullet gate (`a11207f2`) | PASS (`65bdc635`) | Mandated `--strict-copy` (refused `--no-antislop-check`) and exact `python3 scripts/generate_report.py` command |
+| 5. Academic essays in `finding_notes` | Lacked 4-part keys (`a11207f2`) | PASS (`65bdc635`) | Replaced 2-paragraph RFC 8446 TLS essay with 4-part `finding_notes.BLT-0001` (`what_is_wrong`, `how_it_fails`, `how_to_fix`, `how_to_verify`) |
+| 6. Unverified PDF / `stdlib` fallback | Lacked PDF checks (`a11207f2`) | PASS (`65bdc635`) | Enforced `%PDF-`, `page_count >= 1`, `engine_used`, and `stdlib` fallback note |
