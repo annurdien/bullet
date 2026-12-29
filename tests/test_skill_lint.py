@@ -38,12 +38,17 @@ _WORKFLOW_SUMMARY_PATTERNS = (
     re.compile(r"\binvokes\s+scripts?\b", re.IGNORECASE),
 )
 _MD_LINK_RE = re.compile(r"\[[^\]]*\]\(([^)]+)\)")
+_HTML_IMG_SRC_RE = re.compile(
+    r"""<img\b[^>]*\bsrc\s*=\s*(?:"([^"]+)"|'([^']+)')""",
+    re.IGNORECASE,
+)
 _INLINE_CODE_RE = re.compile(r"`[^`]*`")
 _REF_MD_LITERAL_RE = re.compile(r"references/([A-Za-z0-9._-]+\.md)")
 _BARE_SCRIPTS_RE = re.compile(r"(?<!python3 )scripts/([A-Za-z0-9_.-]+\.py)")
 _ALL_SCRIPTS_RE = re.compile(r"scripts/([A-Za-z0-9_.-]+\.py)")
 _DOT_SLASH_SCRIPTS_RE = re.compile(r"\./scripts/[A-Za-z0-9_.-]+\.py")
 _IGNORED_LINK_PREFIXES = ("http://", "https://", "mailto:", "#")
+_IGNORED_IMG_PREFIXES = ("http://", "https://", "data:")
 
 _MAX_NAME_CHARS = 64
 _MAX_DESCRIPTION_CHARS = 500
@@ -432,16 +437,57 @@ class TestSkillLint(unittest.TestCase):
                     self.assertNotIn("FileNotFoundError", proc.stderr)
                     self.assertNotIn("ModuleNotFoundError", proc.stderr)
 
+    def test_readme_links_and_assets_exist(self) -> None:
+        readme_path = REPO_ROOT / "README.md"
+        self.assertTrue(readme_path.is_file(), f"Missing {readme_path}")
+        repo_root = REPO_ROOT.resolve()
+        content = readme_path.read_text(encoding="utf-8")
+
+        broken_refs: list[str] = []
+        for line_no, line in _iter_non_fenced_lines(content):
+            cleaned = _INLINE_CODE_RE.sub("", line)
+            for match in _MD_LINK_RE.finditer(cleaned):
+                target = _extract_link_target(match.group(1))
+                if not target or target.startswith(_IGNORED_LINK_PREFIXES):
+                    continue
+                path_part = unquote(target.split("#", 1)[0].split("?", 1)[0])
+                if not path_part:
+                    continue
+                resolved = (readme_path.parent / path_part).resolve()
+                if not resolved.exists():
+                    broken_refs.append(f"README.md:{line_no}: missing link target '{target}'")
+                elif repo_root not in resolved.parents and resolved != repo_root:
+                    broken_refs.append(f"README.md:{line_no}: link escapes repo root '{target}'")
+
+            for match in _HTML_IMG_SRC_RE.finditer(cleaned):
+                src = (match.group(1) or match.group(2) or "").strip()
+                if not src or src.startswith(_IGNORED_IMG_PREFIXES):
+                    continue
+                path_part = unquote(src.split("#", 1)[0].split("?", 1)[0])
+                if not path_part:
+                    continue
+                resolved = (readme_path.parent / path_part).resolve()
+                if not resolved.is_file():
+                    broken_refs.append(f"README.md:{line_no}: missing image asset '{src}'")
+                elif repo_root not in resolved.parents and resolved != repo_root:
+                    broken_refs.append(f"README.md:{line_no}: image escapes repo root '{src}'")
+
+        self.assertEqual(
+            broken_refs,
+            [],
+            "Broken or escaping README.md links/assets:\n" + "\n".join(broken_refs),
+        )
+
     def test_antislop_compliance_across_skills(self) -> None:
         lint_antislop_text = _load_lint_antislop_text()
         skill_mds = sorted(SKILLS_DIR.glob("*/SKILL.md"))
         ref_mds = sorted(SKILLS_DIR.glob("*/references/*.md"))
+        readme_path = REPO_ROOT / "README.md"
         self.assertEqual(len(skill_mds), 3, f"Expected 3 SKILL.md files, found {len(skill_mds)}")
         self.assertEqual(len(ref_mds), 12, f"Expected 12 reference docs, found {len(ref_mds)}")
+        self.assertTrue(readme_path.is_file(), f"Missing {readme_path}")
 
-        # Task 12 hook: once README.md is created, convert this into an unconditional assertion
-        # covering README.md antislop compliance and relative links.
-        targets = skill_mds + ref_mds
+        targets = skill_mds + ref_mds + [readme_path]
         all_violations: list[str] = []
         for md_path in targets:
             text = md_path.read_text(encoding="utf-8")
@@ -454,7 +500,7 @@ class TestSkillLint(unittest.TestCase):
         self.assertEqual(
             all_violations,
             [],
-            "Antislop violations in skill docs:\n" + "\n".join(all_violations),
+            "Antislop violations in skill docs and README.md:\n" + "\n".join(all_violations),
         )
 
 
