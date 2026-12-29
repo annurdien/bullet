@@ -1,0 +1,465 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:bullet:schemas:bullet-findings:1.0.0",
+  "title": "Bullet Mobile Security Findings",
+  "description": "Canonical machine-readable contract shared by bullet-audit, bullet-resolve, and bullet-report, aligned with OWASP MASVS v2.1.0, MASWE v1.0.0, and MASTG v2.0.0.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema_version",
+    "generated_at",
+    "target",
+    "platforms_detected",
+    "input_mode",
+    "coverage",
+    "summary",
+    "findings"
+  ],
+  "properties": {
+    "schema_version": {
+      "type": "string",
+      "const": "1.0.0"
+    },
+    "generated_at": {
+      "type": "string",
+      "format": "date-time",
+      "description": "ISO-8601 UTC timestamp when this findings file was generated."
+    },
+    "target": {
+      "type": "string",
+      "minLength": 1,
+      "description": "Target project directory or mobile artifact path."
+    },
+    "platforms_detected": {
+      "type": "array",
+      "items": {
+        "type": "string",
+        "enum": [
+          "android",
+          "ios",
+          "flutter",
+          "react-native",
+          "capacitor",
+          "cross-platform"
+        ]
+      },
+      "uniqueItems": true
+    },
+    "input_mode": {
+      "type": "string",
+      "enum": [
+        "source",
+        "binary",
+        "hybrid"
+      ]
+    },
+    "coverage": {
+      "$ref": "#/$defs/coverage"
+    },
+    "summary": {
+      "$ref": "#/$defs/summary"
+    },
+    "findings": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/finding"
+      }
+    }
+  },
+  "$defs": {
+    "coverage": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "mobsf_static",
+        "mobsf_dynamic",
+        "local_static_tools",
+        "local_dynamic_tools",
+        "gaps"
+      ],
+      "properties": {
+        "mobsf_static": {
+          "type": [
+            "boolean",
+            "string"
+          ]
+        },
+        "mobsf_dynamic": {
+          "type": [
+            "boolean",
+            "string"
+          ]
+        },
+        "local_static_tools": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "local_dynamic_tools": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "gaps": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        }
+      }
+    },
+    "summary": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "total_open",
+        "by_severity",
+        "by_fixability",
+        "false_positives",
+        "verified_fixed",
+        "escalated"
+      ],
+      "properties": {
+        "total_open": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "by_severity": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "critical",
+            "high",
+            "medium",
+            "low",
+            "info"
+          ],
+          "properties": {
+            "critical": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "high": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "medium": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "low": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "info": {
+              "type": "integer",
+              "minimum": 0
+            }
+          }
+        },
+        "by_fixability": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "tier-1-auto",
+            "tier-2-guided",
+            "tier-3-human",
+            "binary-only-advisory"
+          ],
+          "properties": {
+            "tier-1-auto": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "tier-2-guided": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "tier-3-human": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "binary-only-advisory": {
+              "type": "integer",
+              "minimum": 0
+            }
+          }
+        },
+        "false_positives": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "verified_fixed": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "escalated": {
+          "type": "integer",
+          "minimum": 0
+        }
+      }
+    },
+    "location": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "file",
+        "start_line",
+        "end_line",
+        "symbol",
+        "component",
+        "artifact"
+      ],
+      "properties": {
+        "file": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "start_line": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "minimum": 1
+        },
+        "end_line": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "minimum": 1
+        },
+        "symbol": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "component": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "artifact": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      }
+    },
+    "triage": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "status",
+        "rationale"
+      ],
+      "properties": {
+        "status": {
+          "type": "string",
+          "enum": [
+            "untriaged",
+            "confirmed",
+            "needs_manual_check",
+            "false_positive"
+          ]
+        },
+        "rationale": {
+          "type": "string"
+        }
+      }
+    },
+    "remediation": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "summary",
+        "reference_doc",
+        "verification_hint"
+      ],
+      "properties": {
+        "summary": {
+          "type": "string"
+        },
+        "reference_doc": {
+          "type": "string"
+        },
+        "verification_hint": {
+          "type": "string"
+        }
+      }
+    },
+    "resolution": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "status",
+        "files_modified",
+        "verified_at",
+        "verification_evidence"
+      ],
+      "properties": {
+        "status": {
+          "type": "string",
+          "enum": [
+            "open",
+            "patched_unverified_toolchain",
+            "patched_awaiting_dynamic_retest",
+            "verified_fixed",
+            "verification_failed",
+            "escalated",
+            "wont_fix"
+          ]
+        },
+        "files_modified": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "verified_at": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "verification_evidence": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      }
+    },
+    "finding": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "id",
+        "title",
+        "severity",
+        "confidence",
+        "platform",
+        "layer",
+        "masvs",
+        "maswe",
+        "mastg",
+        "cwe",
+        "rule_id",
+        "source_tools",
+        "location",
+        "evidence",
+        "triage",
+        "fixability",
+        "remediation",
+        "resolution"
+      ],
+      "properties": {
+        "id": {
+          "type": "string",
+          "pattern": "^BLT-[A-Za-z0-9_-]{4,32}$"
+        },
+        "title": {
+          "type": "string",
+          "minLength": 1
+        },
+        "severity": {
+          "type": "string",
+          "enum": [
+            "critical",
+            "high",
+            "medium",
+            "low",
+            "info"
+          ]
+        },
+        "confidence": {
+          "type": "string",
+          "enum": [
+            "high",
+            "medium",
+            "low"
+          ]
+        },
+        "platform": {
+          "type": "string",
+          "enum": [
+            "android",
+            "ios",
+            "flutter",
+            "react-native",
+            "capacitor",
+            "cross-platform"
+          ]
+        },
+        "layer": {
+          "type": "string",
+          "enum": [
+            "source",
+            "binary",
+            "config",
+            "dependency",
+            "dynamic"
+          ]
+        },
+        "masvs": {
+          "type": "string",
+          "minLength": 1
+        },
+        "maswe": {
+          "type": "string"
+        },
+        "mastg": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "cwe": {
+          "type": "string"
+        },
+        "rule_id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "source_tools": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "minItems": 1
+        },
+        "location": {
+          "$ref": "#/$defs/location"
+        },
+        "evidence": {
+          "type": "string"
+        },
+        "triage": {
+          "$ref": "#/$defs/triage"
+        },
+        "fixability": {
+          "type": "string",
+          "enum": [
+            "tier-1-auto",
+            "tier-2-guided",
+            "tier-3-human",
+            "binary-only-advisory"
+          ]
+        },
+        "remediation": {
+          "$ref": "#/$defs/remediation"
+        },
+        "resolution": {
+          "$ref": "#/$defs/resolution"
+        }
+      }
+    }
+  }
+}

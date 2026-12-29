@@ -1,0 +1,274 @@
+from __future__ import annotations
+
+from pathlib import Path
+import re
+import shutil
+import subprocess
+import unittest
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
+SEMGREP_DIR = REPO_ROOT / "skills" / "bullet-audit" / "assets" / "semgrep"
+SEMGREP_FILES = ("android.yaml", "ios.yaml", "flutter.yaml")
+
+VALID_SEVERITIES = {"ERROR", "WARNING", "INFO"}
+VALID_FIXABILITY = {
+    "tier-1-auto",
+    "tier-2-guided",
+    "tier-3-human",
+    "binary-only-advisory",
+}
+PATTERN_KEYS = {
+    "pattern",
+    "patterns",
+    "pattern-either",
+    "pattern-regex",
+    "pattern-sinks",
+}
+
+
+def _strip_quotes(value: str) -> str:
+    value = value.strip()
+    if len(value) >= 2 and value[0] == value[-1] and value[0] in ("'", '"'):
+        return value[1:-1]
+    return value
+
+
+def _strip_inline_comment(line: str) -> str:
+    in_single = False
+    in_double = False
+    for idx, ch in enumerate(line):
+        if ch == "'" and not in_double:
+            in_single = not in_single
+        elif ch == '"' and not in_single:
+            in_double = not in_double
+        elif ch == "#" and not in_single and not in_double:
+            if idx == 0 or line[idx - 1].isspace():
+                return line[:idx].rstrip()
+    return line.rstrip()
+
+
+def _parse_semgrep_rules_stdlib(text: str) -> list[dict[str, object]]:
+    """Minimal pure-stdlib structural parser for Semgrep YAML rule files."""
+    lines = text.splitlines()
+    found_rules_key = False
+    rules: list[dict[str, object]] = []
+    current: dict[str, object] | None = None
+    section: str | None = None
+    section_indent = 0
+    block_key: str | None = None
+    block_indent = 0
+    block_lines: list[str] = []
+
+    def flush_block() -> None:
+        nonlocal block_key, block_lines
+        if current is not None and block_key is not None:
+            current[block_key] = "\n".join(block_lines).strip()
+        block_key = None
+        block_lines = []
+
+    for raw_line in lines:
+        if block_key is not None:
+            stripped = raw_line.strip()
+            indent = len(raw_line) - len(raw_line.lstrip(" "))
+            if stripped == "" or indent > block_indent:
+                block_lines.append(stripped)
+                continue
+            flush_block()
+
+        cleaned = _strip_inline_comment(raw_line)
+        if not cleaned.strip():
+            continue
+
+        indent = len(cleaned) - len(cleaned.lstrip(" "))
+        stripped = cleaned.strip()
+
+        if indent == 0:
+            if stripped == "rules:":
+                found_rules_key = True
+                continue
+            raise ValueError(f"Unexpected top-level YAML key: {stripped!r}")
+
+        if not found_rules_key:
+            raise ValueError("Entries appeared before top-level 'rules:' key")
+
+        if indent == 2 and stripped.startswith("- "):
+            if current is not None:
+                rules.append(current)
+            current = {"metadata": {}, "languages": [], "_pattern_keys": set()}
+            section = None
+            first = stripped[2:].strip()
+            if ":" in first:
+                k, v = first.split(":", 1)
+                current[k.strip()] = _strip_quotes(v)
+            continue
+
+        if current is None:
+            raise ValueError(f"Unexpected indented content before first rule: {stripped!r}")
+
+        if indent == 4 and ":" in stripped:
+            section = None
+            key, rest = stripped.split(":", 1)
+            key = key.strip()
+            rest = rest.strip()
+            if key in PATTERN_KEYS:
+                current["_pattern_keys"].add(key)  # type: ignore[union-attr]
+            if key == "metadata" and rest == "":
+                section = "metadata"
+                section_indent = indent
+                continue
+            if key == "languages":
+                if rest.startswith("[") and rest.endswith("]"):
+                    items = [
+                        _strip_quotes(item)
+                        for item in rest[1:-1].split(",")
+                        if item.strip()
+                    ]
+                    current["languages"] = items
+                else:
+                    section = "languages"
+                    section_indent = indent
+                continue
+            if rest in ("|", "|-", ">", ">-"):
+                block_key = key
+                block_indent = indent
+                block_lines = []
+                continue
+            current[key] = _strip_quotes(rest)
+            continue
+
+        if section == "metadata" and indent > section_indent and ":" in stripped:
+            key, rest = stripped.split(":", 1)
+            meta = current["metadata"]
+            assert isinstance(meta, dict)
+            rest = rest.strip()
+            if rest.startswith("[") and rest.endswith("]"):
+                meta[key.strip()] = [
+                    _strip_quotes(item) for item in rest[1:-1].split(",") if item.strip()
+                ]
+            else:
+                meta[key.strip()] = _strip_quotes(rest)
+            continue
+
+        if section == "languages" and indent > section_indent and stripped.startswith("- "):
+            langs = current["languages"]
+            assert isinstance(langs, list)
+            langs.append(_strip_quotes(stripped[2:]))
+            continue
+
+    flush_block()
+    if current is not None:
+        rules.append(current)
+
+    if not found_rules_key:
+        raise ValueError("Missing top-level 'rules:' key")
+    return rules
+
+
+class TestSemgrepRules(unittest.TestCase):
+    def test_rules_structure_and_metadata(self) -> None:
+        for filename in SEMGREP_FILES:
+            path = SEMGREP_DIR / filename
+            self.assertTrue(path.is_file(), f"Missing Semgrep ruleset: {path}")
+            content = path.read_text(encoding="utf-8")
+            self.assertNotIn("\u2014", content, f"Em dash found in {filename}")
+
+            rules = _parse_semgrep_rules_stdlib(content)
+            self.assertGreaterEqual(
+                len(rules),
+                6,
+                f"{filename} must define at least 6 rules, found {len(rules)}",
+            )
+
+            seen_ids: set[str] = set()
+            for rule in rules:
+                rule_id = rule.get("id")
+                self.assertIsInstance(rule_id, str)
+                assert isinstance(rule_id, str)
+                self.assertTrue(rule_id, f"Empty rule id in {filename}")
+                self.assertNotIn(rule_id, seen_ids, f"Duplicate rule id {rule_id}")
+                seen_ids.add(rule_id)
+
+                severity = rule.get("severity")
+                self.assertIn(
+                    severity,
+                    VALID_SEVERITIES,
+                    f"Invalid severity {severity!r} in {rule_id}",
+                )
+
+                languages = rule.get("languages")
+                self.assertIsInstance(languages, list)
+                assert isinstance(languages, list)
+                self.assertGreater(
+                    len(languages), 0, f"Empty languages list in {rule_id}"
+                )
+
+                message = rule.get("message")
+                self.assertIsInstance(message, str)
+                assert isinstance(message, str)
+                self.assertGreater(len(message), 10, f"Message too short in {rule_id}")
+
+                pattern_keys = rule.get("_pattern_keys")
+                self.assertTrue(
+                    bool(pattern_keys),
+                    f"Rule {rule_id} missing pattern directive",
+                )
+
+                meta = rule.get("metadata")
+                self.assertIsInstance(meta, dict)
+                assert isinstance(meta, dict)
+
+                masvs = str(meta.get("masvs", ""))
+                self.assertRegex(
+                    masvs,
+                    r"^MASVS-[A-Z]+-\d+$",
+                    f"Invalid metadata.masvs {masvs!r} in {rule_id}",
+                )
+
+                maswe = str(meta.get("maswe", ""))
+                self.assertRegex(
+                    maswe,
+                    r"^MASWE-\d{4}$",
+                    f"Invalid metadata.maswe {maswe!r} in {rule_id}",
+                )
+
+                cwe = meta.get("cwe")
+                if isinstance(cwe, list):
+                    self.assertGreater(len(cwe), 0, f"Empty metadata.cwe in {rule_id}")
+                    cwe_check = str(cwe[0])
+                else:
+                    cwe_check = str(cwe or "")
+                self.assertRegex(
+                    cwe_check,
+                    r"^CWE-\d+",
+                    f"Invalid metadata.cwe {cwe!r} in {rule_id}",
+                )
+
+                fixability = str(meta.get("fixability", ""))
+                self.assertIn(
+                    fixability,
+                    VALID_FIXABILITY,
+                    f"Invalid metadata.fixability {fixability!r} in {rule_id}",
+                )
+
+    def test_semgrep_cli_validation(self) -> None:
+        semgrep_bin = shutil.which("semgrep")
+        if semgrep_bin is None:
+            self.skipTest("semgrep CLI not installed on host")
+
+        for filename in SEMGREP_FILES:
+            path = SEMGREP_DIR / filename
+            proc = subprocess.run(
+                [semgrep_bin, "--validate", "--config", str(path)],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(
+                proc.returncode,
+                0,
+                f"semgrep --validate failed for {filename}:\n{proc.stdout}\n{proc.stderr}",
+            )
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -1,0 +1,116 @@
+rules:
+  - id: bullet-flutter-bad-certificate-callback-true
+    severity: ERROR
+    languages:
+      - dart
+    message: >-
+      HttpClient.badCertificateCallback unconditionally returns true, bypassing
+      TLS certificate validation and exposing traffic to interception. Remove the
+      override in production builds and use SecurityContext or validated
+      certificate pinning if custom trust roots are required.
+    metadata:
+      masvs: MASVS-NETWORK-1
+      maswe: MASWE-0027
+      cwe: CWE-295
+      fixability: tier-2-guided
+    pattern-regex: 'badCertificateCallback\s*=\s*\([^)]*\)\s*(?:=>\s*true|\{\s*return\s+true\s*;?\s*\})'
+
+  - id: bullet-flutter-deprecated-encrypted-shared-preferences
+    severity: WARNING
+    languages:
+      - dart
+    message: >-
+      flutter_secure_storage encryptedSharedPreferences: true is deprecated in
+      v10 and removed in v11 because Android deprecated
+      androidx.security:security-crypto. Migrate to default Tink-backed
+      AndroidOptions with migrateWithBackup: true so existing user data is not
+      lost during upgrade.
+    metadata:
+      masvs: MASVS-CODE-3
+      maswe: MASWE-0046
+      cwe: CWE-477
+      fixability: tier-2-guided
+    pattern-regex: 'encryptedSharedPreferences\s*:\s*true'
+
+  - id: bullet-flutter-shared-preferences-sensitive-key
+    severity: WARNING
+    languages:
+      - dart
+    message: >-
+      SharedPreferences.setString writes a sensitive key name in plaintext on
+      device storage. Store authentication tokens, passwords, and secrets in
+      flutter_secure_storage (v10+ default Tink storage on Android and Keychain
+      on iOS) instead of SharedPreferences.
+    metadata:
+      masvs: MASVS-STORAGE-1
+      maswe: MASWE-0001
+      cwe: CWE-312
+      fixability: tier-2-guided
+    pattern-regex: '\.setString\(\s*[''"][^''"]*(?:token|password|passwd|secret|api_?key|jwt|session|bearer|credential)[^''"]*[''"]'
+
+  - id: bullet-flutter-hardcoded-secret
+    severity: ERROR
+    languages:
+      - dart
+    message: >-
+      Potential hardcoded secret or cloud API credential found in Dart source.
+      Strings compiled into Flutter AOT binaries (libapp.so) are recoverable
+      with tools like Blutter. Remove the credential from client code, rotate
+      it with the provider, and proxy privileged calls through a backend.
+    metadata:
+      masvs: MASVS-STORAGE-1
+      maswe: MASWE-0004
+      cwe: CWE-798
+      fixability: tier-3-human
+    pattern-regex: '(?:AKIA[0-9A-Z]{16}|AIza[0-9A-Za-z_-]{35}|sk_live_[0-9A-Za-z]{16,}|gh[po]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,})'
+
+  - id: bullet-flutter-cleartext-http-endpoint
+    severity: WARNING
+    languages:
+      - dart
+    message: >-
+      Hardcoded cleartext http:// endpoint found in Dart code. Non-local HTTP
+      requests transmit payloads and headers without encryption. Switch the
+      endpoint to https:// and verify Android Network Security Config and iOS
+      ATS block cleartext traffic.
+    metadata:
+      masvs: MASVS-NETWORK-1
+      maswe: MASWE-0026
+      cwe: CWE-319
+      fixability: tier-2-guided
+    pattern-regex: '[''"]http://(?!localhost|127\.0\.0\.1|10\.0\.2\.2)[^''"]+[''"]'
+
+  - id: bullet-flutter-secure-storage-missing-migrate-with-backup
+    severity: WARNING
+    languages:
+      - dart
+    message: >-
+      AndroidOptions is configured without migrateWithBackup. When upgrading
+      flutter_secure_storage to v10+, omitting migrateWithBackup: true risks
+      leaving legacy values unreadable after migration away from deprecated
+      EncryptedSharedPreferences. Also verify resetOnError behavior before
+      release.
+    metadata:
+      masvs: MASVS-STORAGE-1
+      maswe: MASWE-0001
+      cwe: CWE-312
+      fixability: tier-2-guided
+    patterns:
+      - pattern-regex: 'AndroidOptions\([^)]*\)'
+      - pattern-not-regex: 'migrateWithBackup'
+
+  - id: bullet-flutter-secure-storage-reset-on-error
+    severity: WARNING
+    languages:
+      - dart
+    message: >-
+      AndroidOptions enables resetOnError: true. Transient Android Keystore
+      errors can trigger silent deletion of all stored keys and user tokens.
+      Disable resetOnError unless explicit data-loss recovery prompts handle
+      missing credentials safely.
+    metadata:
+      masvs: MASVS-STORAGE-1
+      maswe: MASWE-0001
+      cwe: CWE-755
+      fixability: tier-2-guided
+    pattern-regex: 'resetOnError\s*:\s*true'

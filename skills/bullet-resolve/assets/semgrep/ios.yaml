@@ -1,0 +1,129 @@
+rules:
+  - id: bullet-ios-keychain-accessible-always
+    severity: ERROR
+    languages:
+      - swift
+    message: >-
+      Keychain item uses deprecated kSecAttrAccessibleAlways or
+      kSecAttrAccessibleAlwaysThisDeviceOnly. Data remains readable before first
+      unlock and when the device is locked. Use
+      kSecAttrAccessibleWhenUnlockedThisDeviceOnly or
+      kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly for background tasks.
+    metadata:
+      masvs: MASVS-STORAGE-1
+      maswe: MASWE-0001
+      cwe: CWE-311
+      fixability: tier-1-auto
+    pattern-either:
+      - pattern: kSecAttrAccessibleAlways
+      - pattern: kSecAttrAccessibleAlwaysThisDeviceOnly
+
+  - id: bullet-ios-userdefaults-sensitive-data
+    severity: WARNING
+    languages:
+      - swift
+    message: >-
+      UserDefaults stores a key name associated with credentials or secrets.
+      UserDefaults writes unencrypted property lists to the app sandbox. Store
+      tokens, passwords, and API keys in the iOS Keychain with strict
+      accessibility attributes instead.
+    metadata:
+      masvs: MASVS-STORAGE-1
+      maswe: MASWE-0001
+      cwe: CWE-312
+      fixability: tier-2-guided
+    patterns:
+      - pattern-either:
+          - pattern: UserDefaults.standard.set($VAL, forKey: $KEY)
+          - pattern: $UD.set($VAL, forKey: $KEY)
+      - metavariable-regex:
+          metavariable: $KEY
+          regex: '(?i).*(token|password|passwd|secret|api[_-]?key|jwt|session|credential|auth).*'
+
+  - id: bullet-ios-ats-allows-arbitrary-loads
+    severity: ERROR
+    languages:
+      - xml
+    message: >-
+      Info.plist disables App Transport Security with
+      NSAllowsArbitraryLoads set to true. This permits cleartext HTTP requests
+      across the app and weakens TLS enforcement. Remove the global override
+      and use scoped NSExceptionDomains only if a legacy host cannot be
+      upgraded.
+    metadata:
+      masvs: MASVS-NETWORK-1
+      maswe: MASWE-0026
+      cwe: CWE-319
+      fixability: tier-1-auto
+    pattern-regex: '<key>\s*NSAllowsArbitraryLoads\s*</key>\s*<true\s*/>'
+
+  - id: bullet-ios-ats-allows-arbitrary-loads-in-webview
+    severity: WARNING
+    languages:
+      - xml
+    message: >-
+      Info.plist enables NSAllowsArbitraryLoadsInWebContent. Embedded web views
+      can load unencrypted HTTP content, exposing sessions and allowing script
+      injection in transit. Remove this key unless strictly documented and
+      scoped.
+    metadata:
+      masvs: MASVS-NETWORK-1
+      maswe: MASWE-0026
+      cwe: CWE-319
+      fixability: tier-1-auto
+    pattern-regex: '<key>\s*NSAllowsArbitraryLoadsInWebContent\s*</key>\s*<true\s*/>'
+
+  - id: bullet-ios-deprecated-uiwebview
+    severity: WARNING
+    languages:
+      - swift
+    message: >-
+      Deprecated UIWebView reference detected. UIWebView no longer receives
+      security updates and is rejected by App Store review. Migrate web
+      rendering to WKWebView with restricted navigation policies.
+    metadata:
+      masvs: MASVS-CODE-3
+      maswe: MASWE-0046
+      cwe: CWE-477
+      fixability: tier-2-guided
+    pattern-either:
+      - pattern: UIWebView(...)
+      - pattern: 'var $X: UIWebView'
+      - pattern: 'let $X: UIWebView'
+
+  - id: bullet-ios-urlsession-trust-bypass
+    severity: ERROR
+    languages:
+      - swift
+    message: >-
+      URLSession challenge handler passes URLCredential(trust:) directly to
+      completionHandler(.useCredential, ...) without evaluating the server
+      trust object. Verify trust explicitly with SecTrustEvaluateWithError and
+      validate expected host and public key pins before accepting credentials.
+    metadata:
+      masvs: MASVS-NETWORK-1
+      maswe: MASWE-0027
+      cwe: CWE-295
+      fixability: tier-2-guided
+    patterns:
+      - pattern: $HANDLER(.useCredential, URLCredential(trust: $TRUST))
+      - pattern-not-inside: |
+          if SecTrustEvaluateWithError($TRUST, ...) {
+            ...
+          }
+
+  - id: bullet-ios-lacontext-boolean-auth-gate
+    severity: WARNING
+    languages:
+      - swift
+    message: >-
+      LAContext.evaluatePolicy performs boolean-only local authentication. On
+      instrumented devices, attackers can override the boolean callback without
+      passing biometrics. Protect sensitive secrets and actions using Keychain
+      items guarded by SecAccessControl and biometryCurrentSet.
+    metadata:
+      masvs: MASVS-AUTH-2
+      maswe: MASWE-0020
+      cwe: CWE-287
+      fixability: tier-2-guided
+    pattern: $CTX.evaluatePolicy($POLICY, localizedReason: $REASON, reply: $REPLY)

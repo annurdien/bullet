@@ -1,0 +1,204 @@
+rules:
+  - id: bullet-android-deprecated-encrypted-shared-preferences
+    severity: WARNING
+    languages:
+      - java
+      - kotlin
+    message: >-
+      Deprecated androidx.security:security-crypto API detected.
+      EncryptedSharedPreferences and MasterKeys are deprecated and no longer
+      receive active feature updates. Migrate sensitive key-value storage to
+      Jetpack DataStore encrypted with Google Tink
+      (androidx.datastore:datastore-tink).
+    metadata:
+      masvs: MASVS-CODE-3
+      maswe: MASWE-0046
+      cwe: CWE-477
+      fixability: tier-2-guided
+    pattern-either:
+      - pattern: EncryptedSharedPreferences.create(...)
+      - pattern: MasterKeys.getOrCreate(...)
+      - pattern: MasterKey.Builder(...)
+
+  - id: bullet-android-pending-intent-mutable-or-unflagged
+    severity: ERROR
+    languages:
+      - java
+      - kotlin
+    message: >-
+      PendingIntent is created with FLAG_MUTABLE or without FLAG_IMMUTABLE.
+      Mutable or unflagged PendingIntents let receiving apps redirect intents
+      or inject extras. Set PendingIntent.FLAG_IMMUTABLE unless the receiving
+      API requires mutability with an explicit target component.
+    metadata:
+      masvs: MASVS-PLATFORM-1
+      maswe: MASWE-0032
+      cwe: CWE-926
+      fixability: tier-1-auto
+    pattern-either:
+      - patterns:
+          - pattern-either:
+              - pattern: PendingIntent.getActivity($CTX, $REQ, $INTENT, $FLAGS, ...)
+              - pattern: PendingIntent.getBroadcast($CTX, $REQ, $INTENT, $FLAGS, ...)
+              - pattern: PendingIntent.getService($CTX, $REQ, $INTENT, $FLAGS, ...)
+              - pattern: PendingIntent.getForegroundService($CTX, $REQ, $INTENT, $FLAGS, ...)
+          - metavariable-regex:
+              metavariable: $FLAGS
+              regex: '.*FLAG_MUTABLE.*'
+      - patterns:
+          - pattern-either:
+              - pattern: PendingIntent.getActivity($CTX, $REQ, $INTENT, $FLAGS)
+              - pattern: PendingIntent.getBroadcast($CTX, $REQ, $INTENT, $FLAGS)
+              - pattern: PendingIntent.getService($CTX, $REQ, $INTENT, $FLAGS)
+              - pattern: PendingIntent.getForegroundService($CTX, $REQ, $INTENT, $FLAGS)
+          - pattern-not: PendingIntent.getActivity($CTX, $REQ, $INTENT, <... PendingIntent.FLAG_IMMUTABLE ...>)
+          - pattern-not: PendingIntent.getBroadcast($CTX, $REQ, $INTENT, <... PendingIntent.FLAG_IMMUTABLE ...>)
+          - pattern-not: PendingIntent.getService($CTX, $REQ, $INTENT, <... PendingIntent.FLAG_IMMUTABLE ...>)
+          - pattern-not: PendingIntent.getForegroundService($CTX, $REQ, $INTENT, <... PendingIntent.FLAG_IMMUTABLE ...>)
+          - metavariable-regex:
+              metavariable: $FLAGS
+              regex: '^(?!.*FLAG_IMMUTABLE).*$'
+
+  - id: bullet-android-webview-file-access
+    severity: ERROR
+    languages:
+      - java
+      - kotlin
+    message: >-
+      WebView enables file system or universal file URL access. If the WebView
+      loads untrusted content, scripts can read local app files. Set
+      setAllowFileAccess(false), setAllowFileAccessFromFileURLs(false), and
+      setAllowUniversalAccessFromFileURLs(false), and serve bundled assets via
+      WebViewAssetLoader.
+    metadata:
+      masvs: MASVS-PLATFORM-2
+      maswe: MASWE-0034
+      cwe: CWE-200
+      fixability: tier-1-auto
+    pattern-either:
+      - pattern: $SETTINGS.setAllowFileAccess(true)
+      - pattern: $SETTINGS.setAllowFileAccessFromFileURLs(true)
+      - pattern: $SETTINGS.setAllowUniversalAccessFromFileURLs(true)
+      - pattern: $SETTINGS.allowFileAccess = true
+      - pattern: $SETTINGS.allowFileAccessFromFileURLs = true
+      - pattern: $SETTINGS.allowUniversalAccessFromFileURLs = true
+
+  - id: bullet-android-webview-add-javascript-interface
+    severity: WARNING
+    languages:
+      - java
+      - kotlin
+    message: >-
+      WebView exposes a native object via addJavascriptInterface. Any script
+      running in that WebView can invoke methods annotated with
+      @JavascriptInterface. Restrict navigation to trusted HTTPS origins or
+      replace with WebViewCompat.addWebMessageListener and an explicit origin
+      allowlist.
+    metadata:
+      masvs: MASVS-PLATFORM-2
+      maswe: MASWE-0033
+      cwe: CWE-749
+      fixability: tier-2-guided
+    pattern: $WV.addJavascriptInterface($OBJ, $NAME)
+
+  - id: bullet-android-biometric-prompt-no-crypto-object
+    severity: WARNING
+    languages:
+      - java
+      - kotlin
+    message: >-
+      BiometricPrompt.authenticate is called without a CryptoObject. Event-only
+      biometric checks return a boolean result that can be bypassed on rooted
+      or instrumented devices. Bind sensitive operations to a Keystore key via
+      BiometricPrompt.CryptoObject.
+    metadata:
+      masvs: MASVS-AUTH-2
+      maswe: MASWE-0020
+      cwe: CWE-287
+      fixability: tier-2-guided
+    pattern: $PROMPT.authenticate($INFO)
+
+  - id: bullet-android-permissive-trust-manager
+    severity: ERROR
+    languages:
+      - java
+      - kotlin
+    message: >-
+      X509TrustManager implements an empty checkServerTrusted method, which
+      accepts any server certificate and disables TLS authentication. Remove
+      the custom trust manager and rely on platform validation and Android
+      Network Security Configuration.
+    metadata:
+      masvs: MASVS-NETWORK-1
+      maswe: MASWE-0027
+      cwe: CWE-295
+      fixability: tier-2-guided
+    pattern-regex: '(?:void|fun)\s+checkServerTrusted\s*\([^)]*\)\s*(?:throws\s+[^{]+)?\{\s*(?://[^\n]*\n\s*|/\*[\s\S]*?\*/\s*)?\}'
+
+  - id: bullet-android-allow-all-hostname-verifier
+    severity: ERROR
+    languages:
+      - java
+      - kotlin
+    message: >-
+      Hostname verification is disabled via ALLOW_ALL_HOSTNAME_VERIFIER or
+      AllowAllHostnameVerifier. Attackers presenting a certificate for any
+      domain can intercept traffic. Use default strict hostname verification.
+    metadata:
+      masvs: MASVS-NETWORK-1
+      maswe: MASWE-0027
+      cwe: CWE-297
+      fixability: tier-2-guided
+    pattern-either:
+      - pattern: SSLSocketFactory.ALLOW_ALL_HOSTNAME_VERIFIER
+      - pattern: org.apache.http.conn.ssl.SSLSocketFactory.ALLOW_ALL_HOSTNAME_VERIFIER
+      - pattern: new AllowAllHostnameVerifier(...)
+      - pattern: AllowAllHostnameVerifier(...)
+
+  - id: bullet-android-manifest-debuggable
+    severity: ERROR
+    languages:
+      - xml
+    message: >-
+      AndroidManifest.xml sets android:debuggable="true". Shipping a debuggable
+      build lets local users attach debuggers and inspect app memory and
+      private storage. Remove android:debuggable="true" or set it to "false"
+      for release builds.
+    metadata:
+      masvs: MASVS-RESILIENCE-4
+      maswe: MASWE-0063
+      cwe: CWE-489
+      fixability: tier-1-auto
+    pattern-regex: 'android:debuggable\s*=\s*"true"'
+
+  - id: bullet-android-manifest-allow-backup
+    severity: WARNING
+    languages:
+      - xml
+    message: >-
+      AndroidManifest.xml sets android:allowBackup="true". App data can be
+      copied through device backups unless sensitive directories are excluded.
+      Set android:allowBackup="false" or configure android:dataExtractionRules
+      and android:fullBackupContent to exclude secrets and tokens.
+    metadata:
+      masvs: MASVS-STORAGE-2
+      maswe: MASWE-0006
+      cwe: CWE-530
+      fixability: tier-1-auto
+    pattern-regex: 'android:allowBackup\s*=\s*"true"'
+
+  - id: bullet-android-manifest-cleartext-traffic
+    severity: ERROR
+    languages:
+      - xml
+    message: >-
+      AndroidManifest.xml sets android:usesCleartextTraffic="true". Plaintext
+      HTTP exposes credentials and session tokens to interception on untrusted
+      networks. Set android:usesCleartextTraffic="false" and restrict any local
+      debug exceptions via network_security_config.xml.
+    metadata:
+      masvs: MASVS-NETWORK-1
+      maswe: MASWE-0026
+      cwe: CWE-319
+      fixability: tier-1-auto
+    pattern-regex: 'android:usesCleartextTraffic\s*=\s*"true"'

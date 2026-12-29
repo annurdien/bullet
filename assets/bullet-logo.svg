@@ -1,0 +1,86 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 640 160" width="640" height="160" role="img" aria-labelledby="bullet-title bullet-desc">
+  <title id="bullet-title">Bullet</title>
+  <desc id="bullet-desc">Geometric BULLET wordmark pierced horizontally by a metallic copper and amber bullet with crimson motion lines.</desc>
+  <defs>
+    <linearGradient id="bg-slate" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#0F172A"/>
+      <stop offset="52%" stop-color="#131D33"/>
+      <stop offset="100%" stop-color="#0B1120"/>
+    </linearGradient>
+    <linearGradient id="entry-streak" x1="0%" y1="0%" x2="100%" y2="0%">
+      <stop offset="0%" stop-color="#DC2626" stop-opacity="0"/>
+      <stop offset="55%" stop-color="#DC2626" stop-opacity="0.72"/>
+      <stop offset="100%" stop-color="#F59E0B" stop-opacity="0.95"/>
+    </linearGradient>
+    <linearGradient id="core-tracer" x1="0%" y1="0%" x2="100%" y2="0%">
+      <stop offset="0%" stop-color="#DC2626" stop-opacity="0.2"/>
+      <stop offset="22%" stop-color="#EF4444" stop-opacity="0.9"/>
+      <stop offset="72%" stop-color="#F59E0B" stop-opacity="0.95"/>
+      <stop offset="100%" stop-color="#FDE68A" stop-opacity="1"/>
+    </linearGradient>
+    <linearGradient id="exit-wake" x1="0%" y1="0%" x2="100%" y2="0%">
+      <stop offset="0%" stop-color="#DC2626" stop-opacity="0"/>
+      <stop offset="60%" stop-color="#DC2626" stop-opacity="0.38"/>
+      <stop offset="100%" stop-color="#F59E0B" stop-opacity="0.65"/>
+    </linearGradient>
+    <linearGradient id="bullet-metal" x1="0%" y1="0%" x2="0%" y2="100%">
+      <stop offset="0%" stop-color="#78350F"/>
+      <stop offset="18%" stop-color="#D97706"/>
+      <stop offset="34%" stop-color="#FDE68A"/>
+      <stop offset="50%" stop-color="#F59E0B"/>
+      <stop offset="76%" stop-color="#B45309"/>
+      <stop offset="100%" stop-color="#451A03"/>
+    </linearGradient>
+    <linearGradient id="bullet-band" x1="0%" y1="0%" x2="0%" y2="100%">
+      <stop offset="0%" stop-color="#92400E"/>
+      <stop offset="40%" stop-color="#FBBF24"/>
+      <stop offset="100%" stop-color="#451A03"/>
+    </linearGradient>
+    <mask id="pierce-cut">
+      <rect x="0" y="0" width="640" height="160" fill="#FFFFFF"/>
+      <rect x="96" y="76" width="404" height="8" fill="#000000"/>
+    </mask>
+  </defs>
+
+  <rect x="1" y="1" width="638" height="158" rx="16" fill="url(#bg-slate)" stroke="#334155" stroke-width="1.5"/>
+
+  <line x1="22" y1="22" x2="36" y2="22" stroke="#475569" stroke-width="1.2"/>
+  <line x1="22" y1="22" x2="22" y2="36" stroke="#475569" stroke-width="1.2"/>
+  <line x1="618" y1="22" x2="604" y2="22" stroke="#475569" stroke-width="1.2"/>
+  <line x1="618" y1="22" x2="618" y2="36" stroke="#475569" stroke-width="1.2"/>
+  <line x1="22" y1="138" x2="36" y2="138" stroke="#475569" stroke-width="1.2"/>
+  <line x1="22" y1="138" x2="22" y2="124" stroke="#475569" stroke-width="1.2"/>
+  <line x1="618" y1="138" x2="604" y2="138" stroke="#475569" stroke-width="1.2"/>
+  <line x1="618" y1="138" x2="618" y2="124" stroke="#475569" stroke-width="1.2"/>
+
+  <polygon points="44,80 104,76.5 104,83.5" fill="url(#entry-streak)"/>
+  <line x1="56" y1="80" x2="104" y2="80" stroke="#FCA5A5" stroke-width="1.2" stroke-opacity="0.85"/>
+
+  <g mask="url(#pierce-cut)" fill="#F8FAFC" fill-rule="evenodd">
+    <path d="M104 36 H142 C152 36 158 43 158 55 C158 64 153 72 145 75 C155 78 161 86 161 98 C161 113 152 124 139 124 H104 Z M121 51 H137 C141 51 143 54 143 59 C143 64 141 68 137 68 H121 Z M121 88 H139 C144 88 146 91 146 98 C146 105 144 109 139 109 H121 Z"/>
+    <path d="M177 36 H194 V94 C194 104 199 109 205 109 C211 109 216 104 216 94 V36 H233 V95 C233 114 221 125 205 125 C189 125 177 114 177 95 Z"/>
+    <path d="M249 36 H266 V108 H296 V124 H249 Z"/>
+    <path d="M310 36 H327 V108 H357 V124 H310 Z"/>
+    <path d="M373 36 H424 V52 H390 V72 H418 V88 H390 V108 H424 V124 H373 Z"/>
+    <path d="M438 36 H494 V52 H474.5 V124 H457.5 V52 H438 Z"/>
+  </g>
+
+  <rect x="104" y="78" width="388" height="4" rx="1" fill="url(#core-tracer)"/>
+  <line x1="104" y1="80" x2="492" y2="80" stroke="#FEF3C7" stroke-width="1" stroke-opacity="0.72"/>
+
+  <polygon points="472,77 495,69 495,91 472,83" fill="url(#exit-wake)"/>
+
+  <polygon points="101,67 104,74 97,71" fill="#DC2626" fill-opacity="0.88"/>
+  <polygon points="101,93 104,86 96,89" fill="#F59E0B" fill-opacity="0.8"/>
+  <polygon points="478,68 485,73 477,74" fill="#F59E0B" fill-opacity="0.9"/>
+  <polygon points="478,92 486,87 477,86" fill="#DC2626" fill-opacity="0.85"/>
+
+  <path d="M492 68.5 L502 66 H532 C553 66 571 71.5 588 80 C571 88.5 553 94 532 94 H502 L492 91.5 Z" fill="url(#bullet-metal)"/>
+  <rect x="506" y="66.2" width="4" height="27.6" fill="url(#bullet-band)"/>
+  <line x1="510" y1="66.4" x2="510" y2="93.6" stroke="#78350F" stroke-width="1.2"/>
+  <line x1="502" y1="66.4" x2="502" y2="93.6" stroke="#FDE68A" stroke-width="0.9" stroke-opacity="0.65"/>
+  <path d="M526 71.2 C547 71.6 565 75.2 579 79.4" fill="none" stroke="#FEF9C3" stroke-width="1.8" stroke-linecap="round" stroke-opacity="0.72"/>
+  <path d="M492 68.5 L502 66 H532 C553 66 571 71.5 588 80 C571 88.5 553 94 532 94 H502 L492 91.5 Z" fill="none" stroke="#451A03" stroke-width="0.9" stroke-opacity="0.8"/>
+
+  <line x1="594" y1="80" x2="612" y2="80" stroke="#DC2626" stroke-width="1.4" stroke-linecap="round" stroke-opacity="0.7"/>
+</svg>
