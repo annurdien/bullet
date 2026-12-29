@@ -35,10 +35,41 @@ rules:
     patterns:
       - pattern-either:
           - pattern: UserDefaults.standard.set($VAL, forKey: $KEY)
-          - pattern: $UD.set($VAL, forKey: $KEY)
+          - pattern: UserDefaults(...).set($VAL, forKey: $KEY)
+          - patterns:
+              - pattern: $UD.set($VAL, forKey: $KEY)
+              - pattern-either:
+                  - pattern-inside: |
+                      let $UD = UserDefaults.standard
+                      ...
+                  - pattern-inside: |
+                      var $UD = UserDefaults.standard
+                      ...
+                  - pattern-inside: |
+                      let $UD = UserDefaults(...)
+                      ...
+                  - pattern-inside: |
+                      var $UD = UserDefaults(...)
+                      ...
+                  - pattern-inside: |
+                      let $UD: UserDefaults = ...
+                      ...
+                  - pattern-inside: |
+                      var $UD: UserDefaults = ...
+                      ...
+                  - pattern-inside: |
+                      let $UD: UserDefaults
+                      ...
+                  - pattern-inside: |
+                      var $UD: UserDefaults
+                      ...
+                  - pattern-inside: |
+                      func $FN(..., $UD: UserDefaults, ...) {
+                        ...
+                      }
       - metavariable-regex:
           metavariable: $KEY
-          regex: '(?i).*(token|password|passwd|secret|api[_-]?key|jwt|session|credential|auth).*'
+          regex: '(?i).*(token|password|passwd|secret|api[_-]?key|jwt|session|credential|auth[_-]?token|auth[_-]?key|authorization|bearer|\bauth\b).*'
 
   - id: bullet-ios-ats-allows-arbitrary-loads
     severity: ERROR
@@ -109,6 +140,26 @@ rules:
       - pattern: $HANDLER(.useCredential, URLCredential(trust: $TRUST))
       - pattern-not-inside: |
           if SecTrustEvaluateWithError($TRUST, ...) {
+            ...
+          }
+      - pattern-not-inside: |
+          if ..., SecTrustEvaluateWithError($TRUST, ...) {
+            ...
+          }
+      - pattern-not-inside: |
+          guard SecTrustEvaluateWithError($TRUST, ...) else {
+            ...
+          }
+          ...
+      - pattern-not-inside: |
+          guard ..., SecTrustEvaluateWithError($TRUST, ...) else {
+            ...
+          }
+          ...
+      - pattern-not-inside: |
+          let $OK = SecTrustEvaluateWithError($TRUST, ...)
+          ...
+          if $OK {
             ...
           }
 

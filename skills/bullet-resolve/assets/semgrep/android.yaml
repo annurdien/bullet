@@ -44,20 +44,24 @@ rules:
               - pattern: PendingIntent.getForegroundService($CTX, $REQ, $INTENT, $FLAGS, ...)
           - metavariable-regex:
               metavariable: $FLAGS
-              regex: '.*FLAG_MUTABLE.*'
+              regex: '(?s).*FLAG_MUTABLE.*'
       - patterns:
           - pattern-either:
-              - pattern: PendingIntent.getActivity($CTX, $REQ, $INTENT, $FLAGS)
-              - pattern: PendingIntent.getBroadcast($CTX, $REQ, $INTENT, $FLAGS)
-              - pattern: PendingIntent.getService($CTX, $REQ, $INTENT, $FLAGS)
-              - pattern: PendingIntent.getForegroundService($CTX, $REQ, $INTENT, $FLAGS)
-          - pattern-not: PendingIntent.getActivity($CTX, $REQ, $INTENT, <... PendingIntent.FLAG_IMMUTABLE ...>)
-          - pattern-not: PendingIntent.getBroadcast($CTX, $REQ, $INTENT, <... PendingIntent.FLAG_IMMUTABLE ...>)
-          - pattern-not: PendingIntent.getService($CTX, $REQ, $INTENT, <... PendingIntent.FLAG_IMMUTABLE ...>)
-          - pattern-not: PendingIntent.getForegroundService($CTX, $REQ, $INTENT, <... PendingIntent.FLAG_IMMUTABLE ...>)
+              - pattern: PendingIntent.getActivity($CTX, $REQ, $INTENT, $FLAGS, ...)
+              - pattern: PendingIntent.getBroadcast($CTX, $REQ, $INTENT, $FLAGS, ...)
+              - pattern: PendingIntent.getService($CTX, $REQ, $INTENT, $FLAGS, ...)
+              - pattern: PendingIntent.getForegroundService($CTX, $REQ, $INTENT, $FLAGS, ...)
+          - pattern-not: PendingIntent.getActivity($CTX, $REQ, $INTENT, <... FLAG_IMMUTABLE ...>, ...)
+          - pattern-not: PendingIntent.getBroadcast($CTX, $REQ, $INTENT, <... FLAG_IMMUTABLE ...>, ...)
+          - pattern-not: PendingIntent.getService($CTX, $REQ, $INTENT, <... FLAG_IMMUTABLE ...>, ...)
+          - pattern-not: PendingIntent.getForegroundService($CTX, $REQ, $INTENT, <... FLAG_IMMUTABLE ...>, ...)
+          - pattern-not: PendingIntent.getActivity($CTX, $REQ, $INTENT, <... PendingIntent.FLAG_IMMUTABLE ...>, ...)
+          - pattern-not: PendingIntent.getBroadcast($CTX, $REQ, $INTENT, <... PendingIntent.FLAG_IMMUTABLE ...>, ...)
+          - pattern-not: PendingIntent.getService($CTX, $REQ, $INTENT, <... PendingIntent.FLAG_IMMUTABLE ...>, ...)
+          - pattern-not: PendingIntent.getForegroundService($CTX, $REQ, $INTENT, <... PendingIntent.FLAG_IMMUTABLE ...>, ...)
           - metavariable-regex:
               metavariable: $FLAGS
-              regex: '^(?!.*FLAG_IMMUTABLE).*$'
+              regex: '(?s)^(?!.*FLAG_IMMUTABLE).*$'
 
   - id: bullet-android-webview-file-access
     severity: ERROR
@@ -116,7 +120,24 @@ rules:
       maswe: MASWE-0020
       cwe: CWE-287
       fixability: tier-2-guided
-    pattern: $PROMPT.authenticate($INFO)
+    pattern-either:
+      - patterns:
+          - pattern: $PROMPT.authenticate($INFO)
+          - metavariable-type:
+              metavariable: $PROMPT
+              type: androidx.biometric.BiometricPrompt
+      - patterns:
+          - pattern: $PROMPT.authenticate($INFO)
+          - metavariable-type:
+              metavariable: $PROMPT
+              type: android.hardware.biometrics.BiometricPrompt
+      - patterns:
+          - pattern: $PROMPT.authenticate($INFO)
+          - metavariable-type:
+              metavariable: $PROMPT
+              type: BiometricPrompt
+      - pattern: BiometricPrompt(...).authenticate($INFO)
+      - pattern: new BiometricPrompt(...).authenticate($INFO)
 
   - id: bullet-android-permissive-trust-manager
     severity: ERROR

@@ -250,6 +250,110 @@ class TestSemgrepRules(unittest.TestCase):
                     f"Invalid metadata.fixability {fixability!r} in {rule_id}",
                 )
 
+    def _extract_rule_blocks(self, filename: str) -> dict[str, str]:
+        text = (SEMGREP_DIR / filename).read_text(encoding="utf-8")
+        parts = re.split(r"(?m)^  - id:\s*", text)
+        blocks: dict[str, str] = {}
+        for part in parts[1:]:
+            rule_id, _, body = part.partition("\n")
+            blocks[rule_id.strip()] = body
+        return blocks
+
+    def test_review_regressions_flutter_backend_and_regexes(self) -> None:
+        flutter_text = (SEMGREP_DIR / "flutter.yaml").read_text(encoding="utf-8")
+        self.assertNotIn("Tink", flutter_text)
+        android_text = (SEMGREP_DIR / "android.yaml").read_text(encoding="utf-8")
+        self.assertIn("datastore-tink", android_text)
+
+        flutter_blocks = self._extract_rule_blocks("flutter.yaml")
+        for rid in (
+            "bullet-flutter-deprecated-encrypted-shared-preferences",
+            "bullet-flutter-shared-preferences-sensitive-key",
+        ):
+            self.assertIn("RSA-OAEP", flutter_blocks[rid])
+            self.assertIn("AES-GCM", flutter_blocks[rid])
+
+        sp_block = flutter_blocks["bullet-flutter-shared-preferences-sensitive-key"]
+        match = re.search(r"pattern-regex:\s*'([^']*(?:''[^']*)*)'", sp_block)
+        self.assertIsNotNone(match)
+        assert match is not None
+        sp_regex = re.compile(match.group(1).replace("''", "'"))
+        for sample in (
+            ".setString('accessToken', v)",
+            '.setString("refreshToken", v)',
+            ".setString('apiKey', v)",
+            ".setString('userPassword', v)",
+            ".setString('jwtToken', v)",
+            ".setString('session_id', v)",
+        ):
+            self.assertRegex(sample, sp_regex)
+        self.assertNotRegex(".setString('themeMode', 'dark')", sp_regex)
+
+        migrate_block = flutter_blocks[
+            "bullet-flutter-secure-storage-missing-migrate-with-backup"
+        ]
+        self.assertIn("pattern: AndroidOptions(...)", migrate_block)
+        self.assertIn(
+            "pattern-not: AndroidOptions(..., migrateWithBackup: true, ...)",
+            migrate_block,
+        )
+        self.assertNotIn("[^)]*", migrate_block)
+
+    def test_review_regressions_ios_scoping_and_guard(self) -> None:
+        ios_blocks = self._extract_rule_blocks("ios.yaml")
+
+        ud_block = ios_blocks["bullet-ios-userdefaults-sensitive-data"]
+        self.assertIn("UserDefaults.standard.set($VAL, forKey: $KEY)", ud_block)
+        self.assertIn("UserDefaults(...).set($VAL, forKey: $KEY)", ud_block)
+        self.assertIn("let $UD = UserDefaults.standard", ud_block)
+        self.assertIn("let $UD: UserDefaults", ud_block)
+        self.assertNotRegex(
+            ud_block,
+            r"(?m)^          - pattern: \$UD\.set\(\$VAL, forKey: \$KEY\)$",
+        )
+        match = re.search(r"regex:\s*'([^']*)'", ud_block)
+        self.assertIsNotNone(match)
+        assert match is not None
+        key_regex = re.compile(match.group(1))
+        for sensitive in (
+            '"access_token"',
+            '"authToken"',
+            '"auth_key"',
+            '"authorization"',
+            '"bearer"',
+            '"auth"',
+            '"apiKey"',
+            '"password"',
+            '"jwt"',
+        ):
+            self.assertRegex(sensitive, key_regex)
+        for benign in ('"author"', '"authorName"', '"darkMode"'):
+            self.assertNotRegex(benign, key_regex)
+
+        tls_block = ios_blocks["bullet-ios-urlsession-trust-bypass"]
+        self.assertIn("guard SecTrustEvaluateWithError($TRUST, ...) else", tls_block)
+        self.assertIn("guard ..., SecTrustEvaluateWithError($TRUST, ...) else", tls_block)
+
+    def test_review_regressions_android_biometric_and_pending_intent(self) -> None:
+        android_blocks = self._extract_rule_blocks("android.yaml")
+
+        bio_block = android_blocks["bullet-android-biometric-prompt-no-crypto-object"]
+        self.assertIn("metavariable-type:", bio_block)
+        self.assertIn("androidx.biometric.BiometricPrompt", bio_block)
+        self.assertIn("android.hardware.biometrics.BiometricPrompt", bio_block)
+        self.assertNotRegex(bio_block, r"(?m)^    pattern: \$PROMPT\.authenticate")
+
+        pi_block = android_blocks["bullet-android-pending-intent-mutable-or-unflagged"]
+        self.assertEqual(
+            pi_block.count("$FLAGS, ...)"),
+            8,
+            "Both PendingIntent branches must cover 4-arg and 5-arg overloads",
+        )
+        self.assertIn("regex: '(?s).*FLAG_MUTABLE.*'", pi_block)
+        self.assertIn("regex: '(?s)^(?!.*FLAG_IMMUTABLE).*$'", pi_block)
+        self.assertIn("<... FLAG_IMMUTABLE ...>, ...", pi_block)
+        self.assertIn("<... PendingIntent.FLAG_IMMUTABLE ...>, ...", pi_block)
+
     def test_semgrep_cli_validation(self) -> None:
         semgrep_bin = shutil.which("semgrep")
         if semgrep_bin is None:

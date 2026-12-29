@@ -22,9 +22,9 @@ rules:
     message: >-
       flutter_secure_storage encryptedSharedPreferences: true is deprecated in
       v10 and removed in v11 because Android deprecated
-      androidx.security:security-crypto. Migrate to default Tink-backed
-      AndroidOptions with migrateWithBackup: true so existing user data is not
-      lost during upgrade.
+      androidx.security:security-crypto. Migrate to default Android
+      Keystore-backed RSA-OAEP + AES-GCM ciphers in AndroidOptions with
+      migrateWithBackup: true so existing user data is not lost during upgrade.
     metadata:
       masvs: MASVS-CODE-3
       maswe: MASWE-0046
@@ -39,14 +39,15 @@ rules:
     message: >-
       SharedPreferences.setString writes a sensitive key name in plaintext on
       device storage. Store authentication tokens, passwords, and secrets in
-      flutter_secure_storage (v10+ default Tink storage on Android and Keychain
-      on iOS) instead of SharedPreferences.
+      flutter_secure_storage (v10+ default Android Keystore-backed RSA-OAEP +
+      AES-GCM storage on Android and Keychain on iOS) instead of
+      SharedPreferences.
     metadata:
       masvs: MASVS-STORAGE-1
       maswe: MASWE-0001
       cwe: CWE-312
       fixability: tier-2-guided
-    pattern-regex: '\.setString\(\s*[''"][^''"]*(?:token|password|passwd|secret|api_?key|jwt|session|bearer|credential)[^''"]*[''"]'
+    pattern-regex: '(?i)\.setString\(\s*[''"][^''"]*(?:token|password|passwd|secret|api_?key|jwt|session|bearer|credential)[^''"]*[''"]'
 
   - id: bullet-flutter-hardcoded-secret
     severity: ERROR
@@ -96,8 +97,8 @@ rules:
       cwe: CWE-312
       fixability: tier-2-guided
     patterns:
-      - pattern-regex: 'AndroidOptions\([^)]*\)'
-      - pattern-not-regex: 'migrateWithBackup'
+      - pattern: AndroidOptions(...)
+      - pattern-not: AndroidOptions(..., migrateWithBackup: true, ...)
 
   - id: bullet-flutter-secure-storage-reset-on-error
     severity: WARNING
