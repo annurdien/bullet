@@ -500,7 +500,7 @@ def _detect_android_build(project_dir: Path) -> dict[str, Any]:
         cmd = "./gradlew testDebugUnitTest"
         gradlew_ok = os.access(str(project_dir / "gradlew"), os.X_OK)
     elif (project_dir / "android" / "gradlew").is_file():
-        cmd = "./gradlew -p android testDebugUnitTest"
+        cmd = "./android/gradlew -p android testDebugUnitTest"
         gradlew_ok = os.access(str(project_dir / "android" / "gradlew"), os.X_OK)
     else:
         return {
@@ -1598,9 +1598,13 @@ def _run_dependency_verifiers(
     for path in dep_files:
         text = _read_text_safe(path) or ""
         for pkg, ver in pkg_versions:
-            if pkg in text and ver in text:
-                if re.search(rf"{re.escape(pkg)}[^\n]{{0,40}}{re.escape(ver)}", text):
-                    issues.append(f"{path.name} still references vulnerable version {pkg} {ver}.")
+            pattern = re.compile(
+                rf"(?<![A-Za-z0-9_.-]){re.escape(pkg)}(?![A-Za-z0-9_.-])"
+                rf"[^\n]{{0,40}}"
+                rf"(?<![0-9A-Za-z.-]){re.escape(ver)}(?![0-9A-Za-z.-])"
+            )
+            if pattern.search(text):
+                issues.append(f"{path.name} still references vulnerable version {pkg} {ver}.")
     return verifiers, issues, gaps
 
 
@@ -1712,12 +1716,14 @@ def run_security_verifier(
     findings_remaining: list[str] = []
     tool_gaps: list[str] = []
     requires_dynamic_retest = layer == "dynamic"
+    targeted_verifier_ran = False
 
     # Optional explicit MobSF rescan
     if mobsf_opts and mobsf_opts.get("enabled", True):
         ran, mobsf_issues, mobsf_gaps = _run_mobsf_rescan(mobsf_opts, finding)
         if ran:
             verifiers_run.append("mobsf")
+            targeted_verifier_ran = True
             findings_remaining.extend(mobsf_issues)
         tool_gaps.extend(mobsf_gaps)
 
@@ -1728,29 +1734,36 @@ def run_security_verifier(
         ran, sg_issues, sg_gaps = _run_semgrep_rule(semgrep_yaml, canon_rule_id, target_paths)
         if ran:
             verifiers_run.append("semgrep")
+            targeted_verifier_ran = True
             findings_remaining.extend(sg_issues)
         tool_gaps.extend(sg_gaps)
 
     # Built-in exact rule verifier
     if canon_rule_id in _RULE_BUILTIN_CHECKS:
         verifiers_run.append(f"builtin:{canon_rule_id}")
+        targeted_verifier_ran = True
         findings_remaining.extend(_RULE_BUILTIN_CHECKS[canon_rule_id](target_paths))
 
     # Built-in config/structural checks for non-Semgrep rule names
     if "network_security_config" in rule_lower or "network-security-config" in rule_lower or "nsc" in rule_lower:
         verifiers_run.append("builtin:android-nsc")
+        targeted_verifier_ran = True
         findings_remaining.extend(_check_android_nsc(target_paths))
     if "data_extraction_rules" in rule_lower or "data-extraction-rules" in rule_lower or "backup_rules" in rule_lower:
         verifiers_run.append("builtin:android-data-extraction-rules")
+        targeted_verifier_ran = True
         findings_remaining.extend(_check_android_data_extraction_rules(target_paths))
     if "exported" in rule_lower and ("android" in rule_lower or finding.get("platform") == "android"):
         verifiers_run.append("builtin:android-exported")
+        targeted_verifier_ran = True
         findings_remaining.extend(_check_android_exported(target_paths))
     if "privacyinfo" in rule_lower or "privacy_info" in rule_lower or "privacy-manifest" in rule_lower:
         verifiers_run.append("builtin:ios-privacy-info")
+        targeted_verifier_ran = True
         findings_remaining.extend(_check_ios_privacy_info(target_paths))
     if "obfuscate" in rule_lower:
         verifiers_run.append("builtin:flutter-obfuscate")
+        targeted_verifier_ran = True
         findings_remaining.extend(_check_flutter_obfuscate(target_paths))
 
     # Secret scan dispatch
@@ -1766,10 +1779,12 @@ def run_security_verifier(
         ran_gl, gl_issues, gl_gaps = _run_gitleaks(target_paths)
         if ran_gl:
             verifiers_run.append("gitleaks")
+            targeted_verifier_ran = True
             findings_remaining.extend(gl_issues)
         tool_gaps.extend(gl_gaps)
         if "builtin:bullet-flutter-hardcoded-secret" not in verifiers_run:
             verifiers_run.append("builtin:secret-scan")
+            targeted_verifier_ran = True
             findings_remaining.extend(_check_secrets_builtin(target_paths))
 
     # Dependency / SCA dispatch
@@ -1778,6 +1793,7 @@ def run_security_verifier(
             finding, project_path, target_paths
         )
         verifiers_run.extend(dep_verifiers)
+        targeted_verifier_ran = True
         findings_remaining.extend(dep_issues)
         tool_gaps.extend(dep_gaps)
 
@@ -1792,13 +1808,23 @@ def run_security_verifier(
         verifiers_run.append("builtin:secret-scan")
         findings_remaining.extend(_check_secrets_builtin(target_paths))
 
+    if not targeted_verifier_ran and not requires_dynamic_retest:
+        tool_gaps.append(
+            "No targeted verifier matched this rule; manual or MobSF re-verification is required."
+        )
+
     # Deduplicate while preserving order and redact all outputs
     unique_verifiers = list(dict.fromkeys(verifiers_run))
     unique_issues = [_redact_secrets(msg) for msg in dict.fromkeys(findings_remaining)]
     unique_gaps = [_redact_secrets(msg) for msg in dict.fromkeys(tool_gaps)]
     passed = len(unique_issues) == 0
 
-    if passed:
+    if passed and not targeted_verifier_ran and not requires_dynamic_retest:
+        summary_msg = (
+            f"No targeted verifier matched rule ({', '.join(unique_verifiers)}); "
+            "manual or MobSF re-verification is required."
+        )
+    elif passed:
         summary_msg = f"Security rescan passed ({', '.join(unique_verifiers)})."
     else:
         summary_msg = (
@@ -1810,6 +1836,7 @@ def run_security_verifier(
 
     return {
         "passed": passed,
+        "targeted_verifier_ran": targeted_verifier_ran,
         "verifiers_run": unique_verifiers,
         "findings_remaining": unique_issues,
         "requires_dynamic_retest": requires_dynamic_retest,
@@ -2201,6 +2228,11 @@ def verify_and_update(
                 evidence = _truncate(f"{sec_result['evidence']} {revert_note}")
             elif sec_result["requires_dynamic_retest"]:
                 status = "patched_awaiting_dynamic_retest"
+                evidence = _truncate(
+                    f"Build passed ({build_info['command']}). {sec_result['evidence']}"
+                )
+            elif not sec_result.get("targeted_verifier_ran", True):
+                status = "patched_unverified_toolchain"
                 evidence = _truncate(
                     f"Build passed ({build_info['command']}). {sec_result['evidence']}"
                 )

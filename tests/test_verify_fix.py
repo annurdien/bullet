@@ -927,6 +927,125 @@ class TestVerifyFix(unittest.TestCase):
             self.assertNotEqual(fail_proc.returncode, 0)
             self.assertIn('android:debuggable="true"', manifest.read_text(encoding="utf-8"))
 
+    def test_android_subproject_gradlew_command_path(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            project = Path(tmp) / "flutter-app"
+            gradlew = project / "android" / "gradlew"
+            gradlew.parent.mkdir(parents=True)
+            gradlew.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+            os.chmod(gradlew, 0o755)
+            sdk_dir = Path(tmp) / "sdk"
+            sdk_dir.mkdir()
+
+            with mock.patch.dict(os.environ, {"ANDROID_HOME": str(sdk_dir)}, clear=False):
+                with mock.patch("shutil.which", side_effect=lambda name: "/usr/bin/java" if name == "java" else None):
+                    info = self.mod.detect_build_command(project, "android")
+
+            self.assertEqual(info["command"], "./android/gradlew -p android testDebugUnitTest")
+            self.assertTrue(info["available"])
+
+            root_project = Path(tmp) / "android-root"
+            root_gradlew = root_project / "gradlew"
+            root_gradlew.parent.mkdir(parents=True)
+            root_gradlew.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+            os.chmod(root_gradlew, 0o755)
+            with mock.patch.dict(os.environ, {"ANDROID_HOME": str(sdk_dir)}, clear=False):
+                with mock.patch("shutil.which", side_effect=lambda name: "/usr/bin/java" if name == "java" else None):
+                    root_info = self.mod.detect_build_command(root_project, "android")
+
+            self.assertEqual(root_info["command"], "./gradlew testDebugUnitTest")
+            self.assertTrue(root_info["available"])
+
+    def test_unrecognized_static_rule_does_not_claim_verified_fixed(self) -> None:
+        for tools in (["mobsf"], ["agent-review"]):
+            with self.subTest(source_tools=tools):
+                with tempfile.TemporaryDirectory() as tmp:
+                    project = Path(tmp) / "android-app"
+                    src = project / "app" / "src" / "main" / "java" / "Auth.kt"
+                    src.parent.mkdir(parents=True)
+                    src.write_text("class Auth\n", encoding="utf-8")
+
+                    bullet_dir = project / ".bullet"
+                    bullet_dir.mkdir(parents=True)
+                    finding = _make_finding(
+                        "BLT-UNK1",
+                        title="Custom static rule finding",
+                        layer="source",
+                        rule_id="vendor-custom-unmapped-rule",
+                        source_tools=tools,
+                        file_path="app/src/main/java/Auth.kt",
+                    )
+                    doc = _make_document(str(project), [finding])
+                    findings_path = bullet_dir / "bullet-findings.json"
+                    findings_path.write_text(json.dumps(doc, indent=2), encoding="utf-8")
+
+                    build_cmd = f'{sys.executable} -c "import sys; sys.exit(0)"'
+                    with mock.patch("shutil.which", return_value=None):
+                        result = self.mod.verify_and_update(
+                            findings_path=findings_path,
+                            finding_id="BLT-UNK1",
+                            project_dir=project,
+                            modified_files=[src],
+                            build_cmd=build_cmd,
+                        )
+
+                    self.assertFalse(result["security"]["targeted_verifier_ran"])
+                    self.assertEqual(result["status"], "patched_unverified_toolchain")
+                    self.assertIn("No targeted verifier", result["verification_evidence"])
+                    self.assertTrue(any("No targeted verifier" in g for g in result["security"]["tool_gaps"]))
+                    updated = json.loads(findings_path.read_text(encoding="utf-8"))
+                    self.assertEqual(_validate_against_schema(self.mod, updated), [])
+                    self.assertEqual(updated["summary"]["verified_fixed"], 0)
+                    self.assertEqual(updated["summary"]["total_open"], 1)
+
+    def test_dependency_verifier_respects_package_and_version_boundaries(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            project = Path(tmp) / "flutter-app"
+            project.mkdir()
+            pubspec = project / "pubspec.yaml"
+
+            finding_123 = _make_finding(
+                "BLT-DEP1",
+                title="Vulnerable foo package",
+                platform="flutter",
+                layer="dependency",
+                rule_id="CVE-2026-0001",
+                source_tools=["trivy"],
+                file_path="pubspec.yaml",
+                evidence="foo: 1.2.3",
+            )
+            finding_12 = _make_finding(
+                "BLT-DEP2",
+                title="Vulnerable foo package",
+                platform="flutter",
+                layer="dependency",
+                rule_id="CVE-2026-0002",
+                source_tools=["trivy"],
+                file_path="pubspec.yaml",
+                evidence="foo: 1.2",
+            )
+
+            with mock.patch("shutil.which", return_value=None):
+                # Still on 1.2.3 -> fails
+                pubspec.write_text("dependencies:\n  foo: 1.2.3\n", encoding="utf-8")
+                still_vuln = self.mod.run_security_verifier(finding_123, project, [pubspec], ASSETS_DIR)
+                self.assertFalse(still_vuln["passed"])
+
+                # Upgraded 1.2.3 -> 1.2.30 -> passes (must not prefix-match 1.2.3)
+                pubspec.write_text("dependencies:\n  foo: 1.2.30\n", encoding="utf-8")
+                upgraded_1230 = self.mod.run_security_verifier(finding_123, project, [pubspec], ASSETS_DIR)
+                self.assertTrue(upgraded_1230["passed"])
+
+                # Upgraded 1.2 -> 1.2.3 -> passes (must not prefix-match 1.2)
+                pubspec.write_text("dependencies:\n  foo: 1.2.3\n", encoding="utf-8")
+                upgraded_123 = self.mod.run_security_verifier(finding_12, project, [pubspec], ASSETS_DIR)
+                self.assertTrue(upgraded_123["passed"])
+
+                # Substring package name my-foo / foobar -> passes
+                pubspec.write_text("dependencies:\n  my-foo: 1.2.3\n  foobar: 1.2.3\n", encoding="utf-8")
+                diff_pkg = self.mod.run_security_verifier(finding_123, project, [pubspec], ASSETS_DIR)
+                self.assertTrue(diff_pkg["passed"])
+
     def test_standalone_no_parent_imports_or_escapes(self) -> None:
         text = VERIFY_SCRIPT.read_text(encoding="utf-8")
         self.assertNotIn("bullet-audit", text)
