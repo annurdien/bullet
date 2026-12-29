@@ -25,6 +25,7 @@ import preflight  # noqa: E402
 
 
 EXPECTED_CLI_TOOLS = {
+    "kiri",
     "docker",
     "jadx",
     "apktool",

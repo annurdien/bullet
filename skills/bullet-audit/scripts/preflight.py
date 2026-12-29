@@ -46,6 +46,7 @@ MAX_VISITED_DIRS = 2000
 MAX_ARTIFACT_VISITED_DIRS = 200
 
 CLI_TOOLS = (
+    "kiri",
     "docker",
     "jadx",
     "apktool",
@@ -673,7 +674,11 @@ def _recommend_references(platforms_detected: Sequence[str], mobsf_ready: bool) 
     return refs
 
 
-def _build_mobsf_recommendation(mobsf_info: dict) -> tuple[str, str]:
+def _build_mobsf_recommendation(
+    mobsf_info: dict,
+    cli_tools: Optional[dict[str, bool]] = None,
+) -> tuple[str, str]:
+    tools = cli_tools or {}
     if mobsf_info["reachable"] and mobsf_info["authenticated"]:
         return (
             "mobsf",
@@ -692,12 +697,20 @@ def _build_mobsf_recommendation(mobsf_info: dict) -> tuple[str, str]:
                 "Falling back to local CLI analysis for now."
             ),
         )
+    if tools.get("kiri"):
+        start_hint = "kiri compose -f docker-compose.mobsf.yml up -d (with MOBSF_API_KEY set)"
+    elif tools.get("docker"):
+        start_hint = "docker compose -f docker-compose.mobsf.yml up -d (with MOBSF_API_KEY set)"
+    else:
+        start_hint = (
+            "the bullet-setup skill (recommends Kiri on macOS via `brew install --cask kiri`, "
+            "or Docker Engine on Linux)"
+        )
     return (
         "local_cli_fallback",
         (
             f"MobSF is unreachable at {mobsf_info['url']}. Start it locally with "
-            "docker compose -f docker-compose.mobsf.yml up -d (with MOBSF_API_KEY set) "
-            "and see references/mobsf-setup.md for details. "
+            f"{start_hint} and see references/mobsf-setup.md for details. "
             "Falling back to local CLI analysis for now."
         ),
     )
@@ -721,7 +734,7 @@ def run_preflight(
     mobsf_info = check_mobsf_health(resolved_url, api_key=resolved_key)
 
     cli_tools = detect_cli_tools()
-    recommended_engine, mobsf_recommendation = _build_mobsf_recommendation(mobsf_info)
+    recommended_engine, mobsf_recommendation = _build_mobsf_recommendation(mobsf_info, cli_tools)
     recommended_references = _recommend_references(
         detection["platforms_detected"],
         mobsf_ready=(recommended_engine == "mobsf"),

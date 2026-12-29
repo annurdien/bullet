@@ -1583,6 +1583,12 @@ def deduplicate_findings(findings: list[dict[str, Any]]) -> list[dict[str, Any]]
         masvs = str(rec.get("masvs") or "")
         start_line = loc.get("start_line")
 
+        # Unlined MobSF binary/dylib checks on the same artifact represent distinct
+        # protections (encrypted, rpath, malloc, insecure APIs); key them by rule_id
+        # unless they share a well-known cross-tool canonical check.
+        if start_line is None and str(rec.get("rule_id") or "").startswith(("mobsf_binary_", "mobsf_dylib_")):
+            topic = str(rec.get("rule_id") or topic)
+
         if start_line is not None:
             key = (group, norm_file, int(start_line), masvs, topic)
             bucket = lined_clusters.setdefault(key, [])

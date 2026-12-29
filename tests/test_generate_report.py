@@ -931,6 +931,40 @@ class TestGenerateReport(unittest.TestCase):
                 self.assertNotIn(node.module.split(".")[0], forbidden)
         self.assertNotIn("../..", source)
 
+    def test_plain_english_linter_and_detailed_report_sections(self) -> None:
+        violations = self.mod.lint_antislop_text(
+            "We should utilize this aforementioned mitigation to ameliorate pervasive suboptimal risk."
+        )
+        codes = {v["code"] for v in violations}
+        self.assertIn("stiff_jargon", codes)
+        self.assertGreaterEqual(len(violations), 4)
+
+        doc = _make_document()
+        narrative = {
+            "executive_summary": ["The app scored 70/100. Fix one high issue before launch."],
+            "key_decisions": ["Update network settings before release."],
+            "positive_controls": ["iOS Runner enables PIE and stack canaries."],
+            "finding_notes": {
+                "BLT-0001": {
+                    "what_is_wrong": "Plain HTTP is allowed.",
+                    "business_impact": "Attackers on public Wi-Fi could read login data.",
+                    "how_it_fails": "Traffic leaves the phone without encryption.",
+                    "how_to_fix": "Turn off cleartext traffic in config.",
+                    "how_to_verify": "Re-run MobSF and check config.",
+                    "code_example": "<base-config cleartextTrafficPermitted=\"false\" />",
+                }
+            },
+        }
+        html_out = self.mod.render_html_report(doc, profile="full", narrative=narrative)
+        self.assertIn("Prioritized Fix Plan", html_out)
+        self.assertIn("Positive Controls Checked", html_out)
+        self.assertIn("iOS Runner enables PIE and stack canaries.", html_out)
+        self.assertIn("Why it matters", html_out)
+        self.assertIn("Attackers on public Wi-Fi could read login data.", html_out)
+        self.assertIn("Fix example", html_out)
+        self.assertIn("&lt;base-config cleartextTrafficPermitted=&quot;false&quot; /&gt;", html_out)
+        self.assertIn("Detected by:", html_out)
+
 
 if __name__ == "__main__":
     unittest.main()

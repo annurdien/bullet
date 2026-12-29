@@ -158,6 +158,15 @@ _BUZZWORD_RE = re.compile(
     r"at its core|let['\u2019]?s dive in|in conclusion"
     r")\b"
 )
+_STIFF_JARGON_RE = re.compile(
+    r"(?i)\b(?:"
+    r"leverage[ds]?|leveraging|utiliz\w+|facilitat\w+|ameliorat\w+|"
+    r"endeavor\w*|aforementioned|synerg\w+|paradigm\w*|suboptimal|"
+    r"pervasive|actionable insights|warrant attention|bounded coverage|"
+    r"remediation posture|mitigation landscape|holistically|spearhead\w*|"
+    r"best[- ]in[- ]class|world[- ]class|industry[- ]leading|state[- ]of[- ]the[- ]art"
+    r")\b"
+)
 _CHATBOT_RE = re.compile(
     r"(?i)(?:"
     r"\bgreat question\b|"
@@ -336,7 +345,13 @@ def _redact_branding(branding: Optional[dict[str, Any]], doc: dict[str, Any]) ->
 
 def _redact_narrative(narrative: Optional[dict[str, Any]]) -> dict[str, Any]:
     if not narrative:
-        return {"executive_summary": [], "key_decisions": [], "finding_notes": {}}
+        return {
+            "executive_summary": [],
+            "key_decisions": [],
+            "positive_controls": [],
+            "roadmap": [],
+            "finding_notes": {},
+        }
     raw_exec = narrative.get("executive_summary")
     if isinstance(raw_exec, list):
         exec_paragraphs = [redact_secrets(str(p).strip()) for p in raw_exec if str(p).strip()]
@@ -352,6 +367,28 @@ def _redact_narrative(narrative: Optional[dict[str, Any]]) -> dict[str, Any]:
     raw_decisions = narrative.get("key_decisions") or []
     key_decisions = [redact_secrets(str(item).strip()) for item in raw_decisions if str(item).strip()]
 
+    raw_positive = narrative.get("positive_controls") or []
+    positive_controls = [
+        redact_secrets(str(item).strip())
+        for item in raw_positive
+        if isinstance(item, str) and item.strip()
+    ]
+
+    raw_roadmap = narrative.get("roadmap") or []
+    roadmap: list[dict[str, str]] = []
+    if isinstance(raw_roadmap, list):
+        for entry in raw_roadmap:
+            if not isinstance(entry, dict):
+                continue
+            roadmap.append(
+                {
+                    "window": redact_secrets(str(entry.get("window") or "").strip()),
+                    "owner": redact_secrets(str(entry.get("owner") or "").strip()),
+                    "finding_ids": redact_secrets(str(entry.get("finding_ids") or "").strip()),
+                    "next_step": redact_secrets(str(entry.get("next_step") or "").strip()),
+                }
+            )
+
     raw_notes = narrative.get("finding_notes") or {}
     finding_notes: dict[str, dict[str, str]] = {}
     if isinstance(raw_notes, dict):
@@ -362,6 +399,8 @@ def _redact_narrative(narrative: Optional[dict[str, Any]]) -> dict[str, Any]:
                     "how_it_fails": redact_secrets(str(note.get("how_it_fails") or "").strip()),
                     "how_to_fix": redact_secrets(str(note.get("how_to_fix") or "").strip()),
                     "how_to_verify": redact_secrets(str(note.get("how_to_verify") or "").strip()),
+                    "business_impact": redact_secrets(str(note.get("business_impact") or "").strip()),
+                    "code_example": redact_secrets(str(note.get("code_example") or "").strip()),
                 }
             elif isinstance(note, str) and note.strip():
                 finding_notes[str(fid)] = {
@@ -369,10 +408,14 @@ def _redact_narrative(narrative: Optional[dict[str, Any]]) -> dict[str, Any]:
                     "how_it_fails": "",
                     "how_to_fix": "",
                     "how_to_verify": "",
+                    "business_impact": "",
+                    "code_example": "",
                 }
     return {
         "executive_summary": exec_paragraphs,
         "key_decisions": key_decisions,
+        "positive_controls": positive_controls,
+        "roadmap": roadmap,
         "finding_notes": finding_notes,
     }
 
@@ -424,6 +467,16 @@ def lint_antislop_text(text: str) -> list[dict[str, Any]]:
                     "message": f"Banned AI buzzword or cliche: '{m.group(0)}'.",
                 }
             )
+        for m in _STIFF_JARGON_RE.finditer(line):
+            violations.append(
+                {
+                    "rule": "R-16",
+                    "code": "stiff_jargon",
+                    "match": m.group(0),
+                    "line": line_no,
+                    "message": f"Use simpler everyday phrasing instead of '{m.group(0)}'.",
+                }
+            )
         if (
             _EMOJI_HEADING_RE.search(line)
             or _MD_HEADING_EMOJI_RE.search(line)
@@ -470,9 +523,18 @@ def _lint_report_copy(
         chunks.append((f"executive_summary[{idx}]", para))
     for idx, dec in enumerate(narrative.get("key_decisions") or []):
         chunks.append((f"key_decisions[{idx}]", dec))
+    for idx, pc in enumerate(narrative.get("positive_controls") or []):
+        chunks.append((f"positive_controls[{idx}]", pc))
+    for idx, row in enumerate(narrative.get("roadmap") or []):
+        if isinstance(row, dict):
+            for field in ("window", "owner", "next_step"):
+                val = row.get(field)
+                if val:
+                    chunks.append((f"roadmap[{idx}].{field}", str(val)))
     for fid, note in (narrative.get("finding_notes") or {}).items():
         for field, val in note.items():
-            if val:
+            # Skip code_example so code identifiers are not treated as prose.
+            if val and field != "code_example":
                 chunks.append((f"finding_notes.{fid}.{field}", val))
     for field, val in branding.items():
         if val:
@@ -653,46 +715,46 @@ def _default_executive_summary(
         )
     else:
         first = (
-            f"Bullet completed a {mode} security assessment of {branding['app_name']} "
-            f"({platforms}) and recorded {oc['total']} open finding(s): "
+            f"Bullet ran a {mode} security check on {branding['app_name']} "
+            f"({platforms}) and found {oc['total']} open item(s): "
             f"{oc['critical']} critical, {oc['high']} high, {oc['medium']} medium, "
-            f"{oc['low']} low, and {oc['info']} informational. "
-            f"The measured posture score is {posture['score']}/100 (Grade {posture['grade']})."
+            f"{oc['low']} low, and {oc['info']} info. "
+            f"The score is {posture['score']}/100 (Grade {posture['grade']})."
         )
 
     paragraphs = [first]
     if rc["verified_fixed"] or rc["escalated"] or rc["false_positive"]:
         paragraphs.append(
-            f"Remediation tracking shows {rc['verified_fixed']} finding(s) verified fixed, "
-            f"{rc['escalated']} escalated for manual engineering or backend action, and "
-            f"{rc['false_positive']} dismissed as false positive(s) with recorded rationale."
+            f"Fix tracking shows {rc['verified_fixed']} item(s) verified fixed, "
+            f"{rc['escalated']} handed to engineers or backend teams, and "
+            f"{rc['false_positive']} marked as false alarms with written reasons."
         )
     gaps = (doc.get("coverage") or {}).get("gaps") or []
     if gaps:
         paragraphs.append(
-            f"Assessment coverage includes {len(gaps)} documented gap(s) listed in the scope table. "
-            f"Findings reflect the automated and manual checks actually executed in this run."
+            f"This check has {len(gaps)} gap(s) listed in the scope table. "
+            f"Results cover only the tools and tests that actually ran."
         )
 
     decisions: list[str] = []
     if oc["critical"] > 0:
         decisions.append(
-            f"Resolve {oc['critical']} open critical finding(s) before promoting this build to production."
+            f"Fix {oc['critical']} open critical item(s) before releasing this build."
         )
     if oc["high"] > 0:
         decisions.append(
-            f"Assign owners and target dates for {oc['high']} open high-severity finding(s)."
+            f"Assign an owner and due date for {oc['high']} open high item(s)."
         )
     if rc["escalated"] > 0:
         decisions.append(
-            f"Coordinate remediation for {rc['escalated']} escalated finding(s) requiring architectural or credential rotation steps."
+            f"Plan engineering or key-rotation work for {rc['escalated']} escalated item(s)."
         )
     if gaps:
         decisions.append(
-            "Schedule follow-up testing to close the recorded coverage gaps before formal sign-off."
+            "Run follow-up checks to close the listed gaps before final sign-off."
         )
     if not decisions:
-        decisions.append("Retain this report as the baseline and re-run Bullet prior to the next major release.")
+        decisions.append("Save this report as your baseline and run Bullet again before the next big release.")
     return paragraphs, decisions
 
 
@@ -706,17 +768,19 @@ def _default_finding_notes(finding: dict[str, Any]) -> dict[str, str]:
         "what_is_wrong": str(finding.get("title") or "Security issue reported."),
         "how_it_fails": (
             str(triage.get("rationale") or "").strip()
-            or f"This {sev}-severity issue in the {layer} layer weakens control {finding.get('masvs', 'OWASP MASVS')}."
+            or f"This {sev} issue in the {layer} layer weakens {finding.get('masvs', 'OWASP MASVS')}."
         ),
         "how_to_fix": (
             str(rem.get("summary") or "").strip()
-            or "Apply the platform hardening control described in the mapped MASVS reference."
+            or "Follow the fix guide linked in the reference doc for this platform."
         ),
         "how_to_verify": (
             str(res.get("verification_evidence") or "").strip()
             or str(rem.get("verification_hint") or "").strip()
-            or "Re-run the relevant check and platform test suite after applying the fix."
+            or "Run the check and app tests again after the fix."
         ),
+        "business_impact": "",
+        "code_example": "",
     }
 
 
@@ -1148,8 +1212,28 @@ pre.evidence {
   padding: 8px 10px;
   border-radius: 4px;
   white-space: pre-wrap;
-  word-break: break-all;
+  word-break: normal;
+  overflow-wrap: break-word;
   margin: 6px 0 0 0;
+}
+pre.code-box {
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  font-size: 7.5pt;
+  line-height: 1.42;
+  background: #F1F5F9;
+  color: #0F172A;
+  border: 1px solid #CBD5E1;
+  padding: 7px 10px;
+  border-radius: 4px;
+  white-space: pre-wrap;
+  overflow-wrap: break-word;
+  margin: 6px 0 0 0;
+}
+.code-label {
+  font-size: 7.6pt;
+  font-weight: 700;
+  color: #334155;
+  margin: 6px 0 2px 0;
 }
 .proof-box {
   background: #F0FDF4;
@@ -1371,7 +1455,65 @@ def _format_coverage_status(value: Any) -> str:
     return str(value)
 
 
-def _render_coverage_section_html(doc: dict[str, Any]) -> str:
+def _render_roadmap_section_html(
+    doc: dict[str, Any],
+    narrative: dict[str, Any],
+) -> str:
+    custom = narrative.get("roadmap") or []
+    rows_html: list[str] = []
+    if custom:
+        for row in custom:
+            rows_html.append(
+                "<tr>"
+                f'<td class="nowrap"><strong>{_esc(row.get("window"))}</strong></td>'
+                f'<td>{_esc(row.get("owner"))}</td>'
+                f'<td><code>{_esc(row.get("finding_ids"))}</code></td>'
+                f'<td>{_esc(row.get("next_step"))}</td>'
+                "</tr>"
+            )
+    else:
+        open_items = [
+            f
+            for f in _sorted_active_findings(doc)
+            if str((f.get("resolution") or {}).get("status") or "open") not in ("verified_fixed", "wont_fix")
+        ]
+        buckets = (
+            ("Fix Before Release", ("critical", "high"), "Mobile + Backend / Security", "Fix and re-test before shipping."),
+            ("Fix Next Sprint", ("medium",), "Mobile Team", "Check source code, apply safe fixes, and test upgrades."),
+            ("Backlog and Hardening", ("low", "info"), "Mobile / Release Team", "Review during regular release cleanup."),
+        )
+        for label, sevs, owner, step in buckets:
+            group = [f for f in open_items if str(f.get("severity") or "info").lower() in sevs]
+            if not group:
+                continue
+            ids = ", ".join(str(f.get("id") or "") for f in group[:10])
+            if len(group) > 10:
+                ids += f" (+{len(group) - 10} more)"
+            rows_html.append(
+                "<tr>"
+                f'<td class="nowrap"><strong>{_esc(label)}</strong></td>'
+                f'<td>{_esc(owner)}</td>'
+                f'<td><code>{_esc(ids)}</code></td>'
+                f'<td>{_esc(step)} ({len(group)} item(s))</td>'
+                "</tr>"
+            )
+    if not rows_html:
+        return ""
+    return (
+        '<section class="section-block no-break">'
+        '<h2>Prioritized Fix Plan</h2>'
+        '<p>Use this order to fix open issues based on risk and release timing.</p>'
+        '<table class="data-table">'
+        '<thead><tr><th>When</th><th>Owner</th><th>Finding IDs</th><th>Next Step</th></tr></thead>'
+        f'<tbody>{"".join(rows_html)}</tbody></table>'
+        '</section>'
+    )
+
+
+def _render_coverage_section_html(
+    doc: dict[str, Any],
+    narrative: Optional[dict[str, Any]] = None,
+) -> str:
     cov = doc.get("coverage") or {}
     mobsf_static = _format_coverage_status(cov.get("mobsf_static"))
     mobsf_dynamic = _format_coverage_status(cov.get("mobsf_dynamic"))
@@ -1382,6 +1524,14 @@ def _render_coverage_section_html(doc: dict[str, Any]) -> str:
         "<ul>" + "".join(f"<li>{_esc(g)}</li>" for g in gaps) + "</ul>"
         if gaps
         else "None recorded."
+    )
+    positive = (narrative or {}).get("positive_controls") or []
+    positive_html = (
+        '<h3>Positive Controls Checked</h3><ul>'
+        + "".join(f"<li>{_esc(p)}</li>" for p in positive)
+        + "</ul>"
+        if positive
+        else ""
     )
     return (
         '<section class="section-block no-break">'
@@ -1395,6 +1545,7 @@ def _render_coverage_section_html(doc: dict[str, Any]) -> str:
         f'<tr><td>Local Dynamic Tools</td><td>{_esc(local_dynamic)}</td></tr>'
         f'<tr><td>Recorded Coverage Gaps</td><td>{gaps_html}</td></tr>'
         '</tbody></table>'
+        f"{positive_html}"
         '</section>'
     )
 
@@ -1554,10 +1705,22 @@ def _render_findings_section_html(
             note = dict(_default_finding_notes(f))
             custom = notes_map.get(fid)
             if isinstance(custom, dict):
-                for key in ("what_is_wrong", "how_it_fails", "how_to_fix", "how_to_verify"):
+                for key in ("what_is_wrong", "how_it_fails", "how_to_fix", "how_to_verify", "business_impact", "code_example"):
                     if custom.get(key):
                         note[key] = custom[key]
 
+            detected_by = ", ".join(str(t) for t in (f.get("source_tools") or [])) or "unknown"
+            impact_row = (
+                f'<tr><th>Why it matters</th><td>{_esc(note["business_impact"])}</td></tr>'
+                if note.get("business_impact")
+                else ""
+            )
+            code_html = (
+                f'<div class="code-label">Fix example</div>'
+                f'<pre class="code-box">{_esc(note["code_example"])}</pre>'
+                if note.get("code_example")
+                else ""
+            )
             evidence = str(f.get("evidence") or "").strip()
             evidence_html = (
                 f'<pre class="evidence">{_esc(evidence)}</pre>'
@@ -1589,15 +1752,18 @@ def _render_findings_section_html(
                 f'<div class="finding-meta">Platform: <strong>{_esc(f.get("platform"))}</strong> | '
                 f'Layer: <strong>{_esc(f.get("layer"))}</strong> | '
                 f'Confidence: <strong>{_esc(f.get("confidence"))}</strong> | '
-                f'Triage: <strong>{_esc(triage.get("status") or "untriaged")}</strong></div>'
+                f'Triage: <strong>{_esc(triage.get("status") or "untriaged")}</strong> | '
+                f'Detected by: <strong>{_esc(detected_by)}</strong></div>'
                 f'<div class="finding-meta">Location: <code>{_esc(loc_text)}</code></div>'
                 f'<div class="finding-meta">{"".join(pills)}</div>'
                 '<table class="notes-grid">'
                 f'<tr><th>What is wrong</th><td>{_esc(note["what_is_wrong"])}</td></tr>'
+                f"{impact_row}"
                 f'<tr><th>How it fails</th><td>{_esc(note["how_it_fails"])}</td></tr>'
                 f'<tr><th>How to fix</th><td>{_esc(note["how_to_fix"])}</td></tr>'
                 f'<tr><th>How to verify</th><td>{_esc(note["how_to_verify"])}</td></tr>'
                 '</table>'
+                f"{code_html}"
                 f"{evidence_html}"
                 f"{proof_html}"
                 '</div></article>'
@@ -1692,17 +1858,19 @@ def render_html_report(
     sections: list[str] = [_render_cover_html(safe_doc, profile, safe_branding, logo_uri)]
     if profile == "executive":
         sections.append(_render_executive_section_html(safe_doc, posture, safe_branding, safe_narrative))
+        sections.append(_render_roadmap_section_html(safe_doc, safe_narrative))
         sections.append(_render_remediation_section_html(safe_doc, posture))
         sections.append(_render_executive_highlights_html(safe_doc))
     elif profile == "compliance":
         sections.append(_render_compliance_matrix_html(safe_doc, posture, include_chart=True))
         sections.append(_render_remediation_section_html(safe_doc, posture))
-        sections.append(_render_coverage_section_html(safe_doc))
+        sections.append(_render_coverage_section_html(safe_doc, safe_narrative))
         sections.append(_render_appendices_html(safe_doc))
     else:
         sections.append(_render_executive_section_html(safe_doc, posture, safe_branding, safe_narrative))
+        sections.append(_render_roadmap_section_html(safe_doc, safe_narrative))
         sections.append(_render_remediation_section_html(safe_doc, posture))
-        sections.append(_render_coverage_section_html(safe_doc))
+        sections.append(_render_coverage_section_html(safe_doc, safe_narrative))
         sections.append(_render_compliance_matrix_html(safe_doc, posture, include_chart=False))
         sections.append(_render_findings_section_html(safe_doc, safe_narrative))
         sections.append(_render_appendices_html(safe_doc))

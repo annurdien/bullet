@@ -777,6 +777,61 @@ def _collect_raw_secrets(raw_report: dict[str, Any]) -> tuple[list[tuple[str, Op
     return entries, unique_literals
 
 
+HIGH_RISK_ANDROID_PERMISSIONS: dict[str, tuple[str, str]] = {
+    "android.permission.READ_SMS": ("medium", "Reads SMS messages, including one-time passwords."),
+    "android.permission.RECEIVE_SMS": ("medium", "Listens for incoming SMS messages."),
+    "android.permission.SEND_SMS": ("medium", "Sends SMS messages without user typing."),
+    "android.permission.SYSTEM_ALERT_WINDOW": ("medium", "Draws overlays over other apps (tapjacking risk)."),
+    "android.permission.REQUEST_INSTALL_PACKAGES": ("medium", "Prompts installation of external APK files."),
+    "android.permission.BIND_ACCESSIBILITY_SERVICE": ("medium", "Requests accessibility control over screen content."),
+    "android.permission.MANAGE_EXTERNAL_STORAGE": ("medium", "Requests full read/write access to shared storage."),
+    "android.permission.READ_CONTACTS": ("low", "Reads the user's contacts list."),
+    "android.permission.READ_CALL_LOG": ("low", "Reads phone call history."),
+    "android.permission.ACCESS_BACKGROUND_LOCATION": ("low", "Tracks device location while app is closed."),
+    "android.permission.WRITE_EXTERNAL_STORAGE": ("low", "Requests broad write access to shared storage."),
+    "android.permission.READ_EXTERNAL_STORAGE": ("low", "Requests broad read access to shared storage."),
+    "android.permission.QUERY_ALL_PACKAGES": ("low", "Lists every installed app on the device."),
+}
+
+_PASSING_HARDENING_PHRASES = (
+    "has nx bit set",
+    "build with -fpic",
+    "built with -fpic",
+    "has a stack canary",
+    "automatic reference counting",
+    "is encrypted.",
+    "is signed with a code signing certificate",
+    "binary is signed",
+    "has pie flag set",
+    "not applicable for dart/flutter",
+    "no rpath set",
+    "no runpath set",
+)
+
+
+def _clean_mobsf_title(title: str) -> str:
+    text = _clean_text(title, limit=240)
+    # MobSF sometimes joins text directly to '[' such as "found[android:name=...".
+    return re.sub(r"([A-Za-z0-9])\[", r"\1 [", text)
+
+
+def _is_passing_hardening_note(check_name: str, check_val: dict[str, Any], severity: str) -> bool:
+    if severity != "info":
+        return False
+    desc_low = str(check_val.get("description") or "").lower()
+    if any(check_val.get(flag) is True for flag in ("has_pie", "has_nx", "has_canary", "has_arc", "is_encrypted", "is_signed")):
+        return True
+    if any(phrase in desc_low for phrase in _PASSING_HARDENING_PHRASES):
+        return True
+    if "not applicable" in desc_low:
+        return True
+    if check_name.lower() in ("pie", "nx", "stack_canary", "arc", "code_signature", "relocation_readonly") and (
+        "enabled" in desc_low or "found" in desc_low or "set" in desc_low and "not set" not in desc_low
+    ):
+        return True
+    return False
+
+
 def _extract_manifest_findings(
     raw_report: dict[str, Any],
     extra_secrets: Sequence[str],
@@ -796,7 +851,7 @@ def _extract_manifest_findings(
         if severity is None:
             continue
         rule_id = str(entry.get("rule") or f"manifest_finding_{idx}")
-        title = entry.get("title") or entry.get("name") or rule_id
+        title = _clean_mobsf_title(str(entry.get("title") or entry.get("name") or rule_id))
         desc = entry.get("description") or title
         comp = entry.get("component")
         comp_str = ", ".join(str(c) for c in comp) if isinstance(comp, list) else (str(comp) if comp else None)
@@ -956,11 +1011,17 @@ def _extract_binary_analysis_findings(
     raw_report: dict[str, Any],
     platform: str,
     extra_secrets: Sequence[str],
+    hardening_passed: Optional[list[str]] = None,
 ) -> list[dict[str, Any]]:
     findings: list[dict[str, Any]] = []
     binary_file = str(raw_report.get("file_name") or "binary")
 
-    def _emit_from_dict(mapping: dict[str, Any], rule_prefix: str, title_prefix: str) -> None:
+    def _record_pass(label: str) -> None:
+        if hardening_passed is not None and label not in hardening_passed:
+            hardening_passed.append(label)
+
+    def _emit_from_dict(mapping: dict[str, Any], rule_prefix: str, title_prefix: str, file_label: Optional[str] = None) -> None:
+        target_file = file_label or binary_file
         for check_name, check_val in mapping.items():
             if check_name in ("summary", "status", "name", "file") or not isinstance(check_val, dict):
                 continue
@@ -969,6 +1030,10 @@ def _extract_binary_analysis_findings(
                 continue
             severity = _normalize_severity(raw_sev, default="medium")
             if severity is None:
+                _record_pass(f"{title_prefix} {check_name.replace('_', ' ')} passed ({Path(target_file).name})")
+                continue
+            if _is_passing_hardening_note(check_name, check_val, severity):
+                _record_pass(f"{title_prefix} {check_name.replace('_', ' ')} enabled ({Path(target_file).name})")
                 continue
             desc = check_val.get("description") or f"Binary hardening issue: {check_name}"
             findings.append(
@@ -981,7 +1046,7 @@ def _extract_binary_analysis_findings(
                     layer="binary",
                     description=desc,
                     evidence=desc,
-                    file_path=binary_file,
+                    file_path=target_file,
                     extra_secrets=extra_secrets,
                 )
             )
@@ -1001,6 +1066,10 @@ def _extract_binary_analysis_findings(
                 nested_found = True
                 severity = _normalize_severity(check_val.get("severity"), default="medium")
                 if severity is None:
+                    _record_pass(f"{check_name.replace('_', ' ').upper()} passed in {Path(lib_name).name}")
+                    continue
+                if _is_passing_hardening_note(check_name, check_val, severity):
+                    _record_pass(f"{check_name.replace('_', ' ').upper()} enabled in {Path(lib_name).name}")
                     continue
                 desc = check_val.get("description") or f"Binary hardening issue: {check_name}"
                 findings.append(
@@ -1020,6 +1089,9 @@ def _extract_binary_analysis_findings(
             if not nested_found and ("severity" in entry or "title" in entry):
                 severity = _normalize_severity(entry.get("severity"), default="medium")
                 if severity is None:
+                    continue
+                if _is_passing_hardening_note(str(entry.get("title") or ""), entry, severity):
+                    _record_pass(str(entry.get("title") or Path(lib_name).name))
                     continue
                 desc = entry.get("description") or entry.get("title") or lib_name
                 findings.append(
@@ -1054,6 +1126,15 @@ def _extract_binary_analysis_findings(
     macho_block = raw_report.get("macho_analysis")
     if isinstance(macho_block, dict):
         _emit_from_dict(macho_block, "mobsf_binary", "Mach-O")
+
+    # MobSF v4 iOS embedded dynamic libraries (dylib_analysis).
+    dylib_block = raw_report.get("dylib_analysis")
+    if isinstance(dylib_block, list):
+        for entry in dylib_block[:20]:
+            if not isinstance(entry, dict):
+                continue
+            dylib_name = str(entry.get("name") or entry.get("file") or "embedded.dylib")
+            _emit_from_dict(entry, "mobsf_dylib", "Dylib", file_label=dylib_name)
 
     return findings
 
@@ -1105,6 +1186,7 @@ def _extract_certificate_findings(
     raw_report: dict[str, Any],
     platform: str,
     extra_secrets: Sequence[str],
+    hardening_passed: Optional[list[str]] = None,
 ) -> list[dict[str, Any]]:
     block = raw_report.get("certificate_analysis")
     if not isinstance(block, dict):
@@ -1128,6 +1210,12 @@ def _extract_certificate_findings(
         severity = _normalize_severity(raw_sev, default="info")
         if severity is None:
             continue
+        if _is_passing_hardening_note(str(title), {"description": desc}, severity):
+            if hardening_passed is not None:
+                label = f"{title}: {_clean_text(str(desc), limit=120)}"
+                if label not in hardening_passed:
+                    hardening_passed.append(label)
+            continue
         findings.append(
             _make_finding(
                 rule_id=f"mobsf_cert_{idx}",
@@ -1143,6 +1231,192 @@ def _extract_certificate_findings(
             )
         )
     return findings
+
+
+def _extract_permission_findings(
+    raw_report: dict[str, Any],
+    platform: str,
+    extra_secrets: Sequence[str],
+) -> list[dict[str, Any]]:
+    if platform != "android":
+        return []
+    perms = raw_report.get("permissions")
+    if not isinstance(perms, dict):
+        return []
+    findings: list[dict[str, Any]] = []
+    for perm_name in sorted(perms.keys()):
+        spec = HIGH_RISK_ANDROID_PERMISSIONS.get(str(perm_name))
+        if spec is None:
+            continue
+        severity, reason = spec
+        findings.append(
+            _make_finding(
+                rule_id=f"mobsf_permission_{perm_name.rsplit('.', 1)[-1].lower()}",
+                title=f"High-risk permission: {perm_name.rsplit('.', 1)[-1]}",
+                severity=severity,
+                confidence="high",
+                platform="android",
+                layer="config",
+                description=f"AndroidManifest.xml requests {perm_name}. {reason}",
+                evidence=perm_name,
+                file_path="AndroidManifest.xml",
+                component=perm_name,
+                extra_secrets=extra_secrets,
+            )
+        )
+    return findings
+
+
+def _extract_tracker_findings(
+    raw_report: dict[str, Any],
+    platform: str,
+    extra_secrets: Sequence[str],
+) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+    block = raw_report.get("trackers")
+    if not isinstance(block, dict):
+        return [], {"detected": 0, "total_trackers": 0, "names": []}
+    items = block.get("trackers")
+    if not isinstance(items, list) or not items:
+        return [], {"detected": int(block.get("detected_trackers") or 0), "total_trackers": int(block.get("total_trackers") or 0), "names": []}
+    names: list[str] = []
+    for entry in items:
+        if isinstance(entry, dict) and entry.get("name"):
+            names.append(str(entry["name"]))
+    unique_names = sorted(set(names))
+    summary = {
+        "detected": len(unique_names),
+        "total_trackers": int(block.get("total_trackers") or 0),
+        "names": unique_names[:MAX_LIST_SUMMARY],
+    }
+    if not unique_names:
+        return [], summary
+    listed = ", ".join(unique_names[:10])
+    if len(unique_names) > 10:
+        listed += f" (+{len(unique_names) - 10} more)"
+    return [
+        _make_finding(
+            rule_id="mobsf_privacy_trackers",
+            title=f"Embedded tracking SDKs detected ({len(unique_names)})",
+            severity="low",
+            confidence="medium",
+            platform=platform,
+            layer="config",
+            description=(
+                f"MobSF identified {len(unique_names)} tracking or analytics SDK(s): {listed}. "
+                "Confirm user consent, privacy labels, and data-sharing disclosures cover each SDK."
+            ),
+            evidence=listed,
+            file_path=str(raw_report.get("file_name") or "") or None,
+            extra_secrets=extra_secrets,
+        )
+    ], summary
+
+
+def _extract_network_exposure_findings(
+    raw_report: dict[str, Any],
+    platform: str,
+    extra_secrets: Sequence[str],
+) -> list[dict[str, Any]]:
+    findings: list[dict[str, Any]] = []
+    cleartext_urls: list[str] = []
+    urls_block = raw_report.get("urls")
+    if isinstance(urls_block, list):
+        for entry in urls_block:
+            candidates = entry.get("urls") if isinstance(entry, dict) else [entry]
+            if not isinstance(candidates, list):
+                continue
+            for raw_url in candidates:
+                url = str(raw_url).strip()
+                if not url.lower().startswith("http://"):
+                    continue
+                host = (urllib.parse.urlparse(url).hostname or "").lower()
+                if not host or host in IGNORED_CLEARTEXT_HOSTS:
+                    continue
+                cleartext_urls.append(_scrub_extra_secrets(redact_secrets(url), extra_secrets))
+    unique_http = sorted(set(cleartext_urls))
+    if unique_http:
+        sample = ", ".join(unique_http[:8])
+        if len(unique_http) > 8:
+            sample += f" (+{len(unique_http) - 8} more)"
+        findings.append(
+            _make_finding(
+                rule_id="mobsf_cleartext_http_urls",
+                title=f"Plaintext HTTP URLs found in app ({len(unique_http)})",
+                severity="medium",
+                confidence="low",
+                platform=platform,
+                layer="source",
+                description=(
+                    "Unencrypted http:// URLs were extracted from the binary. Confirm whether any live API "
+                    "or web request uses HTTP instead of HTTPS."
+                ),
+                evidence=sample,
+                file_path=str(raw_report.get("file_name") or "") or None,
+                extra_secrets=extra_secrets,
+            )
+        )
+
+    fb_block = raw_report.get("firebase_urls")
+    fb_urls: list[str] = []
+    if isinstance(fb_block, list):
+        for entry in fb_block:
+            if isinstance(entry, dict) and entry.get("open") is True:
+                fb_urls.append(_scrub_extra_secrets(redact_secrets(str(entry.get("url") or "")), extra_secrets))
+    unique_fb = sorted(u for u in set(fb_urls) if u)
+    if unique_fb:
+        findings.append(
+            _make_finding(
+                rule_id="mobsf_firebase_open_db",
+                title="Publicly readable Firebase database URL reported",
+                severity="high",
+                confidence="medium",
+                platform=platform,
+                layer="network",
+                description="MobSF reported an open Firebase Realtime Database endpoint. Review Firebase security rules immediately.",
+                evidence=", ".join(unique_fb[:5]),
+                file_path=str(raw_report.get("file_name") or "") or None,
+                extra_secrets=extra_secrets,
+            )
+        )
+    return findings
+
+
+def _extract_browsable_findings(
+    raw_report: dict[str, Any],
+    extra_secrets: Sequence[str],
+) -> list[dict[str, Any]]:
+    block = raw_report.get("browsable_activities")
+    if not isinstance(block, dict) or not block:
+        return []
+    custom_schemes: list[str] = []
+    for activity, info in sorted(block.items()):
+        if not isinstance(info, dict):
+            continue
+        schemes = info.get("schemes") or []
+        for s in schemes:
+            sl = str(s).strip().lower()
+            if sl and sl not in ("http", "https"):
+                custom_schemes.append(f"{sl}:// ({activity})")
+    if not custom_schemes:
+        return []
+    sample = ", ".join(sorted(set(custom_schemes))[:8])
+    return [
+        _make_finding(
+            rule_id="mobsf_browsable_custom_scheme",
+            title=f"Custom URL scheme deep links registered ({len(set(custom_schemes))})",
+            severity="low",
+            confidence="medium",
+            platform="android",
+            layer="config",
+            description=(
+                "Custom URL schemes can be registered by other installed apps. Use verified HTTPS App Links "
+                "for sign-in callbacks or sensitive actions."
+            ),
+            evidence=sample,
+            file_path="AndroidManifest.xml",
+            extra_secrets=extra_secrets,
+        )
+    ]
 
 
 def _summarize_permissions(raw_report: dict[str, Any]) -> dict[str, Any]:
@@ -1315,13 +1589,19 @@ def distill_static_report(
     scorecard_summary = _extract_scorecard(report, scorecard)
     secret_entries, extra_secrets = _collect_raw_secrets(report)
 
+    hardening_passed: list[str] = []
     findings: list[dict[str, Any]] = []
     findings.extend(_extract_manifest_findings(report, extra_secrets))
     findings.extend(_extract_network_security_findings(report, extra_secrets))
     findings.extend(_extract_code_analysis_findings(report, platform, extra_secrets))
-    findings.extend(_extract_binary_analysis_findings(report, platform, extra_secrets))
+    findings.extend(_extract_binary_analysis_findings(report, platform, extra_secrets, hardening_passed))
     findings.extend(_extract_ios_config_findings(report, extra_secrets))
-    findings.extend(_extract_certificate_findings(report, platform, extra_secrets))
+    findings.extend(_extract_certificate_findings(report, platform, extra_secrets, hardening_passed))
+    findings.extend(_extract_permission_findings(report, platform, extra_secrets))
+    tracker_findings, trackers_summary = _extract_tracker_findings(report, platform, extra_secrets)
+    findings.extend(tracker_findings)
+    findings.extend(_extract_network_exposure_findings(report, platform, extra_secrets))
+    findings.extend(_extract_browsable_findings(report, extra_secrets))
 
     seen_secrets: set[tuple[str, Optional[str], str]] = set()
     structured_secrets: list[tuple[str, Optional[str], str]] = []
@@ -1376,6 +1656,8 @@ def distill_static_report(
         extra={
             "permissions_summary": _summarize_permissions(report),
             "domains_summary": _summarize_domains(report),
+            "trackers_summary": trackers_summary,
+            "hardening_passed": hardening_passed[:40],
         },
     )
 

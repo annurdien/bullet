@@ -649,6 +649,91 @@ class TestInspectBinary(unittest.TestCase):
             self.assertEqual(payload["tool"], "binary_inspect")
             self.assertIn("flutter", payload["platforms_detected"])
 
+    def test_axml_decoder_and_flutter_asset_checks(self) -> None:
+        import struct
+        import zipfile
+
+        # Build a minimal valid UTF-16LE AXML manifest with debuggable="true" and minSdkVersion="24".
+        strings = [
+            "android",
+            "http://schemas.android.com/apk/res/android",
+            "manifest",
+            "package",
+            "com.example.axml",
+            "uses-sdk",
+            "minSdkVersion",
+            "application",
+            "debuggable",
+            "usesCleartextTraffic",
+        ]
+        str_blobs = bytearray()
+        offsets = []
+        for s in strings:
+            offsets.append(len(str_blobs))
+            enc = s.encode("utf-16-le")
+            str_blobs += struct.pack("<H", len(s)) + enc + b"\x00\x00"
+        pool_hdr_size = 28
+        strings_start = pool_hdr_size + len(offsets) * 4
+        pool_size = strings_start + len(str_blobs)
+        pool = struct.pack(
+            "<HHI IIIII",
+            0x0001, pool_hdr_size, pool_size,
+            len(strings), 0, 0, strings_start, 0,
+        ) + b"".join(struct.pack("<I", o) for o in offsets) + bytes(str_blobs)
+
+        def _attr(ns_i: int, name_i: int, raw_i: int, vtype: int, vdata: int) -> bytes:
+            return struct.pack("<IIIHBBI", ns_i, name_i, raw_i, 8, 0, vtype, vdata)
+
+        def _start(ns_i: int, name_i: int, attrs: list[bytes]) -> bytes:
+            body = struct.pack("<IIHHH", ns_i, name_i, 20, 20, len(attrs)) + struct.pack("<HHH", 0, 0, 0) + b"".join(attrs)
+            return struct.pack("<HHII I", 0x0102, 16, 16 + len(body), 1, 0xFFFFFFFF) + body
+
+        def _end(ns_i: int, name_i: int) -> bytes:
+            return struct.pack("<HHII III", 0x0103, 16, 24, 1, 0xFFFFFFFF, ns_i, name_i)
+
+        ns_start = struct.pack("<HHII III", 0x0100, 16, 24, 1, 0xFFFFFFFF, 0, 1)
+        body = (
+            pool
+            + ns_start
+            + _start(0xFFFFFFFF, 2, [_attr(0xFFFFFFFF, 3, 4, 0x03, 4)])
+            + _start(0xFFFFFFFF, 5, [_attr(1, 6, 0xFFFFFFFF, 0x10, 24)])
+            + _end(0xFFFFFFFF, 5)
+            + _start(
+                0xFFFFFFFF,
+                7,
+                [
+                    _attr(1, 8, 0xFFFFFFFF, 0x12, 0xFFFFFFFF),
+                    _attr(1, 9, 0xFFFFFFFF, 0x12, 0xFFFFFFFF),
+                ],
+            )
+            + _end(0xFFFFFFFF, 7)
+            + _end(0xFFFFFFFF, 2)
+        )
+        axml = struct.pack("<HHI", 0x0003, 8, 8 + len(body)) + body
+        decoded = binary_inspect.decode_axml_to_xml(axml)
+        self.assertIsNotNone(decoded)
+        self.assertIn('package="com.example.axml"', decoded)
+        self.assertIn('android:debuggable="true"', decoded)
+        self.assertIn('android:usesCleartextTraffic="true"', decoded)
+        self.assertIn('android:minSdkVersion="24"', decoded)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            apk = Path(tmp) / "flutter-assets.apk"
+            with zipfile.ZipFile(apk, "w") as zf:
+                zf.writestr("AndroidManifest.xml", axml)
+                zf.writestr("lib/arm64-v8a/libflutter.so", b"\x7fELF")
+                zf.writestr("assets/flutter_assets/.env", "API_URL=http://insecure.example.com/v1\n")
+                zf.writestr("assets/flutter_assets/service-account.json", "{}")
+                zf.writestr("assets/flutter_assets/app.js.map", "{}")
+                zf.writestr("assets/flutter_assets/kernel_blob.bin", b"JIT")
+            res = binary_inspect.inspect_binary(apk, Path(tmp) / "work")
+            rules = {f["rule_id"] for f in res["findings"]}
+            self.assertIn("android_manifest_debuggable", rules)
+            self.assertIn("flutter_bundled_env_file", rules)
+            self.assertIn("flutter_bundled_secret_file", rules)
+            self.assertIn("flutter_bundled_source_map", rules)
+            self.assertIn("flutter_asset_cleartext_url", rules)
+
 
 if __name__ == "__main__":
     unittest.main()

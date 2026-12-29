@@ -1015,6 +1015,53 @@ class TestTriageValidationAndOutputs(unittest.TestCase):
             self.assertFalse((out_dir / "work").exists())
             self.assertFalse(draft_path.exists())
 
+    def test_mobsf_distinct_binary_checks_stay_separate(self) -> None:
+        raw_items = [
+            {
+                "rule_id": "mobsf_binary_encrypted",
+                "title": "Mach-O encrypted check",
+                "severity": "medium",
+                "confidence": "high",
+                "platform": "ios",
+                "layer": "binary",
+                "description": "This binary is not encrypted.",
+                "evidence": "cryptid=0",
+                "location": {"file": "app.ipa"},
+                "source_tool": "mobsf",
+            },
+            {
+                "rule_id": "mobsf_binary_rpath",
+                "title": "Mach-O rpath check",
+                "severity": "medium",
+                "confidence": "high",
+                "platform": "ios",
+                "layer": "binary",
+                "description": "Binary has @rpath set.",
+                "evidence": "@rpath",
+                "location": {"file": "app.ipa"},
+                "source_tool": "mobsf",
+            },
+        ]
+        deduped = normalize_findings.deduplicate_findings(
+            [
+                {
+                    **item,
+                    "masvs": "MASVS-CODE-2",
+                    "maswe": "MASWE-0048",
+                    "mastg": ["MASTG-TEST-0246"],
+                    "cwe": "CWE-693",
+                    "source_tools": ["mobsf"],
+                    "triage": {"status": "untriaged", "rationale": ""},
+                    "fixability": "binary-only-advisory",
+                    "remediation": {"summary": "Check flag.", "reference_doc": "references/ios-audit.md", "verification_hint": "Verify."},
+                    "resolution": {"status": "open", "files_modified": [], "verified_at": None, "verification_evidence": None},
+                }
+                for item in raw_items
+            ]
+        )
+        self.assertEqual(len(deduped), 2)
+        self.assertEqual({f["rule_id"] for f in deduped}, {"mobsf_binary_encrypted", "mobsf_binary_rpath"})
+
 
 if __name__ == "__main__":
     unittest.main()

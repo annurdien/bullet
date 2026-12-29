@@ -28,6 +28,39 @@ Let me know if, I'd be happy to help, Would you like me to, You're welcome
 ```text
 TBD, Lorem ipsum, [INSERT ...]
 ```
+- **No stiff, high-register jargon.** Write plain, everyday words instead of heavy phrasing caught by the linter:
+
+```text
+leverage, utilize, utilization, facilitate, ameliorate, endeavor,
+aforementioned, synergy, paradigm, suboptimal, pervasive,
+actionable insights, warrant attention, bounded coverage,
+remediation posture, mitigation landscape, holistically, spearhead,
+best-in-class, world-class, industry-leading, state-of-the-art
+```
+
+### Plain-English Rule (Easy to Understand)
+
+Rewrite stiff phrases into short, everyday sentences (left column shows what to cut; right column shows what to write):
+
+```text
+Too stiff: "Two confirmed configuration gaps warrant attention."
+Plain:     "Two confirmed settings need fixing before launch."
+
+Too stiff: "Static coverage is bounded because source code was not supplied."
+Plain:     "This check covered the built app only because we did not have the source code."
+
+Too stiff: "Utilize the aforementioned mitigation to ameliorate exposure."
+Plain:     "Apply this fix to lower the risk."
+
+Too stiff: "Pervasive suboptimal cryptographic posture."
+Plain:     "Several places use weak encryption or predictable random numbers."
+
+Too stiff: "Leverage server-side verification mechanisms."
+Plain:     "Check the proof on your backend server, not only in the app."
+```
+
+Short sentences win. Explain any security acronym in one plain phrase the first time it appears (for example: "ATS, the iOS setting that blocks plain HTTP traffic").
+
 - **Evidence over claims.** Never invent percentages, SLA figures, user counts, or compliance certifications. Cite only measured counts from `bullet-findings.json` and real files or artifacts inspected.
 - **Active ownership.** Name the actor ("The mobile team should migrate...", "Release build disables...") instead of actorless passive phrasing ("It was determined that...").
 - **No essay filler or theatrical pacing.** Cut "in order to", "it is important to note that", "the result?", "read that again", "It's not just X, it's Y", and trailing "-ing" verdict clauses.
@@ -39,19 +72,33 @@ TBD, Lorem ipsum, [INSERT ...]
 ```json
 {
   "executive_summary": [
-    "First corporate-voice paragraph covering posture, business impact, and immediate release decision.",
-    "Second corporate-voice paragraph covering remediation progress, timeline, and open coverage gaps."
+    "First plain business paragraph covering the score, what could go wrong, and whether launch should wait.",
+    "Second paragraph covering fix progress, timing, and what was not tested."
   ],
   "key_decisions": [
-    "Hold production release until BLT-0001 (hardcoded payment secret) is rotated and removed from mobile builds.",
-    "Schedule BLT-0004 (DataStore + Tink migration) for the next sprint after QA upgrade testing."
+    "Hold release until BLT-0001 (hardcoded payment key) is rotated and removed from the app.",
+    "Plan BLT-0004 (storage upgrade) for next sprint after upgrade testing."
+  ],
+  "positive_controls": [
+    "iOS Runner enables PIE, stack canaries, and ARC.",
+    "Android APK is signed with a valid release certificate."
+  ],
+  "roadmap": [
+    {
+      "window": "Fix Before Release",
+      "owner": "Backend + Security",
+      "finding_ids": "BLT-0001",
+      "next_step": "Rotate the payment key and move calls to the backend API."
+    }
   ],
   "finding_notes": {
     "BLT-0001": {
-      "what_is_wrong": "Plain-spoken summary of the defect and exact location.",
-      "how_it_fails": "Concrete failure path and realistic impact in one or two sentences.",
-      "how_to_fix": "Specific engineering change required and owner/tier.",
-      "how_to_verify": "Exact command, test, or check proving the defect is closed."
+      "what_is_wrong": "Plain summary of the bug and exact file path.",
+      "business_impact": "One short line explaining what this means for users or the business.",
+      "how_it_fails": "Real attack or failure path in one or two sentences.",
+      "how_to_fix": "Exact change needed and who owns it.",
+      "how_to_verify": "Exact command or test that proves the bug is fixed.",
+      "code_example": "// Before: ...\n// After: ..."
     }
   }
 }

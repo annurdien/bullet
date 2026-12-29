@@ -2,6 +2,17 @@
 
 MobSF (Mobile Security Framework) is Bullet's primary static and Android dynamic analysis engine. Run it locally bound to loopback so uploaded binaries, source archives, and scan reports never leave your workstation.
 
+## Quick Start with Kiri (Recommended on macOS Without Docker)
+
+If Docker Desktop is not installed on macOS, use **Kiri** (`https://runkiri.com/`), a lightweight Docker-compatible container runtime (or run the `bullet-setup` skill to install it with your approval):
+
+```bash
+brew install --cask kiri
+kiri start
+export MOBSF_API_KEY="$(openssl rand -hex 32)"
+kiri compose -f docker-compose.mobsf.yml up -d
+```
+
 ## Quick Start with Docker
 
 Generate a strong API key and launch MobSF bound to `127.0.0.1:8000` only:

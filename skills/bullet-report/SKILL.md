@@ -20,15 +20,15 @@ Generate hardened, dual-voice PDF security deliverables from verified `.bullet/b
 
 Read [report-structure.md](references/report-structure.md) and [writing-voice.md](references/writing-voice.md) before drafting narrative copy or customizing branding flags.
 
-## Dual-Voice Narrative Loop (`--narrative`)
+## Plain-English Dual-Voice Narrative (`--narrative`)
 
-Run **Draft -> Antislop Audit -> Final** before generating the PDF:
+Run **Draft -> Antislop Audit -> Final** before generating the PDF. Use short sentences, active voice, and everyday words everyone can read on the first try:
 
-- **`executive_summary` and `key_decisions` (Corporate Executive Voice):** Write calm, board-ready prose focused on business risk, customer or regulatory impact, release readiness, coverage gaps, owners, and timelines. Omit raw code, stack traces, and API names. Omit unmeasured claims such as "SOC 2 ready" or "300% improved".
-- **`finding_notes` keyed by finding ID (Plain-Spoken Engineering Voice):** Populate all four keys (`what_is_wrong`, `how_it_fails`, `how_to_fix`, `how_to_verify`) with exact file paths, concrete failure paths, specific fixes, and verification commands instead of academic theory essays.
-- **Deterministic fallback:** Omit `--narrative` only when measured-only fallback templates are intended.
+- **`executive_summary`, `key_decisions`, `roadmap`, and `positive_controls` (Plain Business Voice):** Lead with the score, what could go wrong for users or the business, what must wait before launch, what already passed, and who owns each next step. Leave out raw code, stack traces, and unmeasured claims.
+- **`finding_notes` keyed by finding ID (Plain Engineering Voice):** Fill `what_is_wrong`, `business_impact`, `how_it_fails`, `how_to_fix`, `how_to_verify`, and optional `code_example` with exact paths, concrete failure steps, real fixes, and test commands.
+- **Deterministic fallback:** Omit `--narrative` only when measured-only fallback text is intended.
 
-During the audit pass, remove em dashes, spaced double hyphens, banned AI buzzwords, emoji headings, chatbot phrasing, and placeholders.
+During the audit pass, cut em dashes, spaced double hyphens, AI buzzwords, stiff jargon (see [writing-voice.md](references/writing-voice.md)), emoji headings, chatbot phrasing, and placeholders.
 
 ## Generate and Verify
 

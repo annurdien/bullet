@@ -25,7 +25,7 @@ Load only the matching reference: [remediation-android.md](references/remediatio
 - **`tier-2-guided`:** Storage migrations, Keychain accessibility, `BiometricPrompt` + `CryptoObject`, exported components, log stripping, and `PrivacyInfo.xcprivacy`. Present risk and migration notes first, and obtain explicit approval before editing files.
 - **`tier-3-human`:** Secret rotation and git history purge, backend proxy migration, SSL pinning rollout, Play Integrity or App Attest backend verification, and major breaking SDK upgrades. Never auto-patch. Escalate using [escalation-playbooks.md](references/escalation-playbooks.md), set `resolution.status` to `escalated` in `.bullet/bullet-findings.json`, and update `summary.escalated`.
 
-Write Tier 2 migration notes and Tier 3 escalation briefs in plain-spoken engineering language without em dashes or hype.
+Write Tier 2 migration notes and Tier 3 escalation briefs in plain, everyday English without em dashes or hype.
 
 ## Closed-Loop Verification
 

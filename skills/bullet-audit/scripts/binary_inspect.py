@@ -9,9 +9,12 @@ from pathlib import Path, PurePosixPath
 import plistlib
 import re
 import shutil
+import struct
 import subprocess
 import sys
 from typing import Any, Optional, Sequence
+from urllib.parse import urlparse
+from xml.sax.saxutils import quoteattr
 import xml.etree.ElementTree as ET
 from xml.parsers import expat
 import zipfile
@@ -45,6 +48,343 @@ _READ_CHUNK_BYTES = 65_536
 
 OPTIONAL_ANDROID_TOOLS = ("bundletool", "apktool", "jadx", "apkid", "apksigner", "rabin2", "readelf")
 OPTIONAL_IOS_TOOLS = ("otool", "codesign", "plutil", "rabin2")
+
+MAX_EMBEDDED_FRAMEWORKS = 10
+MAX_FLUTTER_ASSET_SCAN_BYTES = 256 * 1024
+_AXML_HTTP_URL_RE = re.compile(r"http://[A-Za-z0-9._-]+(?::\d+)?(?:/[^\s\"'<>)]*)?", re.IGNORECASE)
+_FIREBASE_URL_RE = re.compile(r"https?://[A-Za-z0-9-]+\.firebaseio\.com\b[^\s\"'<>)]*", re.IGNORECASE)
+_SECRET_EXTS = frozenset({".pem", ".p12", ".pfx", ".jks", ".keystore", ".key"})
+
+# Android Binary XML (AXML) chunk and typed value constants.
+_RES_STRING_POOL_TYPE = 0x0001
+_RES_XML_TYPE = 0x0003
+_RES_XML_START_NAMESPACE_TYPE = 0x0100
+_RES_XML_START_ELEMENT_TYPE = 0x0102
+_RES_XML_END_ELEMENT_TYPE = 0x0103
+_RES_XML_RESOURCE_MAP_TYPE = 0x0180
+_UTF8_FLAG = 1 << 8
+_TYPE_REFERENCE = 0x01
+_TYPE_STRING = 0x03
+_TYPE_INT_DEC = 0x10
+_TYPE_INT_HEX = 0x11
+_TYPE_INT_BOOLEAN = 0x12
+
+
+def _read_utf8_len(data: bytes, pos: int) -> tuple[int, int]:
+    first = data[pos]
+    pos += 1
+    if first & 0x80:
+        second = data[pos]
+        pos += 1
+        return (((first & 0x7F) << 8) | second), pos
+    return first, pos
+
+
+def _read_utf16_len(data: bytes, pos: int) -> tuple[int, int]:
+    first = struct.unpack_from("<H", data, pos)[0]
+    pos += 2
+    if first & 0x8000:
+        second = struct.unpack_from("<H", data, pos)[0]
+        pos += 2
+        return (((first & 0x7FFF) << 16) | second), pos
+    return first, pos
+
+
+def _parse_axml_string_pool(raw: bytes, offset: int, chunk_size: int) -> list[str]:
+    if chunk_size < 28 or offset + chunk_size > len(raw):
+        return []
+    string_count, _style_count, flags, strings_start, _styles_start = struct.unpack_from("<IIIII", raw, offset + 8)
+    if string_count > 100_000:
+        return []
+    is_utf8 = bool(flags & _UTF8_FLAG)
+    offsets_pos = offset + 28
+    str_base = offset + strings_start
+    end_limit = offset + chunk_size
+    if offsets_pos + string_count * 4 > end_limit or str_base > end_limit:
+        return []
+    result: list[str] = []
+    for idx in range(string_count):
+        rel = struct.unpack_from("<I", raw, offsets_pos + idx * 4)[0]
+        pos = str_base + rel
+        if pos >= end_limit:
+            result.append("")
+            continue
+        try:
+            if is_utf8:
+                _char_len, pos = _read_utf8_len(raw, pos)
+                byte_len, pos = _read_utf8_len(raw, pos)
+                if pos + byte_len > end_limit:
+                    result.append("")
+                else:
+                    result.append(raw[pos : pos + byte_len].decode("utf-8", errors="replace"))
+            else:
+                char_len, pos = _read_utf16_len(raw, pos)
+                byte_len = char_len * 2
+                if pos + byte_len > end_limit:
+                    result.append("")
+                else:
+                    result.append(raw[pos : pos + byte_len].decode("utf-16-le", errors="replace"))
+        except (IndexError, struct.error):
+            result.append("")
+    return result
+
+
+def decode_axml_to_xml(raw: bytes) -> Optional[str]:
+    """Decode Android binary XML (AXML) bytes into UTF-8 XML text using stdlib only."""
+    if len(raw) < 8:
+        return None
+    doc_type, header_size, total_size = struct.unpack_from("<HHI", raw, 0)
+    if doc_type != _RES_XML_TYPE or header_size < 8 or total_size > len(raw):
+        return None
+    end_limit = min(len(raw), total_size if total_size >= header_size else len(raw))
+    strings: list[str] = []
+    namespaces: dict[str, str] = {}
+    emitted_ns: set[str] = set()
+    lines: list[str] = ['<?xml version="1.0" encoding="utf-8"?>']
+    pos = header_size
+    depth = 0
+    saw_element = False
+
+    def _str_at(idx: int) -> str:
+        if 0 <= idx < len(strings):
+            return strings[idx]
+        return ""
+
+    def _qname(ns_idx: int, name_idx: int) -> str:
+        name = _str_at(name_idx)
+        ns_uri = _str_at(ns_idx) if ns_idx != 0xFFFFFFFF else ""
+        if ns_uri:
+            prefix = namespaces.get(ns_uri)
+            if prefix:
+                return f"{prefix}:{name}"
+        return name
+
+    while pos + 8 <= end_limit:
+        chunk_type, chunk_hdr_size, chunk_size = struct.unpack_from("<HHI", raw, pos)
+        if chunk_size < 8 or pos + chunk_size > end_limit:
+            break
+        if chunk_type == _RES_STRING_POOL_TYPE:
+            strings = _parse_axml_string_pool(raw, pos, chunk_size)
+        elif chunk_type == _RES_XML_RESOURCE_MAP_TYPE:
+            pass
+        elif chunk_type == _RES_XML_START_NAMESPACE_TYPE and chunk_size >= 24:
+            prefix_idx, uri_idx = struct.unpack_from("<II", raw, pos + 16)
+            prefix = _str_at(prefix_idx)
+            uri = _str_at(uri_idx)
+            if prefix and uri:
+                namespaces[uri] = prefix
+        elif chunk_type == _RES_XML_START_ELEMENT_TYPE and chunk_size >= 36:
+            ns_idx, name_idx, attr_start, attr_size, attr_count = struct.unpack_from("<IIHHH", raw, pos + 16)
+            tag = _qname(ns_idx, name_idx)
+            if not tag:
+                pos += chunk_size
+                continue
+            saw_element = True
+            attrs: list[str] = []
+            if depth == 0:
+                for uri, prefix in sorted(namespaces.items(), key=lambda kv: kv[1]):
+                    if prefix not in emitted_ns:
+                        attrs.append(f"xmlns:{prefix}={quoteattr(uri)}")
+                        emitted_ns.add(prefix)
+            if attr_size >= 20 and attr_count <= 200:
+                attr_pos = pos + 16 + attr_start
+                for i in range(attr_count):
+                    ap = attr_pos + i * attr_size
+                    if ap + 20 > pos + chunk_size:
+                        break
+                    a_ns, a_name, a_raw, _v_size, _res0, v_type, v_data = struct.unpack_from("<IIIHBBI", raw, ap)
+                    attr_name = _qname(a_ns, a_name)
+                    if not attr_name:
+                        continue
+                    if a_raw != 0xFFFFFFFF and 0 <= a_raw < len(strings):
+                        attr_val = strings[a_raw]
+                    elif v_type == _TYPE_STRING:
+                        attr_val = _str_at(v_data)
+                    elif v_type == _TYPE_INT_BOOLEAN:
+                        attr_val = "true" if v_data != 0 else "false"
+                    elif v_type == _TYPE_INT_DEC:
+                        signed = v_data - 0x100000000 if v_data >= 0x80000000 else v_data
+                        attr_val = str(signed)
+                    elif v_type == _TYPE_INT_HEX:
+                        attr_val = f"0x{v_data:x}"
+                    elif v_type == _TYPE_REFERENCE:
+                        attr_val = f"@0x{v_data:08x}"
+                    else:
+                        attr_val = str(v_data)
+                    attrs.append(f"{attr_name}={quoteattr(attr_val)}")
+            attr_str = (" " + " ".join(attrs)) if attrs else ""
+            lines.append(f"{'  ' * depth}<{tag}{attr_str}>")
+            depth += 1
+        elif chunk_type == _RES_XML_END_ELEMENT_TYPE and chunk_size >= 24:
+            ns_idx, name_idx = struct.unpack_from("<II", raw, pos + 16)
+            tag = _qname(ns_idx, name_idx)
+            depth = max(0, depth - 1)
+            if tag:
+                lines.append(f"{'  ' * depth}</{tag}>")
+        pos += chunk_size
+
+    if not saw_element:
+        return None
+    xml_text = "\n".join(lines)
+    try:
+        ET.fromstring(xml_text)
+    except ET.ParseError:
+        return None
+    return xml_text
+
+
+def _inspect_flutter_assets(
+    zf: zipfile.ZipFile,
+    entries: dict[str, zipfile.ZipInfo],
+    *,
+    platform: str,
+    budget: _ReadBudget,
+    gaps: list[str],
+) -> list[dict[str, Any]]:
+    """Scan bundled Flutter assets for secrets, env files, debug snapshots, source maps, and HTTP URLs."""
+    findings: list[dict[str, Any]] = []
+    has_kernel_blob = False
+    has_aot = False
+    env_files: list[str] = []
+    secret_files: list[str] = []
+    map_files: list[str] = []
+    http_urls: list[str] = []
+    firebase_urls: list[str] = []
+
+    for key in sorted(entries.keys()):
+        low = key.lower()
+        name = PurePosixPath(key).name.lower()
+        if "flutter_assets/" not in low:
+            continue
+        if name == "kernel_blob.bin":
+            has_kernel_blob = True
+        if name.endswith(".so") or "app.framework/" in low:
+            has_aot = True
+        if name == ".env" or name.startswith(".env."):
+            env_files.append(key)
+        elif Path(name).suffix in _SECRET_EXTS or (
+            name.endswith(".json") and ("service-account" in name or "service_account" in name or "firebase-adminsdk" in name)
+        ):
+            secret_files.append(key)
+        elif name.endswith(".map"):
+            map_files.append(key)
+
+        if (
+            (name == ".env" or name.startswith(".env.") or Path(name).suffix in (".json", ".yaml", ".yml", ".env", ".txt", ".cfg", ".ini"))
+            and entries[key].file_size <= MAX_FLUTTER_ASSET_SCAN_BYTES
+        ):
+            try:
+                raw_asset = _safe_read_zip_member(zf, entries[key], MAX_FLUTTER_ASSET_SCAN_BYTES, budget)
+            except _ArchiveSafetyError as exc:
+                gaps.append(str(exc))
+                continue
+            text = raw_asset.decode("utf-8", errors="replace")
+            for m in _AXML_HTTP_URL_RE.findall(text):
+                host = (urlparse(m).hostname or "").lower()
+                if host and host not in LOOPBACK_HOSTS and not host.endswith("schemas.android.com") and not host.endswith("w3.org"):
+                    http_urls.append(m[:120])
+            for m in _FIREBASE_URL_RE.findall(text):
+                firebase_urls.append(m[:120])
+
+    if secret_files:
+        findings.append(
+            _make_finding(
+                rule_id="flutter_bundled_secret_file",
+                title=f"Sensitive key or service-account file bundled in Flutter assets ({len(secret_files)})",
+                severity="critical",
+                confidence="high",
+                platform="flutter",
+                layer="config",
+                description="Private key, keystore, or service-account files were shipped inside flutter_assets and are readable by anyone who unzips the app.",
+                evidence=", ".join(secret_files[:8]),
+                file_path=secret_files[0],
+                component="flutter_assets",
+                remediation="Remove private keys and service-account files from pubspec.yaml assets immediately, rotate the exposed credentials, and move privileged calls to a backend API.",
+            )
+        )
+    if env_files:
+        findings.append(
+            _make_finding(
+                rule_id="flutter_bundled_env_file",
+                title=f"Bundled .env file found in Flutter assets ({len(env_files)})",
+                severity="high",
+                confidence="high",
+                platform="flutter",
+                layer="config",
+                description="Environment (.env) files listed in pubspec.yaml ship in plaintext inside the app package.",
+                evidence=", ".join(env_files[:8]),
+                file_path=env_files[0],
+                component="flutter_assets",
+                remediation="Remove secret values from bundled .env files, rotate any exposed keys, and pass non-secret build configuration via --dart-define or a backend endpoint.",
+            )
+        )
+    if has_kernel_blob and not has_aot:
+        findings.append(
+            _make_finding(
+                rule_id="flutter_debug_kernel_blob",
+                title="Flutter debug kernel_blob.bin shipped in package",
+                severity="high",
+                confidence="high",
+                platform="flutter",
+                layer="binary",
+                description="kernel_blob.bin indicates a debug or JIT Flutter build rather than a compiled AOT release build, making Dart code easy to read.",
+                evidence="flutter_assets/kernel_blob.bin present",
+                file_path="flutter_assets/kernel_blob.bin",
+                component="flutter_assets",
+                remediation="Rebuild for distribution with --release --obfuscate --split-debug-info=<dir>.",
+            )
+        )
+    if map_files:
+        findings.append(
+            _make_finding(
+                rule_id="flutter_bundled_source_map",
+                title=f"Source map files shipped in Flutter assets ({len(map_files)})",
+                severity="medium",
+                confidence="high",
+                platform="flutter",
+                layer="config",
+                description="Source map (.map) files reveal original file structure and symbols to anyone inspecting the package.",
+                evidence=", ".join(map_files[:8]),
+                file_path=map_files[0],
+                component="flutter_assets",
+                remediation="Exclude .map files from release builds and upload symbol maps only to your private crash-reporting server.",
+            )
+        )
+    unique_http = sorted(set(http_urls))
+    if unique_http:
+        findings.append(
+            _make_finding(
+                rule_id="flutter_asset_cleartext_url",
+                title=f"Cleartext http:// URL in bundled Flutter asset ({len(unique_http)})",
+                severity="medium",
+                confidence="medium",
+                platform=platform,
+                layer="config",
+                description="Bundled Flutter config assets contain plaintext http:// URLs that may transmit traffic without TLS.",
+                evidence=", ".join(unique_http[:6]),
+                file_path="flutter_assets",
+                component="flutter_assets",
+                remediation="Switch production endpoints in bundled config assets to https:// URLs.",
+            )
+        )
+    unique_fb = sorted(set(firebase_urls))
+    if unique_fb:
+        findings.append(
+            _make_finding(
+                rule_id="flutter_asset_firebase_url",
+                title="Firebase Realtime Database URL found in Flutter assets",
+                severity="low",
+                confidence="medium",
+                platform="flutter",
+                layer="config",
+                description="Bundled Flutter config assets reference a Firebase Realtime Database URL. Verify server-side security rules block unauthenticated reads and writes.",
+                evidence=", ".join(unique_fb[:4]),
+                file_path="flutter_assets",
+                component="flutter_assets",
+                remediation="Confirm Firebase Security Rules require authenticated, least-privilege access and disable public read/write rules.",
+            )
+        )
+    return findings
 
 
 class _ArchiveSafetyError(ValueError):
@@ -747,6 +1087,42 @@ def analyze_ios_info_plist(
                 file_path=source_path,
                 component="UIFileSharingEnabled",
                 remediation="Set UIFileSharingEnabled to false in Info.plist or move sensitive files out of Documents into Application Support with NSFileProtectionComplete.",
+            )
+        )
+
+    if plist_data.get("LSSupportsOpeningDocumentsInPlace") is True:
+        findings.append(
+            _make_finding(
+                rule_id="ios_open_documents_in_place",
+                title="iOS LSSupportsOpeningDocumentsInPlace allows external editing",
+                severity="low",
+                confidence="high",
+                platform="ios",
+                layer="config",
+                description="LSSupportsOpeningDocumentsInPlace lets other apps open and edit files inside this app's Documents directory.",
+                evidence="LSSupportsOpeningDocumentsInPlace = true",
+                file_path=source_path,
+                component="LSSupportsOpeningDocumentsInPlace",
+                remediation="Set LSSupportsOpeningDocumentsInPlace to false unless users must edit documents directly inside the app container.",
+            )
+        )
+
+    query_schemes = plist_data.get("LSApplicationQueriesSchemes")
+    if isinstance(query_schemes, list) and len(query_schemes) > 10:
+        sample = ", ".join(str(s) for s in query_schemes[:12])
+        findings.append(
+            _make_finding(
+                rule_id="ios_broad_url_query_schemes",
+                title=f"Large LSApplicationQueriesSchemes list ({len(query_schemes)} schemes)",
+                severity="low",
+                confidence="medium",
+                platform="ios",
+                layer="config",
+                description="Checking many installed app URL schemes can reveal user app habits and should stay limited to required integrations.",
+                evidence=sample,
+                file_path=source_path,
+                component="LSApplicationQueriesSchemes",
+                remediation="Remove unused entries from LSApplicationQueriesSchemes in Info.plist.",
             )
         )
 
@@ -1477,7 +1853,10 @@ def _inspect_android_archive(
             if raw_manifest and _looks_like_text_xml(raw_manifest):
                 manifest_xml_text = raw_manifest.decode("utf-8", errors="replace")
             elif raw_manifest:
-                if tools_available["apktool"]:
+                decoded_axml = decode_axml_to_xml(raw_manifest)
+                if decoded_axml:
+                    manifest_xml_text = decoded_axml
+                elif tools_available["apktool"]:
                     apktool_out = work_dir / "apktool"
                     proc = _run_tool(
                         ["apktool", "d", "-f", "-s", "-o", str(apktool_out), str(archive_path)],
@@ -1537,7 +1916,14 @@ def _inspect_android_archive(
                 )
                 nsc_parsed = True
             elif raw_nsc:
-                binary_nsc_keys.append(key)
+                decoded_nsc = decode_axml_to_xml(raw_nsc)
+                if decoded_nsc:
+                    findings.extend(
+                        analyze_network_security_config(decoded_nsc, source_path=key)
+                    )
+                    nsc_parsed = True
+                else:
+                    binary_nsc_keys.append(key)
 
         # Fall back to apktool-decoded NSC XML when archive NSC was absent or binary AXML.
         if not nsc_parsed:
@@ -1572,6 +1958,11 @@ def _inspect_android_archive(
                 "Binary network security config could not be decoded locally: "
                 f"{', '.join(_dedupe_preserve(binary_nsc_keys))}."
             )
+
+        # Scan bundled Flutter assets for secrets, .env files, source maps, and debug blobs.
+        findings.extend(
+            _inspect_flutter_assets(zf, entries, platform="android", budget=budget, gaps=gaps)
+        )
 
         # Extract and inspect a bounded set of native .so libraries.
         native_dir = work_dir / "native"
@@ -1871,6 +2262,36 @@ def _inspect_ipa_archive(
             hardening_results.append(hardening)
             findings.extend(hardening["findings"])
             gaps.extend(hardening["gaps"])
+
+        # Inspect up to MAX_EMBEDDED_FRAMEWORKS embedded iOS frameworks.
+        fw_prefix = f"{app_prefix}Frameworks/"
+        fw_binaries: list[str] = []
+        for k in sorted(entries.keys()):
+            if not k.startswith(fw_prefix):
+                continue
+            rel = k[len(fw_prefix) :]
+            parts = rel.split("/")
+            if len(parts) == 2 and parts[0].endswith(".framework"):
+                fw_stem = parts[0][:-10]
+                if parts[1] == fw_stem:
+                    fw_binaries.append(k)
+        for fw_key in fw_binaries[:MAX_EMBEDDED_FRAMEWORKS]:
+            try:
+                fw_path = _safe_extract_zip_member(
+                    zf, entries[fw_key], work_dir / "frameworks", MAX_NATIVE_EXTRACT_BYTES, budget
+                )
+            except _ArchiveSafetyError as exc:
+                gaps.append(str(exc))
+                continue
+            fw_hard = check_native_binary_hardening(fw_path, "macho")
+            hardening_results.append(fw_hard)
+            findings.extend(fw_hard["findings"])
+            gaps.extend(fw_hard["gaps"])
+
+        # Scan bundled Flutter assets inside iOS App.framework/flutter_assets.
+        findings.extend(
+            _inspect_flutter_assets(zf, entries, platform="ios", budget=budget, gaps=gaps)
+        )
 
     if not tools_available["otool"]:
         gaps.append("otool not installed: Mach-O header inspection fell back to lief/rabin2 if available.")

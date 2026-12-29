@@ -13,16 +13,16 @@ Audit mobile apps defensively across source, binary, and authorized runtime surf
    ```bash
    python3 scripts/preflight.py --target <path> [--binary <path>] --out <out-dir>/raw/preflight.json
    ```
-   Use `<target>/.bullet` as `<out-dir>` for source repos (or `.bullet` beside a standalone binary). Stay read-only outside `<out-dir>`: warn if `.bullet/` is missing from `.gitignore`, and never edit `.gitignore` or tracked files. If MobSF is unreachable, recommend launching it via [mobsf-setup.md](references/mobsf-setup.md) and confirm local CLI fallback first.
+   Use `<target>/.bullet` as `<out-dir>` for source repos (or `.bullet` beside a standalone binary). Never edit `.gitignore` or tracked files; warn if `.bullet/` is missing from `.gitignore`. If MobSF is missing or stopped, suggest running `bullet-setup` (uses Kiri on macOS when Docker is absent) or [mobsf-setup.md](references/mobsf-setup.md), and ask before falling back to local CLI tools.
 
 2. **Load matching references only.** Read only files for detected platforms and phase: [android-audit.md](references/android-audit.md), [ios-audit.md](references/ios-audit.md), [flutter-crossplatform-audit.md](references/flutter-crossplatform-audit.md), [owasp-masvs-maswe.md](references/owasp-masvs-maswe.md), and [dynamic-dast-playbook.md](references/dynamic-dast-playbook.md).
 
-3. **Static analysis.** When MobSF is reachable, scan first, then enrich or fall back locally:
+3. **Deep static analysis.** When MobSF is reachable, scan first, then enrich with local inspection (do not skip either):
    ```bash
    python3 scripts/mobsf_client.py static-scan --file <path> --out <out-dir>/raw
    python3 scripts/binary_inspect.py --file <artifact> --out <out-dir>/raw/binary-findings.json --work <out-dir>/work
    ```
-   For source code, run `semgrep` with `assets/semgrep/` rules, `gitleaks` or `trufflehog`, and `trivy` or `osv-scanner`.
+   Check all 8 OWASP MASVS areas (Storage, Crypto, Auth, Network, Platform, Code, Resilience, Privacy) plus permissions, trackers, deep links, embedded frameworks, and Flutter/RN/Capacitor assets (`.env`, keys, `.map`, debug blobs, `http://` URLs). For source code, run `semgrep` with `assets/semgrep/` rules, `gitleaks` or `trufflehog --no-verification`, and `trivy` or `osv-scanner`.
 
 4. **Authorized dynamic probes (optional).** Confirm written app authorization and test-account use before invoking `dynamic_probe.py`, `adb`, or `simctl`, then pass `--authorized`:
    ```bash

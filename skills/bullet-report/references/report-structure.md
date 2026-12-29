@@ -6,8 +6,8 @@ Use this reference when running `skills/bullet-report/scripts/generate_report.py
 
 | Profile | Best Audience | Sections Included |
 | :--- | :--- | :--- |
-| `full` *(default)* | Engineering leads, AppSec teams, and executive sponsors needing one complete artifact | Cover page, Executive Summary & Risk Scorecard (with inline SVG Severity Distribution chart), Remediation Progress Summary (when fixes exist), Assessment Scope & Coverage/Gaps table, OWASP MASVS v2.1.0 8-Category Compliance Matrix, Detailed Technical Findings grouped by severity (with redacted evidence, remediation guidance, and verification proof), Appendix A (Dismissed / False Positives Audit Trail), Appendix B (Methodology & Standards). |
-| `executive` | Leadership, founders, product owners, and board briefings | Cover page, Executive Summary & Risk Scorecard, Remediation Progress Summary (when fixes exist), and Critical/High Executive Highlights. Omits low-level code excerpts and full compliance appendices. |
+| `full` *(default)* | Engineering leads, AppSec teams, and executive sponsors needing one complete artifact | Cover page, Executive Summary & Risk Scorecard (with inline SVG Severity Distribution chart), Prioritized Fix Plan, Remediation Progress Summary (when fixes exist), Assessment Scope & Coverage/Gaps table (plus Positive Controls Checked when provided), OWASP MASVS v2.1.0 8-Category Compliance Matrix, Detailed Technical Findings grouped by severity (with business impact, optional fix code example, redacted evidence, and verification proof), Appendix A (Dismissed / False Positives Audit Trail), Appendix B (Methodology & Standards). |
+| `executive` | Leadership, founders, product owners, and board briefings | Cover page, Executive Summary & Risk Scorecard, Prioritized Fix Plan, Remediation Progress Summary (when fixes exist), and Critical/High Executive Highlights. Omits low-level code excerpts and full compliance appendices. |
 | `compliance` | Auditors, GRC teams, and third-party vendor security reviews | Cover page, OWASP MASVS v2.1.0 + MASWE v1.0.0 Compliance Matrix (with chart), Remediation Progress Summary, Assessment Scope & Coverage/Gaps table, and Appendices A & B. |
 
 ## 2. Exact CLI Invocation and Branding Flags
@@ -34,7 +34,7 @@ Flag reference:
 - `--findings` *(required)*: path to `.bullet/bullet-findings.json`.
 - `--out` *(required)*: destination PDF file path.
 - `--profile`: `full`, `executive`, or `compliance` (default: `full`).
-- `--narrative`: optional JSON overlay containing dual-voice copy (`executive_summary`, `key_decisions`, `finding_notes`). See `writing-voice.md`.
+- `--narrative`: optional JSON overlay containing plain-English copy (`executive_summary`, `key_decisions`, `positive_controls`, `roadmap`, `finding_notes` with optional `business_impact` and `code_example`). See `writing-voice.md`.
 - `--client`: client or organization name displayed on the cover (default when omitted: `Unspecified Client`).
 - `--app-name`: application display name (default: target directory/artifact basename).
 - `--app-version`: version string such as `4.2.1 (4210)` (default: `Not specified`).

@@ -1140,6 +1140,58 @@ class TestMobSFCLI(unittest.TestCase):
                 self.assertEqual(rc, 0)
                 self.assertEqual(json.loads(buf.getvalue())["deleted"], "yes")
 
+    def test_deep_mobsf_extraction_and_passing_hardening_separated(self) -> None:
+        raw = {
+            "app_name": "DeepApp",
+            "package_name": "com.example.deep",
+            "file_name": "deep.apk",
+            "permissions": {
+                "android.permission.READ_SMS": {"status": "dangerous"},
+                "android.permission.INTERNET": {"status": "normal"},
+            },
+            "trackers": {"detected_trackers": 1, "total_trackers": 400, "trackers": [{"name": "Firebase Analytics"}]},
+            "urls": [{"urls": ["http://api.example.com/v1/login", "http://127.0.0.1:8080/health"]}],
+            "firebase_urls": [{"url": "https://demo-app.firebaseio.com", "open": True}],
+            "browsable_activities": {"com.example.AuthActivity": {"schemes": ["myapp", "https"]}},
+            "manifest_analysis": {
+                "manifest_findings": [
+                    {
+                        "rule": "well_known_assetlinks",
+                        "severity": "high",
+                        "title": "App Link assetlinks.json file not found[android:name=MainActivity]",
+                        "description": "Missing assetlinks",
+                    }
+                ]
+            },
+            "binary_analysis": [
+                {
+                    "name": "lib/arm64-v8a/libapp.so",
+                    "nx": {"severity": "info", "description": "The binary has NX bit set."},
+                    "pie": {"severity": "info", "description": "The shared object is build with -fPIC."},
+                }
+            ],
+            "certificate_analysis": {
+                "certificate_findings": [
+                    ["info", "Application is signed with a code signing certificate", "Signed Application"]
+                ]
+            },
+        }
+        distilled = mobsf_client.distill_static_report(raw)
+        rules = {f["rule_id"]: f for f in distilled["findings"]}
+        self.assertIn("mobsf_permission_read_sms", rules)
+        self.assertNotIn("mobsf_permission_internet", rules)
+        self.assertIn("mobsf_privacy_trackers", rules)
+        self.assertIn("mobsf_cleartext_http_urls", rules)
+        self.assertNotIn("127.0.0.1", rules["mobsf_cleartext_http_urls"]["evidence"])
+        self.assertIn("mobsf_firebase_open_db", rules)
+        self.assertIn("mobsf_browsable_custom_scheme", rules)
+        self.assertIn("not found [android:name=", rules["mobsf_manifest_well_known_assetlinks"]["title"])
+        # Positive hardening checks moved to hardening_passed instead of noisy findings.
+        self.assertNotIn("mobsf_binary_nx", rules)
+        self.assertNotIn("mobsf_binary_pie", rules)
+        self.assertNotIn("mobsf_cert_0", rules)
+        self.assertGreaterEqual(len(distilled["hardening_passed"]), 3)
+
 
 class TestMobSFLoopbackIntegration(unittest.TestCase):
     def test_real_threading_http_server_if_loopback_allowed(self) -> None:
