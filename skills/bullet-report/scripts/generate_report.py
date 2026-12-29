@@ -122,6 +122,9 @@ DEFAULT_LOGO_PATH = Path(__file__).resolve().parents[1] / "assets" / "bullet-log
 
 _REDACTED_TAIL_RE = re.compile(r"^\s*\(sha256:[0-9a-f]{12}\)")
 _REDACTED_VALUE_RE = re.compile(r"^(?:.{1,6}\.\.\..{1,6}|<redacted>|\[redacted\])$")
+_EXACT_REDACTED_RE = re.compile(
+    r"^(?:.{2}\.\.\..{2}|.{4}\.\.\..{4}|<redacted>|\[redacted\]|-----BEGIN\.\.\.KEY-----) \(sha256:[0-9a-f]{12}\)$"
+)
 _SHA256_MARKER_RE = re.compile(r"\(sha256:[0-9a-f]{12}\)")
 _XML_SECRET_RE = re.compile(
     r"""(?is)(<string\b[^>]*\bname\s*=\s*["'][^"']*(?:password|passwd|client_?secret|secret|api_?key|auth_?token|access_?token|refresh_?token|token)[^"']*["'][^>]*>)([^<]+)(</string>)"""
@@ -140,7 +143,7 @@ _PREFIX_SECRET_RES = (
 )
 _BEARER_RE = re.compile(r"\b(Bearer\s+)([A-Za-z0-9._~+/=-]{8,})")
 _KV_SECRET_RE = re.compile(
-    r"""(?i)\b(password|passwd|client[_-]?secret|secret|api[_-]?key|apikey|access[_-]?token|refresh[_-]?token|auth[_-]?token|private[_-]?key|x-api-key|token)\b(["']?\s*[:=]\s*)(?:"([^"\r\n]{4,})"|'([^'\r\n]{4,})'|([^\s"',;}\]\)<>&]{4,}))"""
+    r"""(?i)\b(password|passwd|client[_-]?secret|secret|api[_-]?key|apikey|access[_-]?token|refresh[_-]?token|auth[_-]?token|private[_-]?key|x-api-key|token)\b(["']?\s*[:=]\s*)(?:"([^"\r\n]{4,})("?)|'([^'\r\n]{4,})('?)|([^\s"',;}\]\)<>&]{4,}))"""
 )
 _IGNORED_KV_VALUES = frozenset({"true", "false", "null", "none", "undefined", "redacted"})
 
@@ -229,28 +232,25 @@ def redact_secrets(text: str) -> str:
     result = _BEARER_RE.sub(_replace_bearer, result)
 
     def _replace_kv(match: re.Match[str]) -> str:
-        key, sep, dq_val, sq_val, uq_val = (
-            match.group(1),
-            match.group(2),
-            match.group(3),
-            match.group(4),
-            match.group(5),
-        )
+        key, sep, dq_val, dq_close, sq_val, sq_close, uq_val = match.groups()
         if dq_val is not None:
-            quote, val = '"', dq_val
+            quote, val, close_quote = '"', dq_val, dq_close
         elif sq_val is not None:
-            quote, val = "'", sq_val
+            quote, val, close_quote = "'", sq_val, sq_close
         else:
-            quote, val = "", uq_val
-        if not val or not val.strip():
+            quote, val, close_quote = "", uq_val, ""
+        stripped = val.strip()
+        if not stripped:
             return match.group(0)
-        if _SHA256_MARKER_RE.search(val) or _is_already_redacted(match.string, match.end(), val):
+        if _EXACT_REDACTED_RE.match(stripped) or (
+            (not quote or close_quote) and _is_already_redacted(match.string, match.end(), stripped)
+        ):
             return match.group(0)
-        if val.strip().lower() in _IGNORED_KV_VALUES:
+        if stripped.lower() in _IGNORED_KV_VALUES:
             return match.group(0)
-        if val.strip().startswith("${") or val.strip().startswith("$"):
+        if stripped.startswith("${") or stripped.startswith("$"):
             return match.group(0)
-        return f"{key}{sep}{quote}{_mask_secret(val)}{quote}"
+        return f"{key}{sep}{quote}{_mask_secret(val)}{close_quote}"
 
     result = _KV_SECRET_RE.sub(_replace_kv, result)
     result = _redact_xml_secrets(result)
@@ -1049,6 +1049,12 @@ li { margin-bottom: 3px; }
   white-space: nowrap;
   word-break: normal;
 }
+.data-table td.loc-cell,
+.data-table td.loc-cell code {
+  font-size: 6.8pt;
+  overflow-wrap: break-word;
+  word-break: normal;
+}
 .data-table-compact code { font-size: 7.3pt; }
 .data-table-compact .badge { font-size: 7pt; padding: 1px 5px; }
 .data-table tbody tr:nth-child(even) td { background: #F8FAFC; }
@@ -1590,6 +1596,11 @@ def _render_findings_section_html(
     return "".join(blocks)
 
 
+def _format_location_html(loc: dict[str, Any]) -> str:
+    escaped = _esc(_format_location(loc))
+    return escaped.replace(" | ", " |<wbr>").replace("/", "/<wbr>")
+
+
 def _render_appendices_html(doc: dict[str, Any]) -> str:
     dismissed = _dismissed_findings(doc)
     if dismissed:
@@ -1601,19 +1612,19 @@ def _render_appendices_html(doc: dict[str, Any]) -> str:
                 f'<td>{_esc(f.get("title"))}</td>'
                 f'<td class="nowrap">{_severity_badge_html(str(f.get("severity") or "info"))}</td>'
                 f'<td class="nowrap"><code>{_esc(f.get("masvs"))}</code></td>'
-                f'<td><code>{_esc(_format_location(f.get("location") or {}))}</code></td>'
+                f'<td class="loc-cell"><code>{_format_location_html(f.get("location") or {})}</code></td>'
                 f'<td>{_esc((f.get("triage") or {}).get("rationale") or "No rationale recorded.")}</td>'
                 "</tr>"
             )
         app_a_body = (
             '<table class="data-table data-table-compact">'
             '<colgroup>'
-            '<col style="width:12%">'
-            '<col style="width:19%">'
+            '<col style="width:11%">'
+            '<col style="width:18%">'
             '<col style="width:10%">'
-            '<col style="width:18%">'
-            '<col style="width:18%">'
+            '<col style="width:16%">'
             '<col style="width:23%">'
+            '<col style="width:22%">'
             '</colgroup>'
             '<thead><tr><th class="nowrap">ID</th><th>Title</th><th class="nowrap">Severity</th>'
             '<th class="nowrap">MASVS</th><th>Location</th><th>Triage Rationale</th></tr></thead>'

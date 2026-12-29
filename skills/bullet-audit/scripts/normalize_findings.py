@@ -860,7 +860,8 @@ def _build_finding(
     tools = sorted({_clean_text(t, limit=64) for t in source_tools if t}) or ["unknown"]
     rem_in = remediation_override if isinstance(remediation_override, dict) else {}
     rem_summary = _clean_text(
-        rem_in.get("summary") or description or f"Review and remediate {clean_title}.",
+        rem_in.get("summary")
+        or "Review the evidence location and apply the platform control guidance in the linked reference.",
         limit=MAX_TEXT_CHARS,
     )
     rem_ref = _clean_text(rem_in.get("reference_doc") or mapped["reference_doc"], limit=200)
@@ -990,6 +991,13 @@ def _ingest_envelope_findings(data: dict[str, Any], default_tool: str) -> list[d
         layer = str(raw.get("layer") or ("dynamic" if default_tool == "dynamic_probe" else "source"))
         if layer not in VALID_LAYERS:
             layer = "source"
+        raw_rem = raw.get("remediation")
+        if isinstance(raw_rem, str) and raw_rem.strip():
+            rem_override: Optional[dict[str, Any]] = {"summary": raw_rem.strip()}
+        elif isinstance(raw_rem, dict):
+            rem_override = raw_rem
+        else:
+            rem_override = None
         items.append(
             _build_finding(
                 rule_id=str(raw.get("rule_id") or f"{default_tool}_finding"),
@@ -1007,6 +1015,7 @@ def _ingest_envelope_findings(data: dict[str, Any], default_tool: str) -> list[d
                 mastg_override=raw.get("mastg"),
                 cwe_override=raw.get("cwe"),
                 fixability_override=raw.get("fixability"),
+                remediation_override=rem_override,
             )
         )
     return items
@@ -1289,9 +1298,11 @@ def _ingest_trivy(data: dict[str, Any]) -> list[dict[str, Any]]:
             if not isinstance(sec, dict):
                 continue
             sid = str(sec.get("RuleID") or "trivy_secret")
-            title = str(sec.get("Title") or f"Hardcoded secret ({sid})")
             raw_secret = str(sec.get("Secret") or "")
             raw_match = str(sec.get("Match") or "")
+            title = redact_secrets(
+                _mask_raw_secret(raw_secret, str(sec.get("Title") or f"Hardcoded secret ({sid})"))
+            )
             safe_ev = _mask_raw_secret(raw_secret, raw_match) if raw_match else ""
             if not safe_ev and raw_secret:
                 safe_ev = mobsf_client._mask_secret(raw_secret)

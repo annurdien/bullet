@@ -91,8 +91,9 @@ def _make_finding(
     symbol: Optional[str] = None,
     component: Optional[str] = None,
     artifact: Optional[str] = None,
+    remediation: Optional[str] = None,
 ) -> dict[str, Any]:
-    return {
+    finding: dict[str, Any] = {
         "rule_id": rule_id,
         "title": _truncate(title, 200),
         "severity": severity,
@@ -109,6 +110,11 @@ def _make_finding(
         },
         "source_tool": "binary_inspect",
     }
+    if remediation and remediation.strip():
+        finding["remediation"] = {
+            "summary": _truncate(remediation, MAX_DESCRIPTION_CHARS),
+        }
+    return finding
 
 
 def _dedupe_preserve(items: Sequence[str]) -> list[str]:
@@ -205,6 +211,7 @@ def analyze_android_manifest_xml(
                 description="Manifest XML failed to parse cleanly; review it manually or decode with apktool.",
                 evidence=str(exc),
                 file_path=source_path,
+                remediation="Decode the archive with apktool and inspect AndroidManifest.xml directly for security flags and exported components.",
             )
         ]
 
@@ -231,6 +238,7 @@ def analyze_android_manifest_xml(
                 evidence='application android:debuggable="true"',
                 file_path=source_path,
                 component="application",
+                remediation='Remove android:debuggable="true" from the release manifest or set it only in debug build variants.',
             )
         )
 
@@ -252,6 +260,7 @@ def analyze_android_manifest_xml(
                 evidence='application android:allowBackup="true"',
                 file_path=source_path,
                 component="application",
+                remediation='Set android:allowBackup="false" in the <application> element or exclude sensitive files via dataExtractionRules and fullBackupContent.',
             )
         )
 
@@ -271,6 +280,7 @@ def analyze_android_manifest_xml(
                 evidence=f"allowBackup={allow_backup!r}; dataExtractionRules=missing",
                 file_path=source_path,
                 component="application",
+                remediation='Add android:dataExtractionRules="@xml/data_extraction_rules" to exclude sensitive app data from Android 12+ cloud backup and device transfer.',
             )
         )
 
@@ -290,6 +300,7 @@ def analyze_android_manifest_xml(
                 evidence='application android:usesCleartextTraffic="true"',
                 file_path=source_path,
                 component="application",
+                remediation='Set android:usesCleartextTraffic="false" and configure HTTPS endpoints in res/xml/network_security_config.xml.',
             )
         )
 
@@ -365,6 +376,7 @@ def analyze_android_manifest_xml(
                     evidence=f"{tag} {comp_name} ({export_desc}; {missing_note})",
                     file_path=source_path,
                     component=comp_name,
+                    remediation='Set android:exported="false" if the component is internal, or guard it with a signature-level android:permission (and both readPermission and writePermission for providers).',
                 )
             )
 
@@ -410,6 +422,7 @@ def analyze_network_security_config(
                 description="Network security config XML failed to parse cleanly; review it manually.",
                 evidence=str(exc),
                 file_path=source_path,
+                remediation="Decode res/xml/network_security_config.xml with apktool and verify cleartextTrafficPermitted and trust-anchors rules manually.",
             )
         ]
 
@@ -427,6 +440,7 @@ def analyze_network_security_config(
                     evidence='<base-config cleartextTrafficPermitted="true">',
                     file_path=source_path,
                     component="base-config",
+                    remediation='Set cleartextTrafficPermitted="false" on <base-config> and scope any required local HTTP exceptions to loopback debug overrides.',
                 )
             )
         if _element_trusts_user_certs(base_cfg):
@@ -445,6 +459,7 @@ def analyze_network_security_config(
                     evidence='<base-config> trust-anchors includes <certificates src="user"/>',
                     file_path=source_path,
                     component="base-config",
+                    remediation='Remove <certificates src="user"/> from <base-config> and place user CA trust only inside <debug-overrides>.',
                 )
             )
         if _pin_sets_without_expiration(base_cfg):
@@ -463,6 +478,7 @@ def analyze_network_security_config(
                     evidence="<base-config> contains <pin-set> without expiration",
                     file_path=source_path,
                     component="base-config",
+                    remediation='Add an expiration="YYYY-MM-DD" attribute and a backup SPKI pin to the <pin-set> to prevent client lockout on rotation.',
                 )
             )
 
@@ -492,6 +508,7 @@ def analyze_network_security_config(
                         evidence=f"cleartextTrafficPermitted=true for {scope_label}",
                         file_path=source_path,
                         component=scope_label,
+                        remediation="Migrate the listed domains to HTTPS and remove cleartextTrafficPermitted=true from <domain-config>.",
                     )
                 )
 
@@ -511,6 +528,7 @@ def analyze_network_security_config(
                     evidence=f'trust-anchors includes src="user" for {scope_label}',
                     file_path=source_path,
                     component=scope_label,
+                    remediation='Remove <certificates src="user"/> from release <domain-config> entries and restrict it to <debug-overrides>.',
                 )
             )
 
@@ -530,6 +548,7 @@ def analyze_network_security_config(
                     evidence=f"<domain-config> ({scope_label}) contains <pin-set> without expiration",
                     file_path=source_path,
                     component=scope_label,
+                    remediation='Add an expiration="YYYY-MM-DD" attribute and a backup pin to this domain <pin-set> entry.',
                 )
             )
 
@@ -564,6 +583,7 @@ def analyze_ios_info_plist(
                     evidence="NSAppTransportSecurity.NSAllowsArbitraryLoads = true",
                     file_path=source_path,
                     component="NSAppTransportSecurity",
+                    remediation="Remove NSAllowsArbitraryLoads or set it to false in Info.plist and serve all traffic over HTTPS with TLS 1.2+.",
                 )
             )
 
@@ -583,6 +603,7 @@ def analyze_ios_info_plist(
                     evidence="NSAppTransportSecurity.NSAllowsArbitraryLoadsInWebContent = true",
                     file_path=source_path,
                     component="NSAppTransportSecurity",
+                    remediation="Remove NSAllowsArbitraryLoadsInWebContent or set it to false and enforce HTTPS URLs in WebViews.",
                 )
             )
 
@@ -641,6 +662,7 @@ def analyze_ios_info_plist(
                             evidence=f"{domain}: {', '.join(reasons)}",
                             file_path=source_path,
                             component=domain,
+                            remediation="Remove the broad NSExceptionDomains entry or narrow it to specific hosts using TLS 1.2+, forward secrecy, and HTTPS only.",
                         )
                     )
 
@@ -680,6 +702,7 @@ def analyze_ios_info_plist(
                 evidence=f"CFBundleURLSchemes: {sample}{extra_note}",
                 file_path=source_path,
                 component="CFBundleURLTypes",
+                remediation="Replace custom URL schemes for OAuth or sensitive deep links with Universal Links backed by an apple-app-site-association file.",
             )
         )
 
@@ -703,6 +726,7 @@ def analyze_ios_info_plist(
                 evidence="PrivacyInfo.xcprivacy not present in bundle file list",
                 file_path=source_path,
                 component="bundle",
+                remediation="Add a PrivacyInfo.xcprivacy manifest to the app target declaring tracking domains, collected data types, and required-reason API usage.",
             )
         )
 
@@ -722,6 +746,7 @@ def analyze_ios_info_plist(
                 evidence="UIFileSharingEnabled = true",
                 file_path=source_path,
                 component="UIFileSharingEnabled",
+                remediation="Set UIFileSharingEnabled to false in Info.plist or move sensitive files out of Documents into Application Support with NSFileProtectionComplete.",
             )
         )
 
@@ -753,6 +778,7 @@ def analyze_entitlements_plist(
                 evidence="get-task-allow = true",
                 file_path=source_path,
                 component="get-task-allow",
+                remediation="Re-sign the release build using a distribution provisioning profile that sets get-task-allow to false.",
             )
         )
 
@@ -772,6 +798,7 @@ def analyze_entitlements_plist(
                 evidence="com.apple.security.get-task-allow = true",
                 file_path=source_path,
                 component="com.apple.security.get-task-allow",
+                remediation="Disable com.apple.security.get-task-allow in release entitlements and sign with a distribution profile.",
             )
         )
 
@@ -794,6 +821,7 @@ def analyze_entitlements_plist(
                     evidence=f"keychain-access-groups: {', '.join(broad_groups)}",
                     file_path=source_path,
                     component="keychain-access-groups",
+                    remediation="Replace wildcard entries in keychain-access-groups with explicit app-identifier-prefixed group names.",
                 )
             )
 
@@ -816,6 +844,7 @@ def analyze_entitlements_plist(
                     evidence=f"associated-domains: {', '.join(wildcard_domains)}",
                     file_path=source_path,
                     component="com.apple.developer.associated-domains",
+                    remediation="Replace wildcard associated-domains entries with explicit fully qualified hostnames owned by your organization.",
                 )
             )
 
@@ -910,6 +939,7 @@ def _native_hardening_findings(
                 evidence=f"{fname}: pie=false",
                 file_path=fname,
                 component=fname,
+                remediation="Rebuild the native binary with PIE enabled (-fPIE -pie for ELF or default MH_PIE linker flags for Mach-O).",
             )
         )
 
@@ -926,6 +956,7 @@ def _native_hardening_findings(
                 evidence=f"{fname}: nx=false",
                 file_path=fname,
                 component=fname,
+                remediation="Rebuild the ELF library without executable stack flags (remove -z execstack and pass -z noexecstack to the linker).",
             )
         )
 
@@ -942,6 +973,7 @@ def _native_hardening_findings(
                 evidence=f"{fname}: relro=none",
                 file_path=fname,
                 component=fname,
+                remediation="Rebuild the ELF library with full RELRO enabled (-Wl,-z,relro,-z,now).",
             )
         )
 
@@ -958,6 +990,7 @@ def _native_hardening_findings(
                 evidence=f"{fname}: stack_canary=false",
                 file_path=fname,
                 component=fname,
+                remediation="Rebuild the native binary with stack protector enabled (-fstack-protector-strong).",
             )
         )
 

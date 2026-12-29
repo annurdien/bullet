@@ -98,8 +98,19 @@ def _make_zip(path: Path, entries: dict[str, bytes]) -> Path:
     return path
 
 
+def _is_loopback_blocked(text: str | None) -> bool:
+    if not text:
+        return False
+    return "Operation not permitted" in text or "Permission denied" in text
+
+
 def _unused_port() -> int:
-    server = ThreadingHTTPServer(("127.0.0.1", 0), _MobSFHandler)
+    try:
+        server = ThreadingHTTPServer(("127.0.0.1", 0), _MobSFHandler)
+    except OSError as exc:
+        if _is_loopback_blocked(str(exc)):
+            raise unittest.SkipTest("Loopback TCP blocked by sandbox") from exc
+        raise
     port = server.server_address[1]
     server.server_close()
     return port
@@ -349,13 +360,20 @@ class TestPreflightGitignoreAndSafety(unittest.TestCase):
 
 class TestPreflightMobSFAndTools(unittest.TestCase):
     def test_mobsf_health_ok_and_unauthorized(self) -> None:
-        server = ThreadingHTTPServer(("127.0.0.1", 0), _MobSFHandler)
+        try:
+            server = ThreadingHTTPServer(("127.0.0.1", 0), _MobSFHandler)
+        except OSError as exc:
+            if _is_loopback_blocked(str(exc)):
+                self.skipTest("Loopback TCP blocked by sandbox")
+            raise
         port = server.server_address[1]
         thread = threading.Thread(target=server.serve_forever, daemon=True)
         thread.start()
         try:
             url = f"http://127.0.0.1:{port}"
             ok = preflight.check_mobsf_health(url, api_key="test-secret-key")
+            if ok["status"] == "unreachable" and _is_loopback_blocked(ok["error"]):
+                self.skipTest("Loopback TCP blocked by sandbox")
             self.assertEqual(ok["url"], url)
             self.assertTrue(ok["reachable"])
             self.assertTrue(ok["authenticated"])
@@ -384,6 +402,8 @@ class TestPreflightMobSFAndTools(unittest.TestCase):
     def test_mobsf_unreachable_returns_local_cli_fallback(self) -> None:
         url = f"http://127.0.0.1:{_unused_port()}"
         health = preflight.check_mobsf_health(url, api_key=None, timeout=1.0)
+        if _is_loopback_blocked(health["error"]):
+            self.skipTest("Loopback TCP blocked by sandbox")
         self.assertFalse(health["reachable"])
         self.assertFalse(health["authenticated"])
         self.assertFalse(health["api_key_configured"])
@@ -410,6 +430,25 @@ class TestPreflightMobSFAndTools(unittest.TestCase):
         with mock.patch("preflight.importlib.util.find_spec", return_value=object()):
             mocked_tools = preflight.detect_cli_tools()
             self.assertTrue(mocked_tools["lief"])
+
+    def test_gitignore_check_uses_double_dash_separator(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / ".git").mkdir()
+            calls: list[list[str]] = []
+
+            def fake_run(cmd: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
+                calls.append(cmd)
+                if "rev-parse" in cmd:
+                    return subprocess.CompletedProcess(cmd, 0, f"{root}\n", "")
+                return subprocess.CompletedProcess(cmd, 1, "", "")
+
+            with mock.patch("preflight.subprocess.run", side_effect=fake_run):
+                preflight.check_gitignore_for_bullet(root)
+            ci_calls = [c for c in calls if "check-ignore" in c]
+            self.assertTrue(ci_calls)
+            self.assertIn("--", ci_calls[0])
+            self.assertGreater(ci_calls[0].index(".bullet/"), ci_calls[0].index("--"))
 
     def test_cli_stdout_out_file_and_help(self) -> None:
         help_proc = subprocess.run(

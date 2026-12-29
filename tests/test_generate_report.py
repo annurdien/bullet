@@ -426,6 +426,17 @@ class TestGenerateReport(unittest.TestCase):
         # Ensure idempotent re-redaction does not re-mask already masked output
         self.assertEqual(self.mod.redact_secrets(html_out), html_out)
 
+        # Truncated opening quote and composite value with plaintext prefix before (sha256:...)
+        trunc_raw = "supersecretvalue"
+        trunc_out = self.mod.redact_secrets(f'password="{trunc_raw}')
+        self.assertNotIn(trunc_raw, trunc_out)
+        self.assertIn("(sha256:", trunc_out)
+        self.assertEqual(self.mod.redact_secrets(trunc_out), trunc_out)
+
+        comp_out = self.mod.redact_secrets('password="plaintext_prefix abcd...efgh (sha256:0123456789ab)"')
+        self.assertNotIn("plaintext_prefix", comp_out)
+        self.assertEqual(self.mod.redact_secrets(comp_out), comp_out)
+
         with tempfile.TemporaryDirectory() as tmp:
             out_pdf = Path(tmp) / "redacted.pdf"
             meta = self.mod.write_stdlib_pdf(doc, out_pdf, profile="full", narrative=narrative)
@@ -881,6 +892,22 @@ class TestGenerateReport(unittest.TestCase):
         self.assertNotIn('<td>MobSF Dynamic Analysis</td><td>False</td>', html_out)
         self.assertIn('<td class="nowrap">confirmed</td>', html_out)
         self.assertIn('<table class="data-table data-table-compact"><colgroup>', html_out)
+        self.assertIn('<col style="width:11%"><col style="width:18%"><col style="width:10%"><col style="width:16%"><col style="width:23%"><col style="width:22%">', html_out)
+        loc_doc = _make_document(
+            [
+                _make_finding(
+                    "BLT-FP1",
+                    title="Dismissed manifest note",
+                    triage_status="false_positive",
+                    triage_rationale="Debug only.",
+                    file_path="app/src/main/AndroidManifest.xml",
+                    component="application",
+                )
+            ]
+        )
+        loc_html = self.mod.render_html_report(loc_doc, profile="full")
+        self.assertIn('class="loc-cell"', loc_html)
+        self.assertIn("app/<wbr>src/<wbr>main/<wbr>AndroidManifest.xml:12 |<wbr>component=application", loc_html)
         for margin_box in ("@top-left", "@top-right", "@bottom-left", "@bottom-right"):
             match = re.search(rf"{margin_box}\s*\{{([^}}]+)\}}", html_out)
             self.assertIsNotNone(match, f"Missing {margin_box} rule")

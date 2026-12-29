@@ -73,8 +73,8 @@ TEXT_EXTENSIONS = frozenset(
 
 _PACKAGE_RE = re.compile(r"^[A-Za-z][A-Za-z0-9_]*(\.[A-Za-z0-9_]+)+$")
 _BUNDLE_ID_RE = re.compile(r"^[A-Za-z0-9-]+(\.[A-Za-z0-9-]+)+$")
-_SERIAL_RE = re.compile(r"^[A-Za-z0-9.:_-]+$")
-_DEVICE_RE = re.compile(r"^[A-Za-z0-9_-]+$")
+_SERIAL_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9.:_-]*$")
+_DEVICE_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]*$")
 _XML_FILENAME_RE = re.compile(r"^[A-Za-z0-9_.-]+\.xml$")
 _ENTITY_DECL_RE = re.compile(rb"<!\s*ENTITY\b", re.IGNORECASE)
 _SHA256_MARKER_RE = re.compile(r"\(sha256:[0-9a-f]{12}\)")
@@ -99,7 +99,7 @@ _API_KEY_PREFIX_RES = (
 _JWT_RE = re.compile(r"\beyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{4,}\b")
 _BEARER_RE = re.compile(r"\b(Bearer\s+)([A-Za-z0-9._~+/=-]{8,})")
 _KV_SECRET_RE = re.compile(
-    r"""(?i)\b(password|passwd|pwd|client[_-]?secret|secret[_-]?key|secret|api[_-]?key|apikey|access[_-]?token|auth[_-]?token|refresh[_-]?token|id[_-]?token|session[_-]?token|session[_-]?id|sessionid|auth[_-]?key|access[_-]?key|private[_-]?key|x-api-key|token)\b(["']?\s*[:=]\s*)(["']?)([^\s"',;}\]\)<>&]{4,})"""
+    r"""(?i)\b(password|passwd|pwd|client[_-]?secret|secret[_-]?key|secret|api[_-]?key|apikey|access[_-]?token|auth[_-]?token|refresh[_-]?token|id[_-]?token|session[_-]?token|session[_-]?id|sessionid|auth[_-]?key|access[_-]?key|private[_-]?key|x-api-key|token)\b(["']?\s*[:=]\s*)(?:"([^"\r\n]{4,})("?)|'([^'\r\n]{4,})('?)|([^\s"',;}\]\)<>&]{4,}))"""
 )
 _EMAIL_RE = re.compile(r"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.([A-Za-z]{2,24})\b")
 _CC_CANDIDATE_RE = re.compile(r"(?<![A-Za-z0-9])(?:\d[ -]?){12,18}\d(?![A-Za-z0-9])")
@@ -248,7 +248,7 @@ def _is_ignorable_secret_value(val: str) -> bool:
         return True
     if stripped.startswith("${") or stripped.startswith("$"):
         return True
-    if _SHA256_MARKER_RE.search(stripped):
+    if mobsf_client._EXACT_REDACTED_RE.match(stripped):
         return True
     return False
 
@@ -283,10 +283,19 @@ def _redact_text(text: str, extra_secrets: Sequence[str] = ()) -> str:
     result = _PEM_HEADER_RE.sub(_replace_pem_header, result)
 
     def _replace_ext_kv(match: re.Match[str]) -> str:
-        key, sep, quote, val = match.group(1), match.group(2), match.group(3), match.group(4)
-        if _is_already_masked(match.string, match.end()) or _is_ignorable_secret_value(val):
+        key, sep, dq_val, dq_close, sq_val, sq_close, uq_val = match.groups()
+        if dq_val is not None:
+            quote, val, close_quote = '"', dq_val, dq_close
+        elif sq_val is not None:
+            quote, val, close_quote = "'", sq_val, sq_close
+        else:
+            quote, val, close_quote = "", uq_val, ""
+        stripped = val.strip()
+        if not stripped or _is_ignorable_secret_value(stripped):
             return match.group(0)
-        return f"{key}{sep}{quote}{_mask_value(val)}"
+        if (not quote or close_quote) and _is_already_masked(match.string, match.end()):
+            return match.group(0)
+        return f"{key}{sep}{quote}{_mask_value(val)}{close_quote}"
 
     result = _KV_SECRET_RE.sub(_replace_ext_kv, result)
 
@@ -425,8 +434,9 @@ def _detect_text_categories(text: str) -> list[tuple[str, str, str, list[str]]]:
 
     kv_matches: list[str] = []
     for match in _KV_SECRET_RE.finditer(text):
-        val = match.group(4)
-        if _is_ignorable_secret_value(val) or val in api_or_jwt_values or val in bearer_matches:
+        _, _, dq_val, _, sq_val, _, uq_val = match.groups()
+        val = dq_val if dq_val is not None else (sq_val if sq_val is not None else uq_val)
+        if not val or _is_ignorable_secret_value(val) or val in api_or_jwt_values or val in bearer_matches:
             continue
         kv_matches.append(val)
     if kv_matches:
@@ -1591,11 +1601,11 @@ def _run_android_adb_mode(kwargs: dict[str, Any]) -> tuple[list[dict[str, Any]],
         gaps.append(f"adb devices check failed: {detail}")
         return findings, gaps
 
-    devices = [
-        line.split("\t")[0].strip()
-        for line in out.decode("utf-8", errors="replace").splitlines()
-        if "\tdevice" in line and line.strip()
-    ]
+    devices: list[str] = []
+    for line in out.decode("utf-8", errors="replace").splitlines():
+        parts = line.strip().split("\t")
+        if len(parts) >= 2 and parts[0].strip() and parts[1].strip() == "device":
+            devices.append(parts[0].strip())
     if not devices:
         gaps.append("No authorized Android device or emulator connected via adb.")
         return findings, gaps

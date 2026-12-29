@@ -12,6 +12,8 @@ import sys
 import tempfile
 import unittest
 from unittest import mock
+import urllib.error
+import urllib.request
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 VERIFY_SCRIPT = REPO_ROOT / "skills" / "bullet-resolve" / "scripts" / "verify_fix.py"
@@ -1045,6 +1047,123 @@ class TestVerifyFix(unittest.TestCase):
                 pubspec.write_text("dependencies:\n  my-foo: 1.2.3\n  foobar: 1.2.3\n", encoding="utf-8")
                 diff_pkg = self.mod.run_security_verifier(finding_123, project, [pubspec], ASSETS_DIR)
                 self.assertTrue(diff_pkg["passed"])
+
+    def test_unverified_dependency_finding_does_not_claim_verified_fixed(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            project = Path(tmp) / "android-app"
+            src = project / "app" / "src" / "main" / "java" / "Auth.kt"
+            src.parent.mkdir(parents=True)
+            src.write_text("class Auth\n", encoding="utf-8")
+
+            bullet_dir = project / ".bullet"
+            bullet_dir.mkdir(parents=True)
+            finding = _make_finding(
+                "BLT-DEP0",
+                title="Vulnerable transitive library",
+                layer="dependency",
+                rule_id="CVE-2026-9999",
+                source_tools=["trivy"],
+                file_path="app/src/main/java/Auth.kt",
+                evidence="transitive advisory without version pair",
+            )
+            doc = _make_document(str(project), [finding])
+            findings_path = bullet_dir / "bullet-findings.json"
+            findings_path.write_text(json.dumps(doc, indent=2), encoding="utf-8")
+            build_cmd = f'{sys.executable} -c "import sys; sys.exit(0)"'
+
+            # Missing scanners + empty markers must NOT verify
+            with mock.patch("shutil.which", return_value=None):
+                res_missing = self.mod.verify_and_update(
+                    findings_path=findings_path,
+                    finding_id="BLT-DEP0",
+                    project_dir=project,
+                    modified_files=[src],
+                    build_cmd=build_cmd,
+                )
+            self.assertFalse(res_missing["security"]["targeted_verifier_ran"])
+            self.assertEqual(res_missing["status"], "patched_unverified_toolchain")
+            self.assertNotIn("trivy", res_missing["security"]["verifiers_run"])
+            self.assertNotIn("osv-scanner", res_missing["security"]["verifiers_run"])
+            self.assertNotIn("builtin-dependency", res_missing["security"]["verifiers_run"])
+
+            # Failing trivy scanner must NOT append "trivy" or verify
+            def _fake_which(name: str) -> str | None:
+                return "/usr/bin/trivy" if name == "trivy" else None
+
+            def _fake_trivy_fail(cmd: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
+                if cmd and cmd[0] == "trivy":
+                    return subprocess.CompletedProcess(cmd, 2, "not-json", "scanner error")
+                return subprocess.CompletedProcess(cmd, 0, "", "")
+
+            with mock.patch("shutil.which", side_effect=_fake_which), mock.patch(
+                "subprocess.run", side_effect=_fake_trivy_fail
+            ):
+                sec = self.mod.run_security_verifier(finding, project, [src], ASSETS_DIR)
+            self.assertFalse(sec["targeted_verifier_ran"])
+            self.assertNotIn("trivy", sec["verifiers_run"])
+            self.assertNotIn("builtin-dependency", sec["verifiers_run"])
+            self.assertTrue(any("trivy exited" in g for g in sec["tool_gaps"]))
+
+    def test_mobsf_rescan_headers_redirect_guard_and_unmapped_rule(self) -> None:
+        captured: dict[str, object] = {}
+
+        class _FakeResp:
+            def __enter__(self) -> "_FakeResp":
+                return self
+
+            def __exit__(self, *args: object) -> None:
+                return None
+
+            def read(self) -> bytes:
+                return json.dumps({"android_api": {}}).encode("utf-8")
+
+        class _FakeOpener:
+            def open(self, req: urllib.request.Request, timeout: float | None = None) -> _FakeResp:
+                captured["auth"] = req.get_header("Authorization")
+                captured["x_key"] = req.get_header("X-mobsf-api-key")
+                return _FakeResp()
+
+        def _fake_build_opener(*handlers: object) -> _FakeOpener:
+            captured["handlers"] = handlers
+            return _FakeOpener()
+
+        with tempfile.TemporaryDirectory() as tmp:
+            project = Path(tmp) / "app"
+            src = project / "Main.kt"
+            src.parent.mkdir(parents=True)
+            src.write_text("class Main\n", encoding="utf-8")
+            finding = _make_finding(
+                "BLT-MSF1",
+                title="Unmapped MobSF finding",
+                layer="source",
+                rule_id="bullet-android-custom-unmapped",
+                source_tools=["mobsf"],
+                file_path="Main.kt",
+            )
+            with mock.patch("urllib.request.build_opener", side_effect=_fake_build_opener), mock.patch(
+                "shutil.which", return_value=None
+            ):
+                sec = self.mod.run_security_verifier(
+                    finding,
+                    project,
+                    [src],
+                    ASSETS_DIR,
+                    mobsf_opts={"url": "http://127.0.0.1:8000", "api_key": "secret-k", "hash": "abc123"},
+                )
+
+        self.assertEqual(captured["auth"], "secret-k")
+        self.assertEqual(captured["x_key"], "secret-k")
+        self.assertFalse(sec["targeted_verifier_ran"])
+        self.assertNotIn("mobsf", sec["verifiers_run"])
+        self.assertTrue(any("lacks native rule mapping" in g for g in sec["tool_gaps"]))
+
+        handler = self.mod._RejectCrossOriginRedirectHandler(("http", "127.0.0.1", 8000))
+        req = urllib.request.Request(
+            "http://127.0.0.1:8000/api/v1/report_json",
+            headers={"Authorization": "secret-k", "X-Mobsf-Api-Key": "secret-k"},
+        )
+        with self.assertRaises(urllib.error.HTTPError):
+            handler.redirect_request(req, None, 302, "Found", {}, "https://evil.example/steal")
 
     def test_standalone_no_parent_imports_or_escapes(self) -> None:
         text = VERIFY_SCRIPT.read_text(encoding="utf-8")

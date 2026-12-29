@@ -545,6 +545,42 @@ class TestRunDynamicProbeModes(unittest.TestCase):
         with self.assertRaises(ValueError):
             dynamic_probe.run_dynamic_probe("android-adb", authorized=True, package="com.example.demo;rm -rf /")
 
+    def test_rejects_leading_dash_serial_and_device(self) -> None:
+        with self.assertRaises(ValueError):
+            dynamic_probe.run_dynamic_probe("android-adb", authorized=True, package="com.example.demo", serial="--help")
+        with self.assertRaises(ValueError):
+            dynamic_probe.run_dynamic_probe("ios-simctl", authorized=True, bundle_id="com.example.demo", device="-booted")
+
+    def test_android_adb_requires_exact_device_state(self) -> None:
+        def fake_run(cmd: list[str], **kwargs: object) -> subprocess.CompletedProcess[bytes]:
+            if cmd[1:] == ["devices"]:
+                out = (
+                    "List of devices attached\n"
+                    "emulator-9999\tdevice2\n"
+                    "emulator-8888\tdevice offline\n"
+                    "emulator-5554\tunauthorized\n"
+                )
+                return subprocess.CompletedProcess(cmd, 0, out.encode("utf-8"), b"")
+            return subprocess.CompletedProcess(cmd, 1, b"", b"unexpected")
+
+        with mock.patch.object(dynamic_probe.shutil, "which", return_value="/usr/bin/adb"), mock.patch.object(
+            dynamic_probe.subprocess, "run", side_effect=fake_run
+        ):
+            result = dynamic_probe.run_dynamic_probe(
+                "android-adb", authorized=True, package="com.example.demo"
+            )
+        self.assertTrue(any("No authorized Android device" in g for g in result["gaps"]))
+
+    def test_redact_text_handles_spaced_quoted_and_truncated_secrets(self) -> None:
+        raw_spaced = "my secret phrase value"
+        raw_trunc = "supersecretvalue"
+        raw_refresh = "rft_9876543210abcdefSECRET"
+        text = f'refresh_token={raw_refresh} password="{raw_spaced}" pwd="{raw_trunc}'
+        redacted = dynamic_probe._redact_text(text)
+        for secret in (raw_spaced, raw_trunc, raw_refresh):
+            self.assertNotIn(secret, redacted)
+        self.assertEqual(dynamic_probe._redact_text(redacted), redacted)
+
     def test_ios_simctl_missing_xcrun_records_gap(self) -> None:
         with mock.patch.object(dynamic_probe.shutil, "which", return_value=None):
             result = dynamic_probe.run_dynamic_probe("ios-simctl", authorized=True, bundle_id="com.example.demo")

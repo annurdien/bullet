@@ -456,6 +456,65 @@ class TestRedactionAndMapping(unittest.TestCase):
         self.assertIn("-----BEGIN...KEY----- (sha256:", cleaned)
         self.assertIn("Trailing non-secret description.", cleaned)
 
+    def test_trivy_secret_title_masked_and_binary_remediation_distinct(self) -> None:
+        raw_secret = "sk_live_51H9xYzAbCdEfGhIjKlMnOp"
+        trivy_payload = {
+            "SchemaVersion": 2,
+            "Results": [
+                {
+                    "Target": "app/config.json",
+                    "Secrets": [
+                        {
+                            "RuleID": "stripe-secret",
+                            "Title": f"Exposed key {raw_secret}",
+                            "Severity": "HIGH",
+                            "Secret": raw_secret,
+                            "Match": f'key="{raw_secret}"',
+                            "StartLine": 4,
+                            "EndLine": 4,
+                        }
+                    ],
+                }
+            ],
+        }
+        trivy_items = normalize_findings._ingest_trivy(trivy_payload)
+        self.assertEqual(len(trivy_items), 1)
+        self.assertNotIn(raw_secret, trivy_items[0]["title"])
+        self.assertIn("(sha256:", trivy_items[0]["title"])
+
+        binary_scripts = REPO_ROOT / "skills" / "bullet-audit" / "scripts"
+        if str(binary_scripts) not in sys.path:
+            sys.path.insert(0, str(binary_scripts))
+        import binary_inspect  # noqa: E402
+
+        manifest_findings = binary_inspect.analyze_android_manifest_xml(
+            '<manifest xmlns:android="http://schemas.android.com/apk/res/android">'
+            '<application android:debuggable="true"/></manifest>'
+        )
+        normalized = normalize_findings._ingest_envelope_findings(
+            {"tool": "binary_inspect", "findings": manifest_findings},
+            "binary_inspect",
+        )
+        self.assertTrue(normalized)
+        for raw_item, norm_item in zip(manifest_findings, normalized):
+            self.assertTrue(norm_item["remediation"]["summary"])
+            self.assertNotEqual(norm_item["remediation"]["summary"], raw_item["description"])
+
+        raw_desc = "Something risky was observed in Main.kt."
+        no_rem = normalize_findings._build_finding(
+            rule_id="generic_custom",
+            title="Generic issue",
+            severity="low",
+            confidence="medium",
+            platform="android",
+            layer="source",
+            source_tools=["semgrep"],
+            location={"file": "Main.kt"},
+            evidence="line 1",
+            description=raw_desc,
+        )
+        self.assertNotEqual(no_rem["remediation"]["summary"], raw_desc)
+
 
 class TestIngestionAndDedup(unittest.TestCase):
     def test_ingest_all_supported_tool_formats(self) -> None:

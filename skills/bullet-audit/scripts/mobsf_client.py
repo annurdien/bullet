@@ -66,6 +66,9 @@ _HTML_TAG_RE = re.compile(r"<[^>]+>")
 _WHITESPACE_RE = re.compile(r"\s+")
 _REDACTED_TAIL_RE = re.compile(r"^\s*\(sha256:[0-9a-f]{12}\)")
 _REDACTED_VALUE_RE = re.compile(r"^(?:.{1,6}\.\.\..{1,6}|<redacted>|\[redacted\])$")
+_EXACT_REDACTED_RE = re.compile(
+    r"^(?:.{2}\.\.\..{2}|.{4}\.\.\..{4}|<redacted>|\[redacted\]|-----BEGIN\.\.\.KEY-----) \(sha256:[0-9a-f]{12}\)$"
+)
 _SHA256_MARKER_RE = re.compile(r"\(sha256:[0-9a-f]{12}\)")
 _XML_SECRET_RE = re.compile(
     r"""(?is)(<string\b[^>]*\bname\s*=\s*["'][^"']*(?:password|passwd|client_?secret|secret|api_?key|auth_?token|access_?token|refresh_?token|token)[^"']*["'][^>]*>)([^<]+)(</string>)"""
@@ -85,7 +88,7 @@ _PREFIX_SECRET_RES = (
 )
 _BEARER_RE = re.compile(r"\b(Bearer\s+)([A-Za-z0-9._~+/=-]{8,})")
 _KV_SECRET_RE = re.compile(
-    r"""(?i)\b(password|passwd|client[_-]?secret|secret|api[_-]?key|apikey|access[_-]?token|auth[_-]?token|private[_-]?key|x-api-key|token)\b(["']?\s*[:=]\s*)(["']?)([^\s"',;}\]\)<>&]{4,})"""
+    r"""(?i)\b(password|passwd|client[_-]?secret|secret|api[_-]?key|apikey|access[_-]?token|refresh[_-]?token|auth[_-]?token|private[_-]?key|x-api-key|token)\b(["']?\s*[:=]\s*)(?:"([^"\r\n]{4,})("?)|'([^'\r\n]{4,})('?)|([^\s"',;}\]\)<>&]{4,}))"""
 )
 _IGNORED_KV_VALUES = frozenset({"true", "false", "null", "none", "undefined", "redacted"})
 
@@ -144,14 +147,27 @@ def redact_secrets(text: str) -> str:
     result = _BEARER_RE.sub(_replace_bearer, result)
 
     def _replace_kv(match: re.Match[str]) -> str:
-        key, sep, quote, val = match.group(1), match.group(2), match.group(3), match.group(4)
-        if _is_already_redacted(match.string, match.end(), val):
+        key, sep, dq_val, dq_close, sq_val, sq_close, uq_val = match.groups()
+        if dq_val is not None:
+            quote, val, close_quote = '"', dq_val, dq_close
+        elif sq_val is not None:
+            quote, val, close_quote = "'", sq_val, sq_close
+        else:
+            quote, val, close_quote = "", uq_val, ""
+        stripped = val.strip()
+        if not stripped:
             return match.group(0)
-        if val.lower() in _IGNORED_KV_VALUES:
+        if _EXACT_REDACTED_RE.match(stripped) or (
+            not quote and _is_already_redacted(match.string, match.end(), stripped)
+        ):
             return match.group(0)
-        if val.startswith("${") or val.startswith("$"):
+        if close_quote and _is_already_redacted(match.string, match.end(), stripped):
             return match.group(0)
-        return f"{key}{sep}{quote}{_mask_secret(val)}"
+        if stripped.lower() in _IGNORED_KV_VALUES:
+            return match.group(0)
+        if stripped.startswith("${") or stripped.startswith("$"):
+            return match.group(0)
+        return f"{key}{sep}{quote}{_mask_secret(val)}{close_quote}"
 
     result = _KV_SECRET_RE.sub(_replace_kv, result)
     return result
@@ -349,6 +365,43 @@ def _require_hash(file_hash: str) -> str:
     return cleaned
 
 
+def _origin_tuple(url: str) -> tuple[str, str, int]:
+    parsed = urllib.parse.urlparse(url)
+    scheme = parsed.scheme.lower()
+    host = (parsed.hostname or "").lower()
+    port = parsed.port if parsed.port is not None else (443 if scheme == "https" else 80)
+    return scheme, host, port
+
+
+class _RejectCrossOriginRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Reject redirects that change scheme, host, or port so API keys never leak."""
+
+    def __init__(self, expected_origin: tuple[str, str, int]) -> None:
+        super().__init__()
+        self._expected_origin = expected_origin
+
+    def redirect_request(
+        self,
+        req: urllib.request.Request,
+        fp: Any,
+        code: int,
+        msg: str,
+        headers: Any,
+        newurl: str,
+    ) -> Optional[urllib.request.Request]:
+        target_url = urllib.parse.urljoin(req.full_url, newurl)
+        target_origin = _origin_tuple(target_url)
+        if target_origin != self._expected_origin:
+            raise urllib.error.HTTPError(
+                req.full_url,
+                code,
+                f"Refusing cross-origin redirect to {target_origin[0]}://{target_origin[1]}:{target_origin[2]}",
+                headers,
+                fp,
+            )
+        return super().redirect_request(req, fp, code, msg, headers, target_url)
+
+
 class MobSFClient:
     """Pure stdlib client for MobSF REST API v1 (static and dynamic analysis)."""
 
@@ -362,6 +415,10 @@ class MobSFClient:
         parsed = urllib.parse.urlparse(normalized)
         if parsed.scheme not in ("http", "https") or not parsed.netloc:
             raise ValueError(f"Invalid MobSF base URL (expected http or https): {normalized}")
+        if parsed.query or parsed.fragment:
+            raise ValueError(
+                f"Invalid MobSF base URL (query strings and fragments are not allowed): {normalized}"
+            )
         if timeout <= 0:
             raise ValueError(f"timeout must be positive, got {timeout}")
 
@@ -401,8 +458,11 @@ class MobSFClient:
             method=method,
         )
 
+        opener = urllib.request.build_opener(
+            _RejectCrossOriginRedirectHandler(_origin_tuple(url))
+        )
         try:
-            with urllib.request.urlopen(request, timeout=self.timeout) as response:
+            with opener.open(request, timeout=self.timeout) as response:
                 raw_bytes = response.read()
         except urllib.error.HTTPError as exc:
             detail = self._extract_http_error(exc)
@@ -1301,6 +1361,17 @@ def distill_dynamic_report(
     if not isinstance(effective_tls, dict):
         gaps.append("TLS tests were not provided.")
         effective_tls = None
+    else:
+        tls_error = effective_tls.get("error")
+        has_tls_error = bool(tls_error.strip()) if isinstance(tls_error, str) else bool(tls_error)
+        tls_status = str(effective_tls.get("status") or "").strip().lower()
+        if has_tls_error or tls_status == "error":
+            err_detail = _clean_text(
+                tls_error if has_tls_error else (effective_tls.get("message") or "unknown error"),
+                limit=300,
+            )
+            gaps.append(f"MobSF TLS tests returned an error payload: {err_detail}")
+            effective_tls = None
 
     app_info = _extract_app_info(report, "android")
     secret_entries, extra_secrets = _collect_raw_secrets(report)
@@ -1628,37 +1699,45 @@ def _cmd_static_scan(args: argparse.Namespace) -> int:
         if not file_hash:
             raise MobSFError("MobSF upload response did not include a scan hash.")
 
-        client.scan(
-            file_hash,
-            scan_type=upload_resp.get("scan_type"),
-            file_name=upload_resp.get("file_name") or upload_path.name,
-            re_scan=bool(args.re_scan),
-        )
-        raw_report = client.report_json(file_hash)
-
-        scorecard_data: Optional[dict[str, Any]] = None
-        scorecard_gap: Optional[str] = None
         try:
-            scorecard_data = client.scorecard(file_hash)
-        except MobSFError as exc:
-            scorecard_gap = f"MobSF scorecard unavailable: {exc}"
+            client.scan(
+                file_hash,
+                scan_type=upload_resp.get("scan_type"),
+                file_name=upload_resp.get("file_name") or upload_path.name,
+                re_scan=bool(args.re_scan),
+            )
+            raw_report = client.report_json(file_hash)
 
-        distilled = distill_static_report(
-            raw_report,
-            scorecard=scorecard_data,
-            max_findings=args.max_findings,
-        )
-        if scorecard_gap:
-            distilled["gaps"].append(scorecard_gap)
+            scorecard_data: Optional[dict[str, Any]] = None
+            scorecard_gap: Optional[str] = None
+            try:
+                scorecard_data = client.scorecard(file_hash)
+            except MobSFError as exc:
+                scorecard_gap = f"MobSF scorecard unavailable: {exc}"
 
-        distilled_path = _write_json(out_dir / "mobsf-distilled.json", distilled)
-        if args.save_raw:
-            _write_json(out_dir / "mobsf-raw-report.json", raw_report)
-            if scorecard_data is not None:
-                _write_json(out_dir / "mobsf-scorecard.json", scorecard_data)
+            distilled = distill_static_report(
+                raw_report,
+                scorecard=scorecard_data,
+                max_findings=args.max_findings,
+            )
+            if scorecard_gap:
+                distilled["gaps"].append(scorecard_gap)
 
-        if args.cleanup:
-            client.delete_scan(file_hash)
+            distilled_path = _write_json(out_dir / "mobsf-distilled.json", distilled)
+            if args.save_raw:
+                _write_json(out_dir / "mobsf-raw-report.json", raw_report)
+                if scorecard_data is not None:
+                    _write_json(out_dir / "mobsf-scorecard.json", scorecard_data)
+        finally:
+            if args.cleanup:
+                try:
+                    client.delete_scan(file_hash)
+                except MobSFError as exc:
+                    safe_exc = _sanitize_error_text(str(exc), client._api_key)
+                    print(
+                        f"warning: MobSF cleanup failed for {file_hash}: {safe_exc}",
+                        file=sys.stderr,
+                    )
 
     summary = {
         "hash": file_hash,

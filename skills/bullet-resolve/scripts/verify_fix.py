@@ -1547,7 +1547,6 @@ def _run_dependency_verifiers(
     rule_id_upper = str(finding.get("rule_id") or "").upper()
 
     if shutil.which("trivy") is not None:
-        verifiers.append("trivy")
         try:
             proc = subprocess.run(
                 ["trivy", "fs", "--format", "json", "--quiet", str(project_dir)],
@@ -1558,18 +1557,21 @@ def _run_dependency_verifiers(
             )
             if proc.returncode == 0 and proc.stdout.strip():
                 data = json.loads(proc.stdout)
-                for res in data.get("Results") or []:
-                    for vuln in res.get("Vulnerabilities") or []:
-                        vid = str(vuln.get("VulnerabilityID") or "").upper()
-                        if (cves and vid in cves) or (rule_id_upper and vid == rule_id_upper):
-                            pkg = str(vuln.get("PkgName") or "package")
-                            issues.append(f"trivy still reports {vid} in {pkg}.")
+                if isinstance(data, dict):
+                    verifiers.append("trivy")
+                    for res in data.get("Results") or []:
+                        for vuln in res.get("Vulnerabilities") or []:
+                            vid = str(vuln.get("VulnerabilityID") or "").upper()
+                            if (cves and vid in cves) or (rule_id_upper and vid == rule_id_upper):
+                                pkg = str(vuln.get("PkgName") or "package")
+                                issues.append(f"trivy still reports {vid} in {pkg}.")
+                else:
+                    gaps.append("trivy returned unexpected JSON structure.")
             else:
                 gaps.append(f"trivy exited with status {proc.returncode}.")
         except (OSError, subprocess.SubprocessError, json.JSONDecodeError) as exc:
             gaps.append(f"trivy rescan failed: {exc}")
     elif shutil.which("osv-scanner") is not None:
-        verifiers.append("osv-scanner")
         try:
             proc = subprocess.run(
                 ["osv-scanner", "--format", "json", str(project_dir)],
@@ -1580,32 +1582,73 @@ def _run_dependency_verifiers(
             )
             if proc.returncode in (0, 1) and proc.stdout.strip():
                 data = json.loads(proc.stdout)
-                for res in data.get("results") or []:
-                    for pkg_entry in res.get("packages") or []:
-                        for vuln in pkg_entry.get("vulnerabilities") or []:
-                            vid = str(vuln.get("id") or "").upper()
-                            if (cves and vid in cves) or (rule_id_upper and vid == rule_id_upper):
-                                issues.append(f"osv-scanner still reports {vid}.")
+                if isinstance(data, dict):
+                    verifiers.append("osv-scanner")
+                    for res in data.get("results") or []:
+                        for pkg_entry in res.get("packages") or []:
+                            for vuln in pkg_entry.get("vulnerabilities") or []:
+                                vid = str(vuln.get("id") or "").upper()
+                                if (cves and vid in cves) or (rule_id_upper and vid == rule_id_upper):
+                                    issues.append(f"osv-scanner still reports {vid}.")
+                else:
+                    gaps.append("osv-scanner returned unexpected JSON structure.")
             else:
                 gaps.append(f"osv-scanner exited with status {proc.returncode}.")
         except (OSError, subprocess.SubprocessError, json.JSONDecodeError) as exc:
             gaps.append(f"osv-scanner rescan failed: {exc}")
     else:
-        gaps.append("trivy and osv-scanner not installed; used built-in dependency check.")
+        gaps.append("trivy and osv-scanner not installed.")
 
-    verifiers.append("builtin-dependency")
     dep_files = [p for p in files if p.is_file() and (p.name in _DEP_FILENAMES or p.suffix in (".gradle", ".kts", ".lock"))]
-    for path in dep_files:
-        text = _read_text_safe(path) or ""
-        for pkg, ver in pkg_versions:
-            pattern = re.compile(
-                rf"(?<![A-Za-z0-9_.-]){re.escape(pkg)}(?![A-Za-z0-9_.-])"
-                rf"[^\n]{{0,40}}"
-                rf"(?<![0-9A-Za-z.-]){re.escape(ver)}(?![0-9A-Za-z.-])"
-            )
-            if pattern.search(text):
-                issues.append(f"{path.name} still references vulnerable version {pkg} {ver}.")
+    checked_builtin = False
+    if dep_files and pkg_versions:
+        for path in dep_files:
+            text = _read_text_safe(path)
+            if text is None:
+                continue
+            for pkg, ver in pkg_versions:
+                checked_builtin = True
+                pattern = re.compile(
+                    rf"(?<![A-Za-z0-9_.-]){re.escape(pkg)}(?![A-Za-z0-9_.-])"
+                    rf"[^\n]{{0,40}}"
+                    rf"(?<![0-9A-Za-z.-]){re.escape(ver)}(?![0-9A-Za-z.-])"
+                )
+                if pattern.search(text):
+                    issues.append(f"{path.name} still references vulnerable version {pkg} {ver}.")
+    if checked_builtin:
+        verifiers.append("builtin-dependency")
+    elif not verifiers:
+        gaps.append("No dependency scanner succeeded and no package/version marker matched a dependency file.")
     return verifiers, issues, gaps
+
+
+def _origin_tuple(url: str) -> tuple[str, str, int]:
+    parsed = urllib.parse.urlparse(url)
+    scheme = parsed.scheme.lower()
+    host = (parsed.hostname or "").lower()
+    port = parsed.port if parsed.port is not None else (443 if scheme == "https" else 80)
+    return scheme, host, port
+
+
+class _RejectCrossOriginRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Reject HTTP redirects that change scheme, host, or port so auth headers never leak."""
+
+    def __init__(self, expected_origin: tuple[str, str, int]) -> None:
+        super().__init__()
+        self._expected_origin = expected_origin
+
+    def redirect_request(self, req: urllib.request.Request, fp: Any, code: int, msg: str, headers: Any, newurl: str) -> Optional[urllib.request.Request]:
+        target_url = urllib.parse.urljoin(req.full_url, newurl)
+        target_origin = _origin_tuple(target_url)
+        if target_origin != self._expected_origin:
+            raise urllib.error.HTTPError(
+                req.full_url,
+                code,
+                f"Refusing cross-origin redirect to {target_origin[0]}://{target_origin[1]}:{target_origin[2]}",
+                headers,
+                fp,
+            )
+        return super().redirect_request(req, fp, code, msg, headers, target_url)
 
 
 def _run_mobsf_rescan(mobsf_opts: dict[str, Any], finding: dict[str, Any]) -> tuple[bool, list[str], list[str]]:
@@ -1614,8 +1657,11 @@ def _run_mobsf_rescan(mobsf_opts: dict[str, Any], finding: dict[str, Any]) -> tu
     scan_hash = str(mobsf_opts.get("hash") or "")
     if not url or not api_key or not scan_hash:
         return False, [], ["MobSF rescan skipped: url, api_key, or scan hash missing."]
-    if urllib.parse.urlparse(url).scheme not in ("http", "https"):
+    parsed = urllib.parse.urlparse(url)
+    if parsed.scheme not in ("http", "https") or not parsed.netloc:
         return False, [], ["MobSF rescan skipped: url must use http or https scheme."]
+    if parsed.query or parsed.fragment:
+        return False, [], ["MobSF rescan skipped: url must not include query strings or fragments."]
 
     endpoint = f"{url}/api/v1/report_json"
     body = urllib.parse.urlencode({"hash": scan_hash}).encode("utf-8")
@@ -1624,21 +1670,27 @@ def _run_mobsf_rescan(mobsf_opts: dict[str, Any], finding: dict[str, Any]) -> tu
         data=body,
         headers={
             "Authorization": api_key,
+            "X-Mobsf-Api-Key": api_key,
             "Content-Type": "application/x-www-form-urlencoded",
         },
         method="POST",
     )
+    opener = urllib.request.build_opener(_RejectCrossOriginRedirectHandler(_origin_tuple(endpoint)))
     try:
-        with urllib.request.urlopen(req, timeout=VERIFIER_TIMEOUT_SEC) as resp:
+        with opener.open(req, timeout=VERIFIER_TIMEOUT_SEC) as resp:
             payload = json.loads(resp.read().decode("utf-8"))
     except (urllib.error.URLError, OSError, json.JSONDecodeError) as exc:
         return False, [], [f"MobSF rescan request failed: {exc}"]
 
-    rule_id = str(finding.get("rule_id") or "").lower()
-    serialized = json.dumps(payload).lower()
-    if rule_id and rule_id in serialized:
-        return True, [f"MobSF report still references rule '{rule_id}'."], []
-    return True, [], []
+    if isinstance(payload, dict) and payload.get("error"):
+        return False, [], [f"MobSF rescan returned error: {payload.get('error')}"]
+
+    rule_label = str(finding.get("rule_id") or "").strip() or "unknown"
+    return (
+        False,
+        [],
+        [f"MobSF rescan lacks native rule mapping for '{rule_label}'."],
+    )
 
 
 _RULE_BUILTIN_CHECKS: dict[str, Callable[[Sequence[Path]], list[str]]] = {
@@ -1792,8 +1844,9 @@ def run_security_verifier(
         dep_verifiers, dep_issues, dep_gaps = _run_dependency_verifiers(
             finding, project_path, target_paths
         )
-        verifiers_run.extend(dep_verifiers)
-        targeted_verifier_ran = True
+        if dep_verifiers:
+            verifiers_run.extend(dep_verifiers)
+            targeted_verifier_ran = True
         findings_remaining.extend(dep_issues)
         tool_gaps.extend(dep_gaps)
 

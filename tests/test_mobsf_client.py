@@ -415,21 +415,54 @@ def _expected_digest12(value: str) -> str:
     return hashlib.sha256(value.encode("utf-8")).hexdigest()[:12]
 
 
+class _FakeOpener:
+    def __init__(self, handler: object) -> None:
+        self._handler = handler
+
+    def open(self, req: urllib.request.Request, timeout: float | None = None) -> _FakeHTTPResponse:
+        return self._handler(req, timeout=timeout)  # type: ignore[operator,return-value]
+
+
 class TestMobSFClient(unittest.TestCase):
     def test_rejects_invalid_url_scheme_and_hides_api_key_in_repr(self) -> None:
-        for bad_url in ("ftp://127.0.0.1:8000", "file:///etc/passwd", "http://", "not-a-url"):
+        for bad_url in (
+            "ftp://127.0.0.1:8000",
+            "file:///etc/passwd",
+            "http://",
+            "not-a-url",
+            "http://127.0.0.1:8000?foo=bar",
+            "http://127.0.0.1:8000#frag",
+        ):
             with self.assertRaises(ValueError):
                 mobsf_client.MobSFClient(bad_url, TEST_API_KEY)
 
         client = mobsf_client.MobSFClient(BASE_URL, TEST_API_KEY, timeout=15.0)
         self.assertNotIn(TEST_API_KEY, repr(client))
 
+    def test_rejects_cross_origin_redirect(self) -> None:
+        handler = mobsf_client._RejectCrossOriginRedirectHandler(
+            mobsf_client._origin_tuple(BASE_URL)
+        )
+        req = urllib.request.Request(
+            f"{BASE_URL}/api/v1/scans",
+            headers={"Authorization": TEST_API_KEY, "X-Mobsf-Api-Key": TEST_API_KEY},
+        )
+        for target in (
+            "https://mobsf.local:8000/api/v1/scans",
+            "http://evil.example:8000/api/v1/scans",
+            "http://mobsf.local:9000/api/v1/scans",
+        ):
+            with self.assertRaises(urllib.error.HTTPError):
+                handler.redirect_request(req, None, 302, "Found", {}, target)
+        same_origin = handler.redirect_request(req, None, 302, "Found", {}, "/api/v1/scans?page=1")
+        self.assertIsNotNone(same_origin)
+
     def test_static_and_dynamic_endpoints_and_multipart_upload(self) -> None:
         state = _MockMobSFState()
         client = mobsf_client.MobSFClient(BASE_URL, TEST_API_KEY, timeout=45.0)
         apk_bytes = b"PK\x03\x04fake-apk-payload-\x00\xff"
 
-        with mock.patch("mobsf_client.urllib.request.urlopen", side_effect=state.handle):
+        with mock.patch("mobsf_client.urllib.request.build_opener", return_value=_FakeOpener(state.handle)):
             health = client.health()
             self.assertEqual(health["count"], 1)
 
@@ -510,7 +543,7 @@ class TestMobSFClient(unittest.TestCase):
                 client.upload(root)
 
         state = _MockMobSFState(expected_api_key="other-key")
-        with mock.patch("mobsf_client.urllib.request.urlopen", side_effect=state.handle):
+        with mock.patch("mobsf_client.urllib.request.build_opener", return_value=_FakeOpener(state.handle)):
             with self.assertRaises(mobsf_client.MobSFError) as ctx:
                 client.health()
         msg = str(ctx.exception)
@@ -520,7 +553,7 @@ class TestMobSFClient(unittest.TestCase):
         def _non_json(req: urllib.request.Request, timeout: float | None = None) -> _FakeHTTPResponse:
             return _FakeHTTPResponse(b"<html>502 bad gateway</html>", content_type="text/html")
 
-        with mock.patch("mobsf_client.urllib.request.urlopen", side_effect=_non_json):
+        with mock.patch("mobsf_client.urllib.request.build_opener", return_value=_FakeOpener(_non_json)):
             with self.assertRaises(mobsf_client.MobSFError) as ctx2:
                 client.health()
         self.assertIn("non-JSON", str(ctx2.exception))
@@ -528,7 +561,7 @@ class TestMobSFClient(unittest.TestCase):
         def _url_err(req: urllib.request.Request, timeout: float | None = None) -> _FakeHTTPResponse:
             raise urllib.error.URLError(f"boom {TEST_API_KEY}")
 
-        with mock.patch("mobsf_client.urllib.request.urlopen", side_effect=_url_err):
+        with mock.patch("mobsf_client.urllib.request.build_opener", return_value=_FakeOpener(_url_err)):
             with self.assertRaises(mobsf_client.MobSFError) as ctx3:
                 client.health()
         self.assertNotIn(TEST_API_KEY, str(ctx3.exception))
@@ -629,6 +662,70 @@ class TestSecretRedactionAndDistillers(unittest.TestCase):
 
         # Calling redact_secrets twice is idempotent.
         self.assertEqual(mobsf_client.redact_secrets(redacted), redacted)
+
+    def test_redact_secrets_handles_refresh_quoted_spaces_truncated_and_composite(self) -> None:
+        raw_refresh = "rft_9876543210abcdefSECRET"
+        raw_spaced = "my secret phrase value"
+        raw_trunc = "supersecretvalue"
+        composite = 'password="prefix_leak abcd...efgh (sha256:0123456789ab)"'
+        blob = (
+            f"refresh_token={raw_refresh} "
+            f'password="{raw_spaced}" '
+            f'passwd="{raw_trunc}'
+        )
+        redacted = mobsf_client.redact_secrets(blob)
+        for secret in (raw_refresh, raw_spaced, raw_trunc):
+            self.assertNotIn(secret, redacted)
+            self.assertIn(f"(sha256:{_expected_digest12(secret)})", redacted)
+        self.assertEqual(mobsf_client.redact_secrets(redacted), redacted)
+
+        redacted_comp = mobsf_client.redact_secrets(composite)
+        self.assertNotIn("prefix_leak", redacted_comp)
+        self.assertEqual(mobsf_client.redact_secrets(redacted_comp), redacted_comp)
+
+    def test_static_scan_cleanup_runs_on_scan_and_report_failure(self) -> None:
+        for fail_target in ("scan", "report_json"):
+            with self.subTest(fail_target=fail_target):
+                with tempfile.TemporaryDirectory() as tmp:
+                    target = Path(tmp) / "app.apk"
+                    target.write_bytes(b"PK\x03\x04apk")
+                    out_dir = Path(tmp) / "out"
+                    fake_client = mock.Mock()
+                    fake_client._api_key = TEST_API_KEY
+                    fake_client.upload.return_value = {"hash": "deadbeef1234", "scan_type": "apk", "file_name": "app.apk"}
+                    if fail_target == "scan":
+                        fake_client.scan.side_effect = mobsf_client.MobSFError("scan boom")
+                    else:
+                        fake_client.scan.return_value = {"scan_status": "ok"}
+                        fake_client.report_json.side_effect = mobsf_client.MobSFError("report boom")
+                    fake_client.delete_scan.side_effect = mobsf_client.MobSFError(f"cleanup fail {TEST_API_KEY}")
+                    stderr_buf = io.StringIO()
+                    with mock.patch("mobsf_client._build_client", return_value=fake_client), contextlib.redirect_stderr(stderr_buf):
+                        rc = mobsf_client.main(
+                            [
+                                "static-scan",
+                                "--file",
+                                str(target),
+                                "--out",
+                                str(out_dir),
+                                "--cleanup",
+                            ]
+                        )
+                    self.assertEqual(rc, 1)
+                    self.assertIn(f"{fail_target.split('_')[0]} boom", stderr_buf.getvalue())
+                    fake_client.delete_scan.assert_called_once_with("deadbeef1234")
+                    self.assertIn("cleanup failed", stderr_buf.getvalue())
+                    self.assertNotIn(TEST_API_KEY, stderr_buf.getvalue())
+
+    def test_distill_dynamic_report_records_tls_error_payload_gap(self) -> None:
+        for payload in (
+            {"error": "TLS test runner crashed", "has_cleartext": True},
+            {"status": "error", "message": "Frida unavailable", "no_tls_pin_or_transparency": True},
+        ):
+            with self.subTest(payload=payload):
+                distilled = mobsf_client.distill_dynamic_report({"package_name": "com.demo"}, tls_tests=payload)
+                self.assertTrue(any("error payload" in g for g in distilled["gaps"]))
+                self.assertEqual([f for f in distilled["findings"] if f["rule_id"].startswith("mobsf_tls_")], [])
 
     def test_distill_static_report_envelope_redaction_and_cap(self) -> None:
         distilled = mobsf_client.distill_static_report(
@@ -886,7 +983,7 @@ class TestMobSFCLI(unittest.TestCase):
 
     def test_cli_subcommands_end_to_end_with_mock_transport(self) -> None:
         state = _MockMobSFState()
-        with mock.patch("mobsf_client.urllib.request.urlopen", side_effect=state.handle):
+        with mock.patch("mobsf_client.urllib.request.build_opener", return_value=_FakeOpener(state.handle)):
             # health
             buf = io.StringIO()
             with contextlib.redirect_stdout(buf):

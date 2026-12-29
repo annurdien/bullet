@@ -12,7 +12,7 @@ rules:
       masvs: MASVS-NETWORK-1
       maswe: MASWE-0027
       cwe: CWE-295
-      fixability: tier-2-guided
+      fixability: tier-1-auto
     pattern-regex: 'badCertificateCallback\s*=\s*\([^)]*\)\s*(?:=>\s*true|\{\s*return\s+true\s*;?\s*\})'
 
   - id: bullet-flutter-deprecated-encrypted-shared-preferences

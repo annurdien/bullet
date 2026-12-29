@@ -34,7 +34,7 @@ Audit mobile apps defensively across source, binary, and authorized runtime surf
    ```bash
    python3 scripts/normalize_findings.py --phase draft --target <path> --inputs <files> --out <out-dir>/bullet-findings.draft.json
    ```
-   Inspect every Critical, High, and actionable Medium or Low candidate in source, manifests, plists, and build flavors. Write `<out-dir>/triage.json` (`{"BLT-...": {"status": "confirmed|needs_manual_check|false_positive", "rationale": "..."}}`). Never recommend deprecated `EncryptedSharedPreferences`; recommend Jetpack DataStore + Google Tink (native Android) and `flutter_secure_storage` v10+ Android Keystore RSA-OAEP + AES-GCM ciphers (Flutter).
+   Inspect every Critical, High, and actionable Medium or Low candidate in source, manifests, plists, and build flavors. Write `<out-dir>/triage.json` (`{"BLT-0001": {"status": "confirmed|needs_manual_check|false_positive", "rationale": "..."}}`). Never recommend deprecated `EncryptedSharedPreferences`; recommend Jetpack DataStore + Google Tink (native Android) and `flutter_secure_storage` v10+ Android Keystore RSA-OAEP + AES-GCM ciphers (Flutter).
 
 6. **Finalize and clean up.** Run Pass 2:
    ```bash

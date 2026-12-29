@@ -525,7 +525,7 @@ def check_gitignore_for_bullet(target_path: Path) -> dict:
         )
         try:
             proc = subprocess.run(
-                ["git", "-C", str(git_root), "check-ignore", "-q", bullet_rel],
+                ["git", "-C", str(git_root), "check-ignore", "-q", "--", bullet_rel],
                 capture_output=True,
                 text=True,
                 check=False,
