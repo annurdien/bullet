@@ -567,8 +567,8 @@ def map_to_masvs_maswe(
     elif any(k in haystack for k in ("clipboard", "pasteboard")):
         mapped = _entry(
             "MASVS-PLATFORM-1",
-            "MASWE-0061",
-            ["MASTG-TEST-0204"],
+            "MASWE-0030",
+            [],
             "CWE-200",
             "tier-2-guided",
             ref,

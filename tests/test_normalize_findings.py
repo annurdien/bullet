@@ -446,7 +446,8 @@ class TestRedactionAndMapping(unittest.TestCase):
             "android_clipboard_leak", "Sensitive value copied to clipboard", "source", "android"
         )
         self.assertEqual(m_clipboard["masvs"], "MASVS-PLATFORM-1")
-        self.assertEqual(m_clipboard["maswe"], "MASWE-0061")
+        self.assertEqual(m_clipboard["maswe"], "MASWE-0030")
+        self.assertEqual(m_clipboard["mastg"], [])
 
     def test_clean_text_redacts_multiline_pem_without_swallowing_trailing_text(self) -> None:
         raw = f"{SAMPLE_PEM}\nTrailing non-secret description."
