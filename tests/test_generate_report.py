@@ -373,43 +373,157 @@ class TestGenerateReport(unittest.TestCase):
         raw_stripe = "sk_live_51H9xYzAbCdEfGhIjKlMnOp"
         raw_jwt = "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.dozjgNryP4J3jVmNHl0w5N_XgL0n3I9PlFUP0THsR8U"
         raw_xml = '<string name="api_key">super_secret_xml_token_999</string>'
+        raw_refresh = "rft_9876543210abcdefSECRET"
+        raw_quoted_pw = "my secret pass"
+        raw_quoted_sq = "single quoted secret"
+        raw_ghs = "ghs_1234567890abcdefghijklMNOP"
+        raw_secrets = (
+            raw_aws,
+            raw_stripe,
+            raw_jwt,
+            "super_secret_xml_token_999",
+            raw_refresh,
+            raw_quoted_pw,
+            raw_quoted_sq,
+            raw_ghs,
+        )
         doc = _make_document(
             [
                 _make_finding(
                     "BLT-SEC1",
                     title=f"Hardcoded key {raw_aws}",
-                    evidence=f"aws={raw_aws} stripe={raw_stripe} jwt={raw_jwt} {raw_xml}",
-                    triage_rationale=f"Found live {raw_stripe}",
-                    remediation_summary=f"Rotate {raw_aws}",
-                    verification_evidence=f"Removed {raw_stripe}",
+                    evidence=(
+                        f"aws={raw_aws} stripe={raw_stripe} jwt={raw_jwt} {raw_xml} "
+                        f'refresh_token={raw_refresh} password="{raw_quoted_pw}" '
+                        f"passwd='{raw_quoted_sq}' token={raw_ghs}"
+                    ),
+                    triage_rationale=f"Found live {raw_stripe} and {raw_ghs}",
+                    remediation_summary=f"Rotate {raw_aws} and refresh_token={raw_refresh}",
+                    verification_evidence=f'Removed password="{raw_quoted_pw}" and {raw_stripe}',
                 )
             ]
         )
         narrative = {
-            "executive_summary": f"Exposed credential {raw_aws} requires rotation.",
-            "key_decisions": [f"Rotate {raw_stripe} immediately."],
+            "executive_summary": f"Exposed credential {raw_aws} and {raw_ghs} require rotation.",
+            "key_decisions": [f"Rotate {raw_stripe} and refresh_token={raw_refresh} immediately."],
             "finding_notes": {
                 "BLT-SEC1": {
-                    "what_is_wrong": f"Key {raw_aws} committed to source.",
-                    "how_it_fails": f"Attackers can reuse {raw_stripe}.",
+                    "what_is_wrong": f'Key {raw_aws} and password="{raw_quoted_pw}" committed to source.',
+                    "how_it_fails": f"Attackers can reuse {raw_stripe} or {raw_ghs}.",
                     "how_to_fix": "Move secrets to backend environment variables.",
                     "how_to_verify": "Run secret scan and confirm zero matches.",
                 }
             },
         }
+        once = self.mod.redact_secrets(
+            f'refresh_token={raw_refresh} password="{raw_quoted_pw}" passwd=\'{raw_quoted_sq}\' token={raw_ghs}'
+        )
+        self.assertEqual(self.mod.redact_secrets(once), once)
         html_out = self.mod.render_html_report(doc, profile="full", narrative=narrative)
-        for secret in (raw_aws, raw_stripe, raw_jwt, "super_secret_xml_token_999"):
+        for secret in raw_secrets:
             self.assertNotIn(secret, html_out)
         self.assertIn("(sha256:", html_out)
+        # Ensure idempotent re-redaction does not re-mask already masked output
+        self.assertEqual(self.mod.redact_secrets(html_out), html_out)
 
         with tempfile.TemporaryDirectory() as tmp:
             out_pdf = Path(tmp) / "redacted.pdf"
             meta = self.mod.write_stdlib_pdf(doc, out_pdf, profile="full", narrative=narrative)
             self.assertEqual(meta["engine_used"], "stdlib")
             pdf_bytes = out_pdf.read_bytes()
-            for secret in (raw_aws, raw_stripe, raw_jwt, "super_secret_xml_token_999"):
+            for secret in raw_secrets:
                 self.assertNotIn(secret.encode("ascii"), pdf_bytes)
             self.assertIn(b"(sha256:", pdf_bytes)
+
+    def test_weasyprint_creates_missing_parent_directory(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            out_pdf = Path(tmp) / "nested" / "reports" / "weasy.pdf"
+            self.assertFalse(out_pdf.parent.exists())
+            captured: dict[str, object] = {}
+
+            class _FakeHTML:
+                def __init__(self, string: str, base_url=None) -> None:
+                    captured["html"] = string
+                    captured["base_url"] = base_url
+
+                def write_pdf(self, target: str) -> None:
+                    self_path = Path(target)
+                    captured["parent_existed"] = self_path.parent.exists()
+                    self_path.write_bytes(b"%PDF-1.4\n1 0 obj << /Type /Page >> endobj\n%%EOF\n")
+
+            fake_module = type("FakeWeasyPrint", (), {"HTML": _FakeHTML})()
+            with mock.patch.dict(sys.modules, {"weasyprint": fake_module}):
+                self.mod._render_with_weasyprint("<html></html>", out_pdf)
+
+            self.assertTrue(out_pdf.parent.exists())
+            self.assertTrue(captured.get("parent_existed"))
+            self.assertIsNone(captured.get("base_url"))
+            self.assertTrue(out_pdf.exists())
+
+    def test_stdlib_oversized_finding_card_paginates_above_footer_floor(self) -> None:
+        long_evidence = "\n".join(
+            f"evidence_line_{idx:03d}: sample redacted payload entry for pagination check"
+            for idx in range(1, 121)
+        )
+        long_narrative_note = " ".join(
+            f"Sentence {idx} describes how the mobile component handles sensitive state during execution."
+            for idx in range(1, 80)
+        )
+        doc = _make_document(
+            [
+                _make_finding(
+                    "BLT-LONG",
+                    title="Oversized multi-page finding card regression check",
+                    severity="high",
+                    evidence=long_evidence,
+                )
+            ]
+        )
+        narrative = {
+            "executive_summary": "Single oversized finding verifies line-by-line card pagination.",
+            "key_decisions": [],
+            "finding_notes": {
+                "BLT-LONG": {
+                    "what_is_wrong": long_narrative_note,
+                    "how_it_fails": long_narrative_note,
+                    "how_to_fix": "Refactor storage and add regression coverage.",
+                    "how_to_verify": "Run automated verification suite and confirm zero regressions.",
+                }
+            },
+        }
+        with tempfile.TemporaryDirectory() as tmp:
+            out_pdf = Path(tmp) / "oversized.pdf"
+            meta = self.mod.write_stdlib_pdf(doc, out_pdf, profile="full", narrative=narrative)
+            pdf_bytes = out_pdf.read_bytes()
+            page_count = _verify_pdf_xref_and_structure(pdf_bytes)
+            self.assertGreaterEqual(page_count, 3)
+            self.assertEqual(meta["page_count"], page_count)
+            self.assertIn(rb"\(continued\)", pdf_bytes)
+
+            # Every drawn body Tm Y coordinate (excluding page footer at y=20.0) must stay >= margin_bottom (44.0)
+            streams = re.findall(rb"stream\n(.*?)\nendstream", pdf_bytes, re.DOTALL)
+            self.assertEqual(len(streams), page_count)
+            for page_idx, stream in enumerate(streams, start=1):
+                text = stream.decode("latin-1")
+                for match in re.finditer(r"1 0 0 1 [\d.-]+ ([\d.-]+) Tm \(((?:\\.|[^\\)])*)\)", text):
+                    y_val = float(match.group(1))
+                    snippet = match.group(2).replace(r"\(", "(").replace(r"\)", ")")
+                    if "Bullet Mobile Security Report (OWASP MASVS v2.1.0)" in snippet or re.match(
+                        r"Page \d+ of \d+", snippet
+                    ):
+                        continue
+                    self.assertGreaterEqual(
+                        y_val,
+                        44.0,
+                        f"Page {page_idx} text crossed below footer margin (y={y_val}): {snippet!r}",
+                    )
+                for match in re.finditer(r"[\d.-]+ ([\d.-]+) Td", text):
+                    y_val = float(match.group(1))
+                    self.assertGreaterEqual(
+                        y_val,
+                        44.0,
+                        f"Page {page_idx} Td coordinate below footer margin (y={y_val})",
+                    )
 
     def test_lint_antislop_text_detects_and_passes(self) -> None:
         sloppy = (

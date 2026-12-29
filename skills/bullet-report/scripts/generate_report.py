@@ -133,14 +133,14 @@ _PEM_RE = re.compile(
 _PREFIX_SECRET_RES = (
     re.compile(r"\b(?:AKIA|ASIA)[0-9A-Z]{16}\b"),
     re.compile(r"\bAIza[0-9A-Za-z_-]{35}\b"),
-    re.compile(r"\bgh[po]_[A-Za-z0-9]{20,}\b"),
+    re.compile(r"\bgh[pousr]_[A-Za-z0-9]{20,}\b"),
     re.compile(r"\bgithub_pat_[A-Za-z0-9_]{20,}\b"),
     re.compile(r"\bsk_(?:live|test)_[A-Za-z0-9_-]{12,}\b"),
     re.compile(r"\beyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{4,}\b"),
 )
 _BEARER_RE = re.compile(r"\b(Bearer\s+)([A-Za-z0-9._~+/=-]{8,})")
 _KV_SECRET_RE = re.compile(
-    r"""(?i)\b(password|passwd|client[_-]?secret|secret|api[_-]?key|apikey|access[_-]?token|auth[_-]?token|private[_-]?key|x-api-key|token)\b(["']?\s*[:=]\s*)(["']?)([^\s"',;}\]\)<>&]{4,})"""
+    r"""(?i)\b(password|passwd|client[_-]?secret|secret|api[_-]?key|apikey|access[_-]?token|refresh[_-]?token|auth[_-]?token|private[_-]?key|x-api-key|token)\b(["']?\s*[:=]\s*)(?:"([^"\r\n]{4,})"|'([^'\r\n]{4,})'|([^\s"',;}\]\)<>&]{4,}))"""
 )
 _IGNORED_KV_VALUES = frozenset({"true", "false", "null", "none", "undefined", "redacted"})
 
@@ -229,14 +229,28 @@ def redact_secrets(text: str) -> str:
     result = _BEARER_RE.sub(_replace_bearer, result)
 
     def _replace_kv(match: re.Match[str]) -> str:
-        key, sep, quote, val = match.group(1), match.group(2), match.group(3), match.group(4)
-        if _is_already_redacted(match.string, match.end(), val):
+        key, sep, dq_val, sq_val, uq_val = (
+            match.group(1),
+            match.group(2),
+            match.group(3),
+            match.group(4),
+            match.group(5),
+        )
+        if dq_val is not None:
+            quote, val = '"', dq_val
+        elif sq_val is not None:
+            quote, val = "'", sq_val
+        else:
+            quote, val = "", uq_val
+        if not val or not val.strip():
             return match.group(0)
-        if val.lower() in _IGNORED_KV_VALUES:
+        if _SHA256_MARKER_RE.search(val) or _is_already_redacted(match.string, match.end(), val):
             return match.group(0)
-        if val.startswith("${") or val.startswith("$"):
+        if val.strip().lower() in _IGNORED_KV_VALUES:
             return match.group(0)
-        return f"{key}{sep}{quote}{_mask_secret(val)}"
+        if val.strip().startswith("${") or val.strip().startswith("$"):
+            return match.group(0)
+        return f"{key}{sep}{quote}{_mask_secret(val)}{quote}"
 
     result = _KV_SECRET_RE.sub(_replace_kv, result)
     result = _redact_xml_secrets(result)
@@ -1685,7 +1699,9 @@ def _validate_pdf_file(out_pdf: Path) -> tuple[int, int]:
 
 def _render_with_weasyprint(html_content: str, out_pdf: Path) -> None:
     import weasyprint  # type: ignore[import-not-found]
-    weasyprint.HTML(string=html_content, base_url=None).write_pdf(str(out_pdf))
+    out_resolved = out_pdf.resolve()
+    out_resolved.parent.mkdir(parents=True, exist_ok=True)
+    weasyprint.HTML(string=html_content, base_url=None).write_pdf(str(out_resolved))
 
 
 def _render_with_chromium(executable: str, html_content: str, out_pdf: Path) -> None:
@@ -2119,6 +2135,8 @@ def _draw_stdlib_finding_card(
         sev = "info"
     res = finding.get("resolution") or {}
     res_status = str(res.get("status") or "open")
+    res_label = RESOLUTION_LABELS.get(res_status, res_status)
+    res_rgb = SEVERITY_RGB["pass"] if res_status == "verified_fixed" else SEVERITY_RGB["slate"]
     notes = dict(_default_finding_notes(finding))
     if isinstance(notes_map.get(fid), dict):
         for key in ("what_is_wrong", "how_it_fails", "how_to_fix", "how_to_verify"):
@@ -2142,7 +2160,7 @@ def _draw_stdlib_finding_card(
             body_lines.append(("F1", wline, 10.5))
 
     evidence = str(finding.get("evidence") or "").strip()
-    ev_lines = _wrap_pdf_lines(evidence, 84)[:6] if evidence else []
+    ev_lines = _wrap_pdf_lines(evidence, 84) if evidence else []
 
     card_h = (
         28.0
@@ -2153,43 +2171,143 @@ def _draw_stdlib_finding_card(
         + (len(ev_lines) * 9.8 + 10.0 if ev_lines else 0.0)
         + 12.0
     )
-    canvas.ensure_space(min(card_h, canvas.height - canvas.margin_top - canvas.margin_bottom - 10))
-    top_y = canvas.y
-    bottom_y = top_y - card_h
+    usable_h = canvas.height - canvas.margin_top - canvas.margin_bottom
+    if card_h <= usable_h:
+        canvas.ensure_space(card_h)
+        top_y = canvas.y
+        bottom_y = top_y - card_h
 
-    canvas.fill_rect(canvas.margin_x, bottom_y, canvas.content_w, card_h, SEVERITY_RGB["white"])
-    canvas.stroke_rect(canvas.margin_x, bottom_y, canvas.content_w, card_h, SEVERITY_RGB["border"], 0.8)
-    canvas.fill_rect(canvas.margin_x, top_y - 22.0, canvas.content_w, 22.0, SEVERITY_RGB["tint"])
+        canvas.fill_rect(canvas.margin_x, bottom_y, canvas.content_w, card_h, SEVERITY_RGB["white"])
+        canvas.stroke_rect(canvas.margin_x, bottom_y, canvas.content_w, card_h, SEVERITY_RGB["border"], 0.8)
+        canvas.fill_rect(canvas.margin_x, top_y - 22.0, canvas.content_w, 22.0, SEVERITY_RGB["tint"])
 
-    bx = canvas.margin_x + 8.0
-    bx += canvas.badge(bx, top_y - 17.5, sev.upper(), SEVERITY_RGB[sev], min_w=46.0) + 6.0
-    res_label = RESOLUTION_LABELS.get(res_status, res_status)
-    res_rgb = SEVERITY_RGB["pass"] if res_status == "verified_fixed" else SEVERITY_RGB["slate"]
-    canvas.badge(bx, top_y - 17.5, res_label.upper()[:24], res_rgb, min_w=48.0)
+        bx = canvas.margin_x + 8.0
+        bx += canvas.badge(bx, top_y - 17.5, sev.upper(), SEVERITY_RGB[sev], min_w=46.0) + 6.0
+        canvas.badge(bx, top_y - 17.5, res_label.upper()[:24], res_rgb, min_w=48.0)
 
-    cy = top_y - 34.0
+        cy = top_y - 34.0
+        for tline in title_lines:
+            canvas.text(canvas.margin_x + 8.0, cy, tline, font="F2", size=9.6, rgb=SEVERITY_RGB["slate"])
+            cy -= 11.5
+        canvas.text(canvas.margin_x + 8.0, cy, meta_line[:108], font="F3", size=7.2, rgb=SEVERITY_RGB["muted"])
+        cy -= 10.5
+        for lline in loc_lines:
+            canvas.text(canvas.margin_x + 8.0, cy, lline, font="F3", size=7.2, rgb=SEVERITY_RGB["dark_ink"])
+            cy -= 10.0
+        cy -= 2.0
+        for font_name, btext, step in body_lines:
+            canvas.text(canvas.margin_x + 8.0, cy, btext, font=font_name, size=7.8, rgb=SEVERITY_RGB["dark_ink"])
+            cy -= step
+        if ev_lines:
+            ev_box_h = len(ev_lines) * 9.8 + 8.0
+            ev_y = cy - ev_box_h + 6.0
+            canvas.fill_rect(canvas.margin_x + 8.0, ev_y, canvas.content_w - 16.0, ev_box_h, SEVERITY_RGB["slate"])
+            ey = ev_y + ev_box_h - 10.5
+            for eline in ev_lines:
+                canvas.text(canvas.margin_x + 14.0, ey, eline, font="F3", size=7.0, rgb=SEVERITY_RGB["white"])
+                ey -= 9.8
+
+        canvas.y = bottom_y - 10.0
+        return
+
+    # Paginated path for oversized cards exceeding printable page height.
+    floor_y = canvas.margin_bottom + 6.0
+    sr, sg, sb = SEVERITY_RGB[sev]
+    br, bg_c, bb = SEVERITY_RGB["border"]
+    wr, wg, wb = SEVERITY_RGB["white"]
+    tr, tg, tb = SEVERITY_RGB["tint"]
+    er, eg, eb = SEVERITY_RGB["slate"]
+
+    def _open_segment(is_continuation: bool) -> tuple[int, float, float]:
+        min_start = 52.0 if not is_continuation else 42.0
+        canvas.ensure_space(min_start)
+        seg_top = canvas.y
+        bg_idx = len(canvas.pages[-1])
+        canvas.fill_rect(canvas.margin_x, seg_top - 22.0, canvas.content_w, 22.0, (tr, tg, tb))
+        bx = canvas.margin_x + 10.0
+        bx += canvas.badge(bx, seg_top - 17.5, sev.upper(), SEVERITY_RGB[sev], min_w=46.0) + 6.0
+        bx += canvas.badge(bx, seg_top - 17.5, res_label.upper()[:24], res_rgb, min_w=48.0) + 6.0
+        if is_continuation:
+            canvas.text(
+                bx,
+                seg_top - 13.8,
+                f"{fid} (continued)",
+                font="F2",
+                size=7.6,
+                rgb=SEVERITY_RGB["slate"],
+            )
+        return bg_idx, seg_top, seg_top - 34.0
+
+    def _close_segment(bg_idx: int, seg_top: float, seg_bottom: float) -> None:
+        clamped_bottom = max(canvas.margin_bottom, seg_bottom)
+        seg_h = max(24.0, seg_top - clamped_bottom)
+        bg_cmd = f"{wr:.3f} {wg:.3f} {wb:.3f} rg {canvas.margin_x:.2f} {clamped_bottom:.2f} {canvas.content_w:.2f} {seg_h:.2f} re f"
+        canvas.pages[-1].insert(bg_idx, bg_cmd)
+        canvas.cmd(
+            f"0.80 w {br:.3f} {bg_c:.3f} {bb:.3f} RG "
+            f"{canvas.margin_x:.2f} {clamped_bottom:.2f} {canvas.content_w:.2f} {seg_h:.2f} re S"
+        )
+        canvas.fill_rect(canvas.margin_x, clamped_bottom, 3.0, seg_h, (sr, sg, sb))
+        canvas.y = clamped_bottom - 10.0
+
+    seg_bg_idx, seg_top, cy = _open_segment(False)
+
+    flow_rows: list[tuple[str, float, str, tuple[float, float, float], float]] = []
     for tline in title_lines:
-        canvas.text(canvas.margin_x + 8.0, cy, tline, font="F2", size=9.6, rgb=SEVERITY_RGB["slate"])
-        cy -= 11.5
-    canvas.text(canvas.margin_x + 8.0, cy, meta_line[:108], font="F3", size=7.2, rgb=SEVERITY_RGB["muted"])
-    cy -= 10.5
+        flow_rows.append(("F2", 9.6, tline, SEVERITY_RGB["slate"], 11.5))
+    flow_rows.append(("F3", 7.2, meta_line[:108], SEVERITY_RGB["muted"], 10.5))
     for lline in loc_lines:
-        canvas.text(canvas.margin_x + 8.0, cy, lline, font="F3", size=7.2, rgb=SEVERITY_RGB["dark_ink"])
-        cy -= 10.0
-    cy -= 2.0
+        flow_rows.append(("F3", 7.2, lline, SEVERITY_RGB["dark_ink"], 10.0))
     for font_name, btext, step in body_lines:
-        canvas.text(canvas.margin_x + 8.0, cy, btext, font=font_name, size=7.8, rgb=SEVERITY_RGB["dark_ink"])
-        cy -= step
-    if ev_lines:
-        ev_box_h = len(ev_lines) * 9.8 + 8.0
-        ev_y = cy - ev_box_h + 6.0
-        canvas.fill_rect(canvas.margin_x + 8.0, ev_y, canvas.content_w - 16.0, ev_box_h, SEVERITY_RGB["slate"])
-        ey = ev_y + ev_box_h - 10.5
-        for eline in ev_lines:
-            canvas.text(canvas.margin_x + 14.0, ey, eline, font="F3", size=7.0, rgb=SEVERITY_RGB["white"])
-            ey -= 9.8
+        flow_rows.append((font_name, 7.8, btext, SEVERITY_RGB["dark_ink"], step))
 
-    canvas.y = bottom_y - 10.0
+    for font_name, font_size, text_val, rgb, step in flow_rows:
+        if cy - step < floor_y:
+            _close_segment(seg_bg_idx, seg_top, cy + 4.0)
+            canvas.new_page()
+            seg_bg_idx, seg_top, cy = _open_segment(True)
+        canvas.text(canvas.margin_x + 10.0, cy, text_val, font=font_name, size=font_size, rgb=rgb)
+        cy -= step
+
+    if ev_lines:
+        ev_step = 9.8
+        ev_bg_idx: Optional[int] = None
+        ev_top_y: Optional[float] = None
+        ev_last_y: Optional[float] = None
+
+        def _flush_evidence_bg() -> None:
+            nonlocal ev_bg_idx, ev_top_y, ev_last_y
+            if ev_bg_idx is not None and ev_top_y is not None and ev_last_y is not None:
+                box_bottom = max(canvas.margin_bottom + 2.0, ev_last_y - 4.0)
+                box_top = ev_top_y + 10.0
+                box_h = max(12.0, box_top - box_bottom)
+                ev_rect = (
+                    f"{er:.3f} {eg:.3f} {eb:.3f} rg "
+                    f"{canvas.margin_x + 10.0:.2f} {box_bottom:.2f} {canvas.content_w - 20.0:.2f} {box_h:.2f} re f"
+                )
+                canvas.pages[-1].insert(ev_bg_idx, ev_rect)
+            ev_bg_idx = None
+            ev_top_y = None
+            ev_last_y = None
+
+        cy -= 4.0
+        for eline in ev_lines:
+            if cy - ev_step < floor_y + 2.0:
+                _flush_evidence_bg()
+                _close_segment(seg_bg_idx, seg_top, cy + 4.0)
+                canvas.new_page()
+                seg_bg_idx, seg_top, cy = _open_segment(True)
+                cy -= 4.0
+            if ev_bg_idx is None:
+                ev_bg_idx = len(canvas.pages[-1])
+                ev_top_y = cy
+            canvas.text(canvas.margin_x + 16.0, cy, eline, font="F3", size=7.0, rgb=SEVERITY_RGB["white"])
+            ev_last_y = cy
+            cy -= ev_step
+        _flush_evidence_bg()
+        cy -= 2.0
+
+    _close_segment(seg_bg_idx, seg_top, cy)
 
 
 def write_stdlib_pdf(
