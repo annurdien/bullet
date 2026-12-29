@@ -29,6 +29,7 @@ from tests.fixtures.synthetic_builders import (  # noqa: E402
     build_synthetic_apks,
     build_synthetic_ipa,
     build_synthetic_xapk,
+    make_zip_bytes,
 )
 
 
@@ -440,6 +441,175 @@ class TestInspectBinary(unittest.TestCase):
                 "native_elf_no_stack_canary",
             },
         )
+
+    def test_native_hardening_readelf_uses_wide_flag_and_handles_wrapped_gnu_stack(self) -> None:
+        cases = [
+            (
+                "wide_rwe",
+                (
+                    "ELF Header:\n"
+                    "  Type:                              DYN (Shared object file)\n"
+                    "Program Headers:\n"
+                    "  Type           Offset   VirtAddr           PhysAddr           FileSiz  MemSiz   Flg Align\n"
+                    "  GNU_STACK      0x000000 0x0000000000000000 0x0000000000000000 0x000000 0x000000 RWE 0x10\n"
+                    "  GNU_RELRO      0x001000 0x0000000000001000 0x0000000000001000 0x001000 0x001000 R   0x1\n"
+                ),
+                False,
+            ),
+            (
+                "wrapped_two_line_rwe",
+                (
+                    "ELF Header:\n"
+                    "  Type:                              DYN (Shared object file)\n"
+                    "Program Headers:\n"
+                    "  Type           Offset             VirtAddr           PhysAddr\n"
+                    "                 FileSiz            MemSiz              Flags  Align\n"
+                    "  GNU_STACK      0x0000000000000000 0x0000000000000000 0x0000000000000000\n"
+                    "                 0x0000000000000000 0x0000000000000000  RWE    0x10\n"
+                    "  GNU_RELRO      0x0000000000001000 0x0000000000001000 0x0000000000001000\n"
+                    "                 0x0000000000001000 0x0000000000001000  R      0x1\n"
+                ),
+                False,
+            ),
+            (
+                "wide_rw_followed_by_relro",
+                (
+                    "ELF Header:\n"
+                    "  Type:                              DYN (Shared object file)\n"
+                    "Program Headers:\n"
+                    "  Type           Offset   VirtAddr           PhysAddr           FileSiz  MemSiz   Flg Align\n"
+                    "  GNU_STACK      0x000000 0x0000000000000000 0x0000000000000000 0x000000 0x000000 RW  0x10\n"
+                    "  GNU_RELRO      0x001000 0x0000000000001000 0x0000000000001000 0x001000 0x001000 R   0x1\n"
+                ),
+                True,
+            ),
+        ]
+        for label, readelf_out, expected_nx in cases:
+            with self.subTest(case=label):
+                captured_cmds: list[list[str]] = []
+
+                def fake_run(cmd: list[str], timeout: int = 30) -> subprocess.CompletedProcess[str]:
+                    captured_cmds.append(list(cmd))
+                    return subprocess.CompletedProcess(
+                        args=cmd, returncode=0, stdout=readelf_out, stderr=""
+                    )
+
+                with tempfile.TemporaryDirectory() as tmp:
+                    bin_path = Path(tmp) / "lib64.so"
+                    bin_path.write_bytes(b"\x7fELFstub")
+                    with mock.patch.dict(sys.modules, {"lief": None}), mock.patch(
+                        "binary_inspect.shutil.which",
+                        side_effect=lambda name: "/usr/bin/readelf" if name == "readelf" else None,
+                    ), mock.patch("binary_inspect._run_tool", side_effect=fake_run):
+                        result = binary_inspect.check_native_binary_hardening(bin_path, "elf")
+
+                self.assertEqual(len(captured_cmds), 1)
+                self.assertIn("-W", captured_cmds[0])
+                self.assertEqual(result["checks"]["nx"], expected_nx)
+                has_exec_finding = any(
+                    f["rule_id"] == "native_elf_executable_stack" for f in result["findings"]
+                )
+                self.assertEqual(has_exec_finding, not expected_nx)
+
+    def test_apktool_decoded_custom_nsc_and_binary_nsc_gap(self) -> None:
+        decoded_manifest = build_android_manifest_xml(
+            debuggable=False,
+            allow_backup=False,
+            uses_cleartext=False,
+            network_security_config="@xml/custom_nsc",
+        )
+        decoded_nsc = build_network_security_config_xml(trust_user_certs=True)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            apk = build_synthetic_apk(
+                root / "compiled.apk",
+                manifest_xml=b"\x03\x00\x08\x00binary_manifest",  # type: ignore[arg-type]
+                extra_entries={"res/xml/custom_nsc.xml": b"\x03\x00\x08\x00binary_nsc"},
+            )
+            work_dir = root / "work-decoded"
+
+            def fake_apktool(cmd: list[str], timeout: int = 30) -> subprocess.CompletedProcess[str]:
+                if cmd[0] == "apktool":
+                    out_dir = Path(cmd[cmd.index("-o") + 1])
+                    (out_dir / "res" / "xml").mkdir(parents=True, exist_ok=True)
+                    (out_dir / "AndroidManifest.xml").write_text(decoded_manifest, encoding="utf-8")
+                    (out_dir / "res" / "xml" / "custom_nsc.xml").write_text(decoded_nsc, encoding="utf-8")
+                return subprocess.CompletedProcess(args=cmd, returncode=0, stdout="", stderr="")
+
+            with mock.patch(
+                "binary_inspect.shutil.which",
+                side_effect=lambda name: "/usr/bin/apktool" if name == "apktool" else None,
+            ), mock.patch("binary_inspect._run_tool", side_effect=fake_apktool):
+                report = binary_inspect.inspect_binary(apk, work_dir)
+
+            nsc_findings = [
+                f for f in report["findings"] if f["rule_id"] == "android_nsc_base_trust_user_certs"
+            ]
+            self.assertEqual(len(nsc_findings), 1)
+            self.assertEqual(nsc_findings[0]["location"]["file"], "res/xml/custom_nsc.xml")
+            self.assertFalse(
+                any("binary network security config" in gap.lower() for gap in report["gaps"])
+            )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            apk = build_synthetic_apk(
+                root / "undecoded-nsc.apk",
+                manifest_xml=decoded_manifest,
+                extra_entries={"res/xml/custom_nsc.xml": b"\x03\x00\x08\x00binary_nsc"},
+            )
+            with mock.patch("binary_inspect.shutil.which", return_value=None):
+                report = binary_inspect.inspect_binary(apk, root / "work-gap")
+
+            self.assertTrue(
+                any(
+                    "binary network security config" in gap.lower() and "custom_nsc.xml" in gap
+                    for gap in report["gaps"]
+                )
+            )
+
+    def test_aab_bundletool_passes_overwrite_flag(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            aab = build_synthetic_aab(root / "demo.aab")
+            work_dir = root / "work"
+            captured_cmds: list[list[str]] = []
+            inner_apk = make_zip_bytes(
+                {
+                    "AndroidManifest.xml": build_android_manifest_xml(
+                        debuggable=False, allow_backup=False, uses_cleartext=True
+                    ),
+                    "classes.dex": b"dex\n035\x00",
+                }
+            )
+            universal_apks_bytes = make_zip_bytes({"universal.apk": inner_apk})
+
+            def fake_run(cmd: list[str], timeout: int = 30) -> subprocess.CompletedProcess[str]:
+                captured_cmds.append(list(cmd))
+                if cmd[0] == "bundletool":
+                    out_arg = next(arg for arg in cmd if arg.startswith("--output="))
+                    out_path = Path(out_arg.split("=", 1)[1])
+                    out_path.parent.mkdir(parents=True, exist_ok=True)
+                    out_path.write_bytes(universal_apks_bytes)
+                return subprocess.CompletedProcess(args=cmd, returncode=0, stdout="", stderr="")
+
+            with mock.patch(
+                "binary_inspect.shutil.which",
+                side_effect=lambda name: "/usr/bin/bundletool" if name == "bundletool" else None,
+            ), mock.patch("binary_inspect._run_tool", side_effect=fake_run):
+                first = binary_inspect.inspect_binary(aab, work_dir)
+                second = binary_inspect.inspect_binary(aab, work_dir)
+
+            self.assertEqual(len(captured_cmds), 2)
+            for cmd in captured_cmds:
+                self.assertEqual(cmd[:2], ["bundletool", "build-apks"])
+                self.assertIn("--overwrite", cmd)
+            self.assertFalse(first["metadata"]["degraded_mode"])
+            self.assertFalse(second["metadata"]["degraded_mode"])
+            self.assertTrue(
+                any(f["rule_id"] == "android_manifest_cleartext_traffic" for f in second["findings"])
+            )
 
     def test_cli_help_and_run(self) -> None:
         help_proc = subprocess.run(

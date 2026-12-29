@@ -1034,7 +1034,7 @@ def _check_with_lief(binary_path: Path, kind: str) -> Optional[dict[str, Any]]:
 
 
 def _check_elf_with_readelf(binary_path: Path) -> Optional[dict[str, Any]]:
-    proc = _run_tool(["readelf", "-h", "-l", "-d", "-s", str(binary_path)])
+    proc = _run_tool(["readelf", "-W", "-h", "-l", "-d", "-s", str(binary_path)])
     if proc is None or proc.returncode != 0 or not proc.stdout:
         return None
     out = proc.stdout
@@ -1045,7 +1045,11 @@ def _check_elf_with_readelf(binary_path: Path) -> Optional[dict[str, Any]]:
         pie = False
 
     nx: Optional[bool] = None
-    stack_match = re.search(r"GNU_STACK\s+[^\n]+", out)
+    # Support both wide single-line output and wrapped two-line 64-bit GNU_STACK headers.
+    stack_match = re.search(
+        r"GNU_STACK\s+[^\n]+(?:\n[ \t]+0x[0-9a-fA-F]+\s+[^\n]+)?",
+        out,
+    )
     if stack_match:
         tokens = stack_match.group(0).split()
         # Flags appear right before alignment (typically second-to-last token, e.g. RW, RWE, RE).
@@ -1470,16 +1474,21 @@ def _inspect_android_archive(
 
         # Inspect network_security_config.xml (explicit reference plus default/res/xml scan).
         nsc_keys: list[str] = []
+        ref_name: Optional[str] = None
         if manifest_xml_text:
             ref_name = _find_nsc_xml_name(manifest_xml_text)
             if ref_name:
-                for cand in (f"{prefix}res/xml/{ref_name}", f"res/xml/{ref_name}", f"base/res/xml/{ref_name}"):
+                ref_xml = ref_name if ref_name.lower().endswith(".xml") else f"{ref_name}.xml"
+                for cand in (f"{prefix}res/xml/{ref_xml}", f"res/xml/{ref_xml}", f"base/res/xml/{ref_xml}"):
                     if cand in entries:
                         nsc_keys.append(cand)
         for key in entries:
             lower = key.lower()
             if "/res/xml/" in f"/{lower}" and lower.endswith("network_security_config.xml"):
                 nsc_keys.append(key)
+
+        nsc_parsed = False
+        binary_nsc_keys: list[str] = []
         for key in _dedupe_preserve(nsc_keys):
             try:
                 raw_nsc = _safe_read_zip_member(zf, entries[key], MAX_TEXT_ENTRY_BYTES, budget)
@@ -1493,15 +1502,42 @@ def _inspect_android_archive(
                         source_path=key,
                     )
                 )
+                nsc_parsed = True
+            elif raw_nsc:
+                binary_nsc_keys.append(key)
 
-        # Inspect decoded apktool network security config if available and not yet read.
-        apktool_nsc = work_dir / "apktool" / "res" / "xml" / "network_security_config.xml"
-        if not nsc_keys and apktool_nsc.is_file():
-            findings.extend(
-                analyze_network_security_config(
-                    apktool_nsc.read_text(encoding="utf-8", errors="replace"),
-                    source_path="res/xml/network_security_config.xml",
+        # Fall back to apktool-decoded NSC XML when archive NSC was absent or binary AXML.
+        if not nsc_parsed:
+            apktool_xml_dir = work_dir / "apktool" / "res" / "xml"
+            decoded_candidates: list[str] = []
+            if ref_name:
+                ref_xml = ref_name if ref_name.lower().endswith(".xml") else f"{ref_name}.xml"
+                decoded_candidates.append(ref_xml)
+            decoded_candidates.append("network_security_config.xml")
+            resolved_xml_dir = apktool_xml_dir.resolve()
+            for cand_name in _dedupe_preserve(decoded_candidates):
+                if "/" in cand_name or "\\" in cand_name or cand_name in (".", ".."):
+                    continue
+                cand_path = apktool_xml_dir / cand_name
+                if not cand_path.is_file():
+                    continue
+                try:
+                    cand_path.resolve().relative_to(resolved_xml_dir)
+                except ValueError:
+                    continue
+                findings.extend(
+                    analyze_network_security_config(
+                        cand_path.read_text(encoding="utf-8", errors="replace"),
+                        source_path=f"res/xml/{cand_name}",
+                    )
                 )
+                nsc_parsed = True
+                break
+
+        if not nsc_parsed and binary_nsc_keys:
+            gaps.append(
+                "Binary network security config could not be decoded locally: "
+                f"{', '.join(_dedupe_preserve(binary_nsc_keys))}."
             )
 
         # Extract and inspect a bounded set of native .so libraries.
@@ -1848,6 +1884,7 @@ def inspect_binary(artifact_path: Path, work_dir: Path) -> dict[str, Any]:
                     f"--bundle={artifact}",
                     f"--output={out_apks}",
                     "--mode=universal",
+                    "--overwrite",
                 ],
                 timeout=90,
             )
