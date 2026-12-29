@@ -244,8 +244,15 @@ class TestSchemaAndAssetSync(unittest.TestCase):
 
     def test_mobsf_compose_and_env_example(self) -> None:
         compose_path = REPO_ROOT / "docker-compose.mobsf.yml"
+        setup_compose_path = REPO_ROOT / "skills" / "bullet-setup" / "assets" / "docker-compose.mobsf.yml"
         env_example_path = REPO_ROOT / ".env.mobsf.example"
         self.assertTrue(compose_path.is_file(), f"Missing {compose_path}")
+        self.assertTrue(setup_compose_path.is_file(), f"Missing {setup_compose_path}")
+        self.assertEqual(
+            compose_path.read_bytes(),
+            setup_compose_path.read_bytes(),
+            "MobSF compose file out of sync between root and bullet-setup",
+        )
         self.assertTrue(env_example_path.is_file(), f"Missing {env_example_path}")
 
         compose_text = compose_path.read_text(encoding="utf-8")

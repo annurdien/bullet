@@ -1,0 +1,14 @@
+services:
+  mobsf:
+    image: opensecurity/mobile-security-framework-mobsf:latest
+    container_name: bullet-mobsf
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:8000:8000"
+    environment:
+      - MOBSF_API_KEY=${MOBSF_API_KEY:?Set MOBSF_API_KEY in environment or .env}
+    volumes:
+      - mobsf_data:/home/mobsf/.MobSF
+
+volumes:
+  mobsf_data:

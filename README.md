@@ -6,11 +6,11 @@
   Defensive mobile security skills for AI coding agents: audit, remediate, and report across Android, iOS, Flutter, React Native, and Capacitor.
 </p>
 
-Bullet packages three standalone `agentskills.io` skills backed by Python 3.9+ scripts, bundled Semgrep rules, a shared JSON Schema (`bullet-findings.schema.json`), and OWASP MASVS v2.1.0, MASWE v1.0.0, and MASTG v2.0.0 mappings. Each skill ships with its own `references/`, `scripts/`, and `assets/` directory so you can install the full suite or a single skill in isolation.
+Bullet packages four standalone `agentskills.io` skills backed by Python 3.9+ scripts, bundled Semgrep rules, a shared JSON Schema (`bullet-findings.schema.json`), and OWASP MASVS v2.1.0, MASWE v1.0.0, and MASTG v2.0.0 mappings. Each skill ships with its own `references/`, `scripts/`, and `assets/` directory so you can install the full suite or a single skill in isolation.
 
 ## Installation
 
-Install all three skills with the skills CLI:
+Install all four skills with the skills CLI:
 
 ```bash
 npx skills add <owner>/bullet
@@ -19,6 +19,7 @@ npx skills add <owner>/bullet
 Install an individual standalone skill:
 
 ```bash
+npx skills add <owner>/bullet@bullet-setup
 npx skills add <owner>/bullet@bullet-audit
 npx skills add <owner>/bullet@bullet-resolve
 npx skills add <owner>/bullet@bullet-report
@@ -26,7 +27,7 @@ npx skills add <owner>/bullet@bullet-report
 
 Replace `<owner>` with the GitHub user or organization hosting the repository.
 
-To install manually without `npx`, clone this repository and copy `skills/bullet-audit`, `skills/bullet-resolve`, and `skills/bullet-report` into your project `.agents/skills/` directory or your agent's global skills directory. Each skill bundles the schema, references, scripts, and assets it needs (Semgrep rules for `bullet-audit` and `bullet-resolve`, and `bullet-logo.svg` for `bullet-report`), so copying a single subdirectory works without the rest of the repository.
+To install manually without `npx`, clone this repository and copy `skills/bullet-setup`, `skills/bullet-audit`, `skills/bullet-resolve`, and `skills/bullet-report` into your project `.agents/skills/` directory or your agent's global skills directory. Each skill bundles the schema, references, scripts, and assets it needs (MobSF compose file for `bullet-setup`, Semgrep rules for `bullet-audit` and `bullet-resolve`, and `bullet-logo.svg` for `bullet-report`), so copying a single subdirectory works without the rest of the repository.
 
 ## Agent Compatibility
 
@@ -63,6 +64,16 @@ flowchart LR
 Normalized findings map across all eight OWASP MASVS v2.1.0 categories, using MASWE v1.0.0 weakness IDs and MASTG v2.0.0 test identifiers. Dismissed false positives remain recorded in `.bullet/bullet-findings.json` with a rationale, appear as suppressed results in SARIF 2.1.0, and list in Appendix A of the report.
 
 ## Skills
+
+### `bullet-setup`
+
+Checks your machine, suggests **Kiri** (`brew install --cask kiri`) on macOS when Docker is missing, previews install commands with `--dry-run`, installs approved tools with `--apply`, and starts MobSF locally on `127.0.0.1:8000` with a generated `chmod 600` `.env` file.
+
+| Script | Purpose |
+| --- | --- |
+| `scripts/setup_env.py` | Runs `check`, `install` (`--dry-run` default or `--apply`), `mobsf-up`, `mobsf-down`, and `verify` across `kiri`, `docker`, MobSF, static/binary CLIs, and PDF renderers. |
+
+References: [SKILL.md](skills/bullet-setup/SKILL.md) and [tool-matrix.md](skills/bullet-setup/references/tool-matrix.md).
 
 ### `bullet-audit`
 
@@ -201,6 +212,11 @@ docs/
     plans/2026-12-29-bullet-implementation-plan.md
     specs/2026-12-29-bullet-design.md
 skills/
+  bullet-setup/
+    SKILL.md
+    assets/docker-compose.mobsf.yml
+    references/tool-matrix.md
+    scripts/setup_env.py
   bullet-audit/
     SKILL.md
     assets/bullet-findings.schema.json
@@ -224,7 +240,7 @@ tests/
   skill_evals/
     README.md
     {audit,resolve,report}-pressure-scenarios.md
-  test_{binary_inspect,dynamic_probe,generate_report,mobsf_client,normalize_findings,preflight,schema_sync,semgrep_rules,skill_lint,verify_fix}.py
+  test_{binary_inspect,dynamic_probe,generate_report,mobsf_client,normalize_findings,preflight,schema_sync,semgrep_rules,setup_env,skill_lint,verify_fix}.py
 ```
 
 ## Development and Verification

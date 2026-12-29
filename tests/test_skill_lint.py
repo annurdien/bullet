@@ -17,7 +17,7 @@ import xml.etree.ElementTree as ET
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 SKILLS_DIR = REPO_ROOT / "skills"
-SKILLS = ("bullet-audit", "bullet-resolve", "bullet-report")
+SKILLS = ("bullet-setup", "bullet-audit", "bullet-resolve", "bullet-report")
 SEMGREP_SKILLS = ("bullet-audit", "bullet-resolve")
 SEMGREP_FILES = ("android.yaml", "ios.yaml", "flutter.yaml")
 SCAN_SUFFIXES = frozenset({".md", ".py", ".json", ".yaml", ".yml", ".svg"})
@@ -322,8 +322,8 @@ class TestSkillLint(unittest.TestCase):
         scripts = sorted(SKILLS_DIR.glob("*/scripts/*.py"))
         self.assertEqual(
             len(scripts),
-            7,
-            f"Expected 7 skill scripts, found {len(scripts)}: {[str(p) for p in scripts]}",
+            8,
+            f"Expected 8 skill scripts, found {len(scripts)}: {[str(p) for p in scripts]}",
         )
         match_node_type = getattr(ast, "Match", None)
         python_bin = _python3_cmd()
@@ -395,11 +395,15 @@ class TestSkillLint(unittest.TestCase):
                 iso_dir = Path(tmp) / skill
                 shutil.copytree(src_dir, iso_dir)
 
-                # Verify bundled JSON schema loads cleanly.
-                schema_path = iso_dir / "assets" / "bullet-findings.schema.json"
-                self.assertTrue(schema_path.is_file(), f"{skill}: missing bundled schema")
-                schema_data = json.loads(schema_path.read_text(encoding="utf-8"))
-                self.assertIsInstance(schema_data, dict, f"{skill}: schema is not a JSON object")
+                # Verify bundled assets per skill.
+                if skill in ("bullet-audit", "bullet-resolve", "bullet-report"):
+                    schema_path = iso_dir / "assets" / "bullet-findings.schema.json"
+                    self.assertTrue(schema_path.is_file(), f"{skill}: missing bundled schema")
+                    schema_data = json.loads(schema_path.read_text(encoding="utf-8"))
+                    self.assertIsInstance(schema_data, dict, f"{skill}: schema is not a JSON object")
+                if skill == "bullet-setup":
+                    compose_path = iso_dir / "assets" / "docker-compose.mobsf.yml"
+                    self.assertTrue(compose_path.is_file(), "bullet-setup: missing docker-compose.mobsf.yml")
 
                 # Verify skill-specific bundled assets.
                 if skill in SEMGREP_SKILLS:
@@ -483,8 +487,8 @@ class TestSkillLint(unittest.TestCase):
         skill_mds = sorted(SKILLS_DIR.glob("*/SKILL.md"))
         ref_mds = sorted(SKILLS_DIR.glob("*/references/*.md"))
         readme_path = REPO_ROOT / "README.md"
-        self.assertEqual(len(skill_mds), 3, f"Expected 3 SKILL.md files, found {len(skill_mds)}")
-        self.assertEqual(len(ref_mds), 12, f"Expected 12 reference docs, found {len(ref_mds)}")
+        self.assertEqual(len(skill_mds), 4, f"Expected 4 SKILL.md files, found {len(skill_mds)}")
+        self.assertEqual(len(ref_mds), 13, f"Expected 13 reference docs, found {len(ref_mds)}")
         self.assertTrue(readme_path.is_file(), f"Missing {readme_path}")
 
         targets = skill_mds + ref_mds + [readme_path]
