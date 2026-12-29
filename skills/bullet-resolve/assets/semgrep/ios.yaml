@@ -138,30 +138,53 @@ rules:
       fixability: tier-2-guided
     patterns:
       - pattern: $HANDLER(.useCredential, URLCredential(trust: $TRUST))
-      - pattern-not-inside: |
-          if SecTrustEvaluateWithError($TRUST, ...) {
-            ...
-          }
-      - pattern-not-inside: |
-          if ..., SecTrustEvaluateWithError($TRUST, ...) {
-            ...
-          }
-      - pattern-not-inside: |
-          guard SecTrustEvaluateWithError($TRUST, ...) else {
-            ...
-          }
-          ...
-      - pattern-not-inside: |
-          guard ..., SecTrustEvaluateWithError($TRUST, ...) else {
-            ...
-          }
-          ...
-      - pattern-not-inside: |
-          let $OK = SecTrustEvaluateWithError($TRUST, ...)
-          ...
-          if $OK {
-            ...
-          }
+      - pattern-either:
+          # Branch 1: always flag trust bypasses inside a guard failure branch.
+          - pattern-inside: |
+              guard SecTrustEvaluateWithError($TRUST, ...) else {
+                ...
+              }
+          - pattern-inside: |
+              guard ..., SecTrustEvaluateWithError($TRUST, ...) else {
+                ...
+              }
+          # Branch 2: flag calls after `let $OK = SecTrustEvaluateWithError(...)`
+          # unless strictly inside the matching `if $OK { ... }` true branch.
+          - patterns:
+              - pattern-inside: |
+                  let $OK = SecTrustEvaluateWithError($TRUST, ...)
+                  ...
+              - pattern-not-inside: |
+                  if $OK {
+                    ...
+                  }
+          # Branch 3: flag unguarded calls outside safe `if`, post-`guard`,
+          # and `let $OK ... if $OK { ... }` paths.
+          - patterns:
+              - pattern-not-inside: |
+                  if SecTrustEvaluateWithError($TRUST, ...) {
+                    ...
+                  }
+              - pattern-not-inside: |
+                  if ..., SecTrustEvaluateWithError($TRUST, ...) {
+                    ...
+                  }
+              - pattern-not-inside: |
+                  guard SecTrustEvaluateWithError($TRUST, ...) else {
+                    ...
+                  }
+                  ...
+              - pattern-not-inside: |
+                  guard ..., SecTrustEvaluateWithError($TRUST, ...) else {
+                    ...
+                  }
+                  ...
+              - pattern-not-inside: |
+                  let $OK = SecTrustEvaluateWithError($TRUST, ...)
+                  ...
+                  if $OK {
+                    ...
+                  }
 
   - id: bullet-ios-lacontext-boolean-auth-gate
     severity: WARNING

@@ -333,6 +333,20 @@ class TestSemgrepRules(unittest.TestCase):
         tls_block = ios_blocks["bullet-ios-urlsession-trust-bypass"]
         self.assertIn("guard SecTrustEvaluateWithError($TRUST, ...) else", tls_block)
         self.assertIn("guard ..., SecTrustEvaluateWithError($TRUST, ...) else", tls_block)
+        # Ensure guard else failure branches are explicitly flagged (not suppressed)
+        self.assertRegex(
+            tls_block,
+            r"- pattern-inside: \|\n\s+guard SecTrustEvaluateWithError\(\$TRUST, \.\.\.\) else \{",
+        )
+        self.assertRegex(
+            tls_block,
+            r"- pattern-inside: \|\n\s+guard \.\.\., SecTrustEvaluateWithError\(\$TRUST, \.\.\.\) else \{",
+        )
+        # Ensure let $OK outside `if $OK { ... }` is explicitly flagged
+        self.assertRegex(
+            tls_block,
+            r"- patterns:\n\s+- pattern-inside: \|\n\s+let \$OK = SecTrustEvaluateWithError\(\$TRUST, \.\.\.\)\n\s+\.\.\.\n\s+- pattern-not-inside: \|\n\s+if \$OK \{",
+        )
 
     def test_review_regressions_android_biometric_and_pending_intent(self) -> None:
         android_blocks = self._extract_rule_blocks("android.yaml")
