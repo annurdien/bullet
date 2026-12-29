@@ -1,8 +1,8 @@
-# Bullet — Mobile Security Auto-Audit & Auto-Resolve Skills Design Specification
+# Bullet: Mobile Security Auto-Audit, Resolve, and Report Skills Design Specification
 
 **Date:** 2026-12-29  
 **Project:** Bullet (`/Users/mac/dev/bullet`)  
-**Status:** Draft — Awaiting Design Approval
+**Status:** Draft (Awaiting Design Approval)
 
 ---
 
@@ -34,10 +34,11 @@
 - **Canonical machine-readable handoff:** Strict JSON Schema (`bullet-findings.schema.json`), SARIF 2.1.0 export, and executive Markdown report (`bullet-report.md`).
 - **Closed-loop verified remediation:** No finding transitions to `verified_fixed` without passing both the platform build/test gate and a targeted security rescan with zero new regressions.
 - **Consultancy-grade PDF reporting with zero-dependency fallback:** Generate executive, full technical, and OWASP MASVS compliance PDFs via a hardened HTML/CSS+SVG print pipeline (auto-detecting WeasyPrint, headless Chrome/Chromium/Edge/Brave including macOS app bundles, or wkhtmltopdf) backed by a built-in pure-Python stdlib PDF 1.4 fallback so PDF generation succeeds even on minimal Python-only systems.
+- **Antislop copywriting & dual-audience communication:** Every report, narrative, and skill output enforces strict anti-AI-slop writing hygiene (no em dashes, no hollow buzzwords or temporal cliches, no fabricated statistics or claims, no emoji headings, active ownership) paired with two distinct audience voices: crisp, board-ready **corporate language** for executives and plain-spoken, easy-to-understand **technical English** for engineers.
 - **Professional GitHub packaging:** Custom SVG logo ("Bullet" wordmark with a bullet piercing through it), comprehensive `README.md`, `docker-compose.mobsf.yml`, MIT `LICENSE`, and full offline + TDD test suite.
 
 ### Non-Goals
-- Not a hosted SaaS, desktop GUI, or PyPI/npm library—it is a self-contained GitHub Agent Skills repository.
+- Not a hosted SaaS, desktop GUI, or PyPI/npm library. It is a self-contained GitHub Agent Skills repository.
 - Not an offensive exploitation or red-team toolkit: no exploit payloads, no copy-paste Frida auth/SSL-pinning/root-detection bypass scripts, no binary repacking/patching of third-party APKs/IPAs, and no unauthorized live attacks against remote backends or cloud buckets.
 - Not a full backend/API server penetration testing suite (client-discovered backend endpoints and BaaS config files such as `firestore.rules` are audited defensively).
 
@@ -47,6 +48,7 @@
 - **Silent degradation:** Silently skipping MobSF, dynamic analysis, or unavailable toolchains without explicitly recording coverage gaps and verification limits.
 - **Destructive auto-fixes:** Auto-committing without consent, breaking iOS background Keychain tasks, triggering `flutter_secure_storage` data wipes, rolling out unverified SSL pins, or claiming a fix succeeded when native build verification could not run.
 - **Credential persistence:** Writing unredacted live secrets into `.bullet/bullet-findings.json`, `.bullet/bullet-findings.sarif`, or `.bullet/bullet-report.md`, or leaving unredacted raw scanner dumps behind by default.
+- **AI-slop prose or mismatched audience tone:** Shipping reports filled with generic AI phrasing ("in today's rapidly evolving threat landscape", "robust", "seamless", em-dash clusters, padded summaries) or handing raw code jargon to executives / vague corporate fluff to engineers.
 
 ---
 
@@ -61,7 +63,8 @@
 - **Localhost-only MobSF Docker:** `docker-compose.mobsf.yml` binds strictly to `127.0.0.1:8000:8000` and requires `MOBSF_API_KEY` from environment / `.env` (no hardcoded key).
 - **Read-only target hygiene during audit:** `bullet-audit` writes artifacts exclusively inside `<target>/.bullet/` and never modifies the target repository's tracked files or `.gitignore`. `preflight.py` inspects `.gitignore` and warns prominently with the exact line to add if `.bullet/` is not ignored.
 - **Ephemeral raw artifacts & mandatory secret redaction:** `.bullet/raw/` (raw scanner dumps, logs, MobSF JSON) and `.bullet/work/` (decompiled sources) are **automatically deleted** at the end of `normalize_findings.py --phase finalize` unless `--keep-raw` is passed. All persisted outputs redact secret values to `prefix...suffix (sha256:<first12>)`.
-- **Hardened PDF rendering:** Generated HTML strictly escapes all dynamic finding strings, re-applies secret redaction before rendering, enforces a strict CSP (`default-src 'none'; style-src 'unsafe-inline'; img-src data:;`), and invokes headless browsers without external network/script execution—preventing XSS/SSRF from malicious strings embedded inside audited APKs/IPAs.
+- **Hardened PDF rendering:** Generated HTML strictly escapes all dynamic finding strings, re-applies secret redaction before rendering, enforces a strict CSP (`default-src 'none'; style-src 'unsafe-inline'; img-src data:;`), and invokes headless browsers without external network/script execution, preventing XSS/SSRF from malicious strings embedded inside audited APKs/IPAs.
+- **Antislop copy & print visual discipline:** All generated narratives, Markdown reports, PDF templates, and repository documentation prohibit em dashes, AI buzzwords, emoji headings, fabricated metrics, and decorative clutter. PDF layouts enforce WCAG AA contrast, purposeful color hierarchy (max 2-3 core colors + 1 accent), and real measured numbers only. A deterministic antislop copy linter inside `generate_report.py` (and `tests/test_skill_lint.py`) verifies compliance.
 
 ---
 
@@ -70,7 +73,7 @@
 | Approach | Description | Trade-offs | Decision |
 | :--- | :--- | :--- | :--- |
 | **A. Pure Markdown Skills** | 2 prompt-only `SKILL.md` files + Markdown checklists, no scripts. | Minimal code, but high LLM variance, MobSF API hallucinations, raw JSON context overflow, and fragile Audit→Resolve handoff. | Rejected |
-| **B. Three Core Skills (Audit, Resolve, Report) + Deterministic Python Stdlib Scripts + Progressive References** | Paired `bullet-audit`, `bullet-resolve` & `bullet-report` skills with Python 3 stdlib helpers, bundled Semgrep rules, JSON Schema/SARIF contract, hardened PDF generator, and on-demand platform docs. | Minimal permanent context load (only 3 skill descriptions—one per distinct lifecycle stage), deterministic parsing & verification, zero external Python deps, clean standalone installability. Slightly more upfront engineering & testing. | **Selected** |
+| **B. Three Core Skills (Audit, Resolve, Report) + Deterministic Python Stdlib Scripts + Progressive References** | Paired `bullet-audit`, `bullet-resolve` & `bullet-report` skills with Python 3 stdlib helpers, bundled Semgrep rules, JSON Schema/SARIF contract, hardened PDF generator, and on-demand platform docs. | Minimal permanent context load (only 3 skill descriptions, one per distinct lifecycle stage), deterministic parsing & verification, zero external Python deps, clean standalone installability. Slightly more upfront engineering & testing. | **Selected** |
 | **C. Split Multi-Skill Suite (5–6 Skills)** | Separate top-level skills for Android, iOS, Flutter, Dynamic, and Resolve. | Bloats permanent context across turns, duplicates MobSF/normalization logic, and fragments cross-platform Flutter/RN audits. | Rejected |
 
 ---
@@ -133,7 +136,8 @@ bullet/
 │       ├── scripts/
 │       │   └── generate_report.py               # Hardened HTML+SVG → PDF (WeasyPrint/Chromium/wkhtmltopdf) + stdlib PDF 1.4 fallback
 │       └── references/
-│           └── report-structure.md              # Report profiles (full/executive/compliance), branding, risk scoring & engine notes
+│           ├── report-structure.md              # Report profiles (full/executive/compliance), branding, risk scoring & engine notes
+│           └── writing-voice.md                 # Antislop copywriting rules + Corporate Executive & Plain-Spoken Engineer guides
 └── tests/
     ├── fixtures/                                # Synthetic APK/IPA zips, manifests, plists, HARs, MobSF payloads
     ├── test_preflight.py
@@ -162,7 +166,7 @@ bullet/
      - *Local CLI enrichment / fallback:*
        - Binary artifacts (`.apk`, `.aab`, `.xapk`, `.apks`, `.ipa`): `python3 scripts/binary_inspect.py --file <artifact> --out <target>/.bullet/raw/binary-findings.json --work <target>/.bullet/work`. Handles AAB→APK via `bundletool` (or degraded zip inspection), APK manifest/`network_security_config.xml`/exported components/ELF hardening (`lief` → `rabin2` → `readelf`), IPA `Info.plist`/ATS/`PrivacyInfo.xcprivacy`/entitlements (`codesign` or embedded `.mobileprovision` XML)/Mach-O hardening (`lief` → `otool` → `rabin2`), and Flutter/RN/Capacitor detection.
        - Source / decompiled code: Run `semgrep` with bundled `assets/semgrep/` rules (plus `mobsfscan` if installed), secret scanning (`gitleaks` or `trufflehog --no-verification`), and SCA (`trivy` / `osv-scanner` / `dart_audit`).
-  4. **Defensive Dynamic Analysis (MASTG v2.0.0 — when requested or runtime environment/HAR available):**
+  4. **Defensive Dynamic Analysis (MASTG v2.0.0, when requested or runtime environment/HAR available):**
      - Require explicit user confirmation of app ownership/authorization and test-account usage, then pass `--authorized`.
      - *Primary (Android):* `python3 scripts/dynamic_probe.py --mode mobsf --authorized ...` (drives MobSF Dynamic Analyzer: checks connected emulator via `/api/v1/dynamic/get_apps`, starts analysis, runs `/api/v1/android/tls_tests` & activity checks, stops analysis, distills `/api/v1/dynamic/report_json`).
      - *Local Fallbacks:*
@@ -174,6 +178,7 @@ bullet/
      - Agent Triage: Inspect **every Critical, High, and actionable Tier 1 / Tier 2 Medium & Low candidate** against actual source/decompiled code, manifest/plist, and build flavor. Verify reachability, review business logic & auth flows scanners miss (adding agent-verified findings if discovered), and classify each candidate as `confirmed`, `needs_manual_check`, or `false_positive` with explicit `rationale` in a triage overlay JSON.
   6. **Final Normalization, Cleanup & Reporting:**
      - Pass 2: Run `python3 scripts/normalize_findings.py --phase finalize --draft ... --triage ...` to validate against `assets/bullet-findings.schema.json`, generate `.bullet/bullet-findings.json`, `.bullet/bullet-findings.sarif` (with SARIF 2.1.0 `suppressions` for false positives), and `.bullet/bullet-report.md` (executive summary, explicit Coverage & Gaps matrix, severity-grouped findings, and collapsed "Dismissed / False Positives" appendix).
+     - All prose in `.bullet/bullet-report.md` summaries and triage rationales follows the antislop and plain-spoken engineering writing standard (no em dashes, buzzwords, or filler; concrete facts and clear next actions).
      - Automatically remove `.bullet/raw/`, `.bullet/work/`, and `.bullet/bullet-findings.draft.json` unless `--keep-raw` is passed.
 
 ### 5.2 Skill 2: `bullet-resolve`
@@ -188,9 +193,10 @@ bullet/
 - **Git Hygiene & 3-Tier Safety Gate:**
   - **Working tree only (never auto-commit):** `bullet-resolve` edits files in the working tree and leaves branching/committing to the developer unless the user explicitly asks for commits.
   - **Dirty working tree guard:** Before applying Tier 1 fixes, inspect `git status`. If unrelated dirty changes exist (or the directory is not a git repo), downgrade Tier 1 to confirm-before-edit.
-  - **Tier 1 (`tier-1-auto` — Safe Deterministic Fixes):** Manifest/plist/config/build hardening (`android:debuggable="false"`, `allowBackup="false"`, `data_extraction_rules.xml`, `network_security_config.xml`, `PendingIntent.FLAG_IMMUTABLE`, `WebView` file-access disablement, removing broad iOS ATS `NSAllowsArbitraryLoads`, removing `badCertificateCallback => true`, adding `--obfuscate --split-debug-info` to Flutter release scripts, safe patch-level dependency bumps). Applied cleanly on a clean tree, then verified immediately.
-  - **Tier 2 (`tier-2-guided` — Review-Required Code Refactors):** Storage migrations (`SharedPreferences` → DataStore + Tink; `flutter_secure_storage` v10+ migration using `migrateWithBackup: true` and guarding `resetOnError`), `BiometricPrompt` + `CryptoObject`, iOS Keychain `kSecAttrAccessible` tightening (checking background execution requirements first), securing exported components/deep links, stripping sensitive logs, adding `PrivacyInfo.xcprivacy` entries. **Must present concise risk & migration notes and wait for explicit user confirmation BEFORE editing files**, then apply with unit/migration tests and verify.
-  - **Tier 3 (`tier-3-human` — Human Escalation Only):** Rotating/revoking leaked live credentials + git history scrubbing, migrating secrets to a backend proxy, SSL pinning rollout/rotation strategy, Play Integrity / App Attest backend verification, major breaking SDK upgrades, and server-side authorization flaws. Never auto-patched; generates tailored guidance from `references/escalation-playbooks.md` and marks status `escalated`.
+  - **Tier 1 (`tier-1-auto`: Safe Deterministic Fixes):** Manifest/plist/config/build hardening (`android:debuggable="false"`, `allowBackup="false"`, `data_extraction_rules.xml`, `network_security_config.xml`, `PendingIntent.FLAG_IMMUTABLE`, `WebView` file-access disablement, removing broad iOS ATS `NSAllowsArbitraryLoads`, removing `badCertificateCallback => true`, adding `--obfuscate --split-debug-info` to Flutter release scripts, safe patch-level dependency bumps). Applied cleanly on a clean tree, then verified immediately.
+  - **Tier 2 (`tier-2-guided`: Review-Required Code Refactors):** Storage migrations (`SharedPreferences` → DataStore + Tink; `flutter_secure_storage` v10+ migration using `migrateWithBackup: true` and guarding `resetOnError`), `BiometricPrompt` + `CryptoObject`, iOS Keychain `kSecAttrAccessible` tightening (checking background execution requirements first), securing exported components/deep links, stripping sensitive logs, adding `PrivacyInfo.xcprivacy` entries. **Must present concise risk & migration notes and wait for explicit user confirmation BEFORE editing files**, then apply with unit/migration tests and verify.
+  - **Tier 3 (`tier-3-human`: Human Escalation Only):** Rotating/revoking leaked live credentials + git history scrubbing, migrating secrets to a backend proxy, SSL pinning rollout/rotation strategy, Play Integrity / App Attest backend verification, major breaking SDK upgrades, and server-side authorization flaws. Never auto-patched; generates tailored guidance from `references/escalation-playbooks.md` and marks status `escalated`.
+  - Tier 2 migration notes and Tier 3 escalation briefs follow the same antislop and plain-spoken engineering standard (concise risk, exact blast radius, concrete verification steps).
 - **Mandatory Closed-Loop Verification (`scripts/verify_fix.py`):**
   - Before editing, snapshots target files so regressions can be cleanly auto-reverted.
   - Runs two gates after each fix (or logical batch):
@@ -222,7 +228,13 @@ bullet/
   1. `weasyprint` (native CSS Paged Media `@page` running headers/footers & page counters).
   2. Headless Chromium-family browser (auto-checks `PATH` for `google-chrome`, `chromium`, `chromium-browser`, `msedge`, `brave-browser` **and** macOS `/Applications/*.app/Contents/MacOS/*` bundles) with `--headless --disable-gpu --no-pdf-header-footer --print-to-pdf=...` and strict no-network/no-script CSP HTML.
   3. `wkhtmltopdf` (`--disable-javascript --disable-external-links --disable-local-file-access`).
-  4. Built-in **pure-Python stdlib PDF 1.4 writer** (multi-page vector layout with banner, color-coded severity badges, summary & MASVS tables, wrapped Helvetica/Courier finding cards, and page footers)—guaranteeing a valid `%PDF-1.4` output with zero external dependencies while reporting `engine_used`, `page_count`, and `bytes`.
+  4. Built-in **pure-Python stdlib PDF 1.4 writer** (multi-page vector layout with banner, color-coded severity badges, summary & MASVS tables, wrapped Helvetica/Courier finding cards, and page footers), guaranteeing a valid `%PDF-1.4` output with zero external dependencies while reporting `engine_used`, `page_count`, and `bytes`.
+- **Narrative Authoring & Dual-Audience Voice:**
+  - **Optional Narrative Overlay (`--narrative <file.json>`):** Before rendering, `bullet-report/SKILL.md` guides the agent to author tailored, evidence-backed copy via a **Draft -> Antislop Audit -> Final** loop (following `references/writing-voice.md`), supplying:
+    - `executive_summary` and `key_decisions`: written in **Corporate Executive Voice** (calm, objective, board-ready language focused on business risk, customer/regulatory impact, release readiness, clear ownership, and prioritized remediation timelines, with zero fear-mongering and zero raw code jargon).
+    - `finding_notes` (keyed by finding `id`): written in **Plain-Spoken Engineering Voice** using a tight 4-part structure (`what_is_wrong`, `how_it_fails`, `how_to_fix`, `how_to_verify`) that explains unfamiliar security concepts in one clear clause without academic bloat or patronizing filler.
+  - When `--narrative` is omitted, `generate_report.py` falls back to deterministic antislop templates derived strictly from measured `bullet-findings.json` data (zero fabricated claims).
+  - **Built-in Antislop Copy Linter (`--antislop-check` / `--strict-copy`):** Deterministically scans all narrative text before rendering for em dashes (`—` and spaced `--`), banned AI buzzwords (`delve`, `seamless`, `robust`, `holistic`, `cutting-edge`, `next-generation`, `revolutionary`, `game-changer`, `testament`, `tapestry`, `rapidly evolving`, `threat landscape`, `peace of mind`, `at its core`, `let's dive in`, `in conclusion`), decorative emoji headings, chatbot openers/closers, and unreplaced placeholders (`TBD`, `Lorem ipsum`, `[INSERT ...]`).
 - **Verification Gate:** Confirms the generated PDF exists, starts with `%PDF-`, has `page_count >= 1`, and reports the renderer used (if the `stdlib` fallback ran, notes how installing Chrome/Chromium or WeasyPrint unlocks full HTML/SVG print styling).
 
 ### 5.4 Canonical Finding Schema (`bullet-findings.schema.json`)
@@ -254,10 +266,10 @@ bullet/
 ### 5.6 Verification & Testing Strategy
 
 - **Offline Automated Test Suite (`python3 -m unittest discover -s tests`):** Zero network calls or API keys required:
-  - Unit tests for all 7 Python scripts against synthetic fixtures (`tests/fixtures/`), including a local mock HTTP server testing MobSF v3/v4 REST endpoints & report distillation and `test_generate_report.py` (testing HTML escaping/XSS safety, CSP header, secret redaction, SVG chart generation, all 3 profiles, built-in stdlib PDF `%PDF-1.4` structural validity, and live headless Chrome/WeasyPrint PDF output when available).
+  - Unit tests for all 7 Python scripts against synthetic fixtures (`tests/fixtures/`), including a local mock HTTP server testing MobSF v3/v4 REST endpoints & report distillation and `test_generate_report.py` (testing HTML escaping/XSS safety, CSP header, secret redaction, SVG chart generation, all 3 profiles, `--narrative` dual-voice rendering, built-in antislop copy linter with `--strict-copy`, built-in stdlib PDF `%PDF-1.4` structural validity, and live headless Chrome/WeasyPrint PDF output when available).
   - `test_schema_sync.py`: guarantees `bullet-findings.schema.json` is byte-for-byte identical across all 3 skills (`bullet-audit`, `bullet-resolve`, `bullet-report`), `semgrep/*.yaml` is identical across `bullet-audit` and `bullet-resolve`, and `bullet-logo.svg` is identical between root `assets/` and `skills/bullet-report/assets/`.
   - `test_semgrep_rules.py`: validates Semgrep rule syntax and test cases automatically when `semgrep` is installed (clean skip otherwise).
-  - `test_skill_lint.py`: validates `agentskills.io` YAML frontmatter, `name` format, trigger-only `description` length/prefix, zero broken relative links, zero `../../` references, explicit interpreter script invocations, and token budgets.
+  - `test_skill_lint.py`: validates `agentskills.io` YAML frontmatter, `name` format, trigger-only `description` length/prefix, zero broken relative links, zero `../../` references, explicit interpreter script invocations, token budgets, and antislop copy compliance across `README.md`, `SKILL.md`, and `references/*.md` (no em dashes, no banned buzzwords, no decorative emoji headings).
 - **TDD Skill Compliance Testing (`tests/skill_evals/`):** Structured pressure scenarios and mini vulnerable fixtures executed via subagents following the `writing-skills` RED-GREEN-REFACTOR cycle before finalizing `SKILL.md` files (with a guide so contributors can re-run scenarios in any agent harness).
 
 ---
@@ -272,6 +284,7 @@ bullet/
 - Engine policy: MobSF primary & strongly encouraged, with lightweight local CLI fallback.
 - Architecture: Approach B (3 paired core skills: `bullet-audit`, `bullet-resolve`, and `bullet-report` + deterministic Python scripts + progressive references).
 - Professional PDF report generator skill (`bullet-report`).
+- Antislop copywriting standard with dual-audience communication (corporate language for executives, clear easy-to-understand technical speaking for engineers).
 
 ### Engineering Calls Settled in This Spec (for User Review)
 1. **Logo format:** Custom vector SVG (`assets/bullet-logo.svg`) designed to look crisp on both GitHub light and dark themes.
@@ -284,6 +297,7 @@ bullet/
 8. **React Native & Capacitor v1 scope:** Detection + full native Android/iOS audit + light bundle/config advisory; deep custom Semgrep & remediation focused on Android, iOS, and Flutter.
 9. **Testing split:** Pure offline `unittest` suite for scripts, sync, Semgrep, and skill linting + subagent-driven TDD pressure scenarios documented in `tests/skill_evals/`.
 10. **Multi-engine hardened PDF pipeline + stdlib PDF 1.4 fallback:** Primary HTML/CSS+SVG print renderer (`weasyprint` → headless Chrome/Chromium/Edge/Brave including macOS app bundles → `wkhtmltopdf`) locked down with strict HTML escaping + `default-src 'none'` CSP, backed by a zero-dependency pure-Python PDF 1.4 fallback so PDF generation works on every machine.
+11. **Embedded antislop + dual-voice system (instead of a 4th standalone skill):** Build antislop copywriting and corporate/engineering voice guides directly into `bullet-report` (`references/writing-voice.md` + `--narrative` loop + automated antislop linter in `generate_report.py`) and apply the plain-spoken engineering standard in `bullet-audit` and `bullet-resolve`, ensuring the writing discipline always runs automatically without extra skill context load.
 
 ### Left to the Builder (Implementation Plan)
 - Exact CLI flag names/help strings beyond the subcommands defined above.
