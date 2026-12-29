@@ -1,0 +1,1948 @@
+#!/usr/bin/env python3
+"""Lightweight local inspector for APK, AAB, XAPK, APKS, and IPA binaries."""
+
+from __future__ import annotations
+
+import argparse
+import json
+from pathlib import Path, PurePosixPath
+import plistlib
+import re
+import shutil
+import subprocess
+import sys
+from typing import Any, Optional, Sequence
+import xml.etree.ElementTree as ET
+from xml.parsers import expat
+import zipfile
+
+ANDROID_NS = "{http://schemas.android.com/apk/res/android}"
+HERMES_MAGIC = b"\xc6\x1f\xbc\x03\xc1\x03\x19\x1f"
+
+PLATFORM_ORDER = ("android", "ios", "flutter", "react-native", "capacitor")
+LOOPBACK_HOSTS = frozenset({"localhost", "127.0.0.1", "::1"})
+
+MAX_ARCHIVE_ENTRIES = 20_000
+MAX_TEXT_ENTRY_BYTES = 4 * 1024 * 1024
+MAX_PLIST_BYTES = 2 * 1024 * 1024
+MAX_NATIVE_EXTRACT_BYTES = 64 * 1024 * 1024
+MAX_NESTED_APK_BYTES = 256 * 1024 * 1024
+MAX_TOTAL_READ_BYTES = 256 * 1024 * 1024
+MAX_NATIVE_BINARIES_PER_ARTIFACT = 5
+MAX_BINARY_HEADER_BYTES = 64
+MAX_SUBPROCESS_TIMEOUT = 30
+MAX_EVIDENCE_CHARS = 400
+MAX_DESCRIPTION_CHARS = 500
+MAX_URL_SCHEMES_SHOWN = 12
+
+_DRIVE_PREFIX_RE = re.compile(r"^[A-Za-z]:")
+_ENTITY_DECL_RE = re.compile(rb"<!\s*ENTITY\b", re.IGNORECASE)
+_ENTITY_DECL_STR_RE = re.compile(r"<!\s*ENTITY\b", re.IGNORECASE)
+_XML_REF_RE = re.compile(r"^@xml/([A-Za-z0-9_.-]+)$")
+_S_IFLNK = 0o120000
+_S_IFMT = 0o170000
+_READ_CHUNK_BYTES = 65_536
+
+OPTIONAL_ANDROID_TOOLS = ("bundletool", "apktool", "jadx", "apkid", "apksigner", "rabin2", "readelf")
+OPTIONAL_IOS_TOOLS = ("otool", "codesign", "plutil", "rabin2")
+
+
+class _ArchiveSafetyError(ValueError):
+    """Raised when a ZIP member violates traversal, symlink, or size safety checks."""
+
+
+class _ReadBudget:
+    """Tracks cumulative uncompressed bytes read across an archive inspection."""
+
+    def __init__(self, max_total_bytes: int = MAX_TOTAL_READ_BYTES) -> None:
+        self.max_total_bytes = max_total_bytes
+        self.used = 0
+
+    @property
+    def remaining(self) -> int:
+        return max(0, self.max_total_bytes - self.used)
+
+    def consume(self, count: int) -> None:
+        self.used += count
+        if self.used > self.max_total_bytes:
+            raise _ArchiveSafetyError(
+                f"Archive read budget exceeded ({self.max_total_bytes} bytes)."
+            )
+
+
+def _truncate(text: str, limit: int) -> str:
+    cleaned = " ".join(str(text).split())
+    if len(cleaned) <= limit:
+        return cleaned
+    return cleaned[: max(0, limit - 3)] + "..."
+
+
+def _make_finding(
+    *,
+    rule_id: str,
+    title: str,
+    severity: str,
+    confidence: str,
+    platform: str,
+    layer: str,
+    description: str,
+    evidence: str,
+    file_path: Optional[str] = None,
+    symbol: Optional[str] = None,
+    component: Optional[str] = None,
+    artifact: Optional[str] = None,
+) -> dict[str, Any]:
+    return {
+        "rule_id": rule_id,
+        "title": _truncate(title, 200),
+        "severity": severity,
+        "confidence": confidence if confidence in ("high", "medium", "low") else "medium",
+        "platform": platform,
+        "layer": layer,
+        "description": _truncate(description, MAX_DESCRIPTION_CHARS),
+        "evidence": _truncate(evidence, MAX_EVIDENCE_CHARS),
+        "location": {
+            "file": file_path,
+            "symbol": symbol,
+            "component": component,
+            "artifact": artifact,
+        },
+        "source_tool": "binary_inspect",
+    }
+
+
+def _dedupe_preserve(items: Sequence[str]) -> list[str]:
+    seen: set[str] = set()
+    result: list[str] = []
+    for item in items:
+        if item and item not in seen:
+            seen.add(item)
+            result.append(item)
+    return result
+
+
+def _ordered_platforms(platforms: set[str]) -> list[str]:
+    ordered = [p for p in PLATFORM_ORDER if p in platforms]
+    extras = sorted(p for p in platforms if p not in PLATFORM_ORDER)
+    return ordered + extras
+
+
+def _android_attr(elem: ET.Element, name: str) -> Optional[str]:
+    """Read an Android XML attribute supporting namespaced, prefixed, and plain forms."""
+    for key in (f"{ANDROID_NS}{name}", f"android:{name}", name):
+        if key in elem.attrib:
+            return elem.attrib[key]
+    return None
+
+
+def _is_bool_true(value: Optional[str]) -> bool:
+    return value is not None and value.strip().lower() == "true"
+
+
+def _is_bool_false(value: Optional[str]) -> bool:
+    return value is not None and value.strip().lower() == "false"
+
+
+def _is_launcher_activity(elem: ET.Element) -> bool:
+    """Return True if an activity intent-filter marks it as a launcher entry point."""
+    for intent_filter in elem.findall("intent-filter"):
+        has_main = False
+        has_launcher = False
+        for action in intent_filter.findall("action"):
+            if _android_attr(action, "name") == "android.intent.action.MAIN":
+                has_main = True
+        for category in intent_filter.findall("category"):
+            cat_name = _android_attr(category, "name")
+            if cat_name in (
+                "android.intent.category.LAUNCHER",
+                "android.intent.category.LEANBACK_LAUNCHER",
+            ):
+                has_launcher = True
+        if has_main and has_launcher:
+            return True
+    return False
+
+
+def _parse_min_target_sdk(root: ET.Element) -> Optional[int]:
+    uses_sdk = root.find("uses-sdk")
+    if uses_sdk is None:
+        return None
+    raw = _android_attr(uses_sdk, "targetSdkVersion")
+    if raw is None:
+        return None
+    try:
+        return int(raw.strip())
+    except ValueError:
+        return None
+
+
+def _parse_xml_safely(xml_text: str) -> ET.Element:
+    if _ENTITY_DECL_STR_RE.search(xml_text):
+        raise ValueError("XML contains disallowed ENTITY declarations.")
+    return ET.fromstring(xml_text)
+
+
+def analyze_android_manifest_xml(
+    xml_text: str,
+    source_path: str = "AndroidManifest.xml",
+) -> list[dict[str, Any]]:
+    """Inspect decoded AndroidManifest.xml text for common security misconfigurations."""
+    findings: list[dict[str, Any]] = []
+    if not xml_text or not xml_text.strip():
+        return findings
+
+    try:
+        root = _parse_xml_safely(xml_text)
+    except (ET.ParseError, ValueError) as exc:
+        return [
+            _make_finding(
+                rule_id="android_manifest_parse_error",
+                title="AndroidManifest.xml could not be parsed",
+                severity="info",
+                confidence="low",
+                platform="android",
+                layer="config",
+                description="Manifest XML failed to parse cleanly; review it manually or decode with apktool.",
+                evidence=str(exc),
+                file_path=source_path,
+            )
+        ]
+
+    target_sdk = _parse_min_target_sdk(root)
+    application = root.find("application")
+    if application is None:
+        return findings
+
+    app_permission = (_android_attr(application, "permission") or "").strip()
+
+    if _is_bool_true(_android_attr(application, "debuggable")):
+        findings.append(
+            _make_finding(
+                rule_id="android_manifest_debuggable",
+                title="Android application is debuggable",
+                severity="high",
+                confidence="high",
+                platform="android",
+                layer="config",
+                description=(
+                    "android:debuggable is true. Attackers with local device access can attach a debugger, "
+                    "read app memory, and access private data directories."
+                ),
+                evidence='application android:debuggable="true"',
+                file_path=source_path,
+                component="application",
+            )
+        )
+
+    allow_backup = _android_attr(application, "allowBackup")
+    data_extraction_rules = _android_attr(application, "dataExtractionRules")
+    if _is_bool_true(allow_backup):
+        findings.append(
+            _make_finding(
+                rule_id="android_manifest_allow_backup",
+                title="Android application allows backup",
+                severity="medium",
+                confidence="high",
+                platform="android",
+                layer="config",
+                description=(
+                    "android:allowBackup is true. Sensitive app data can be extracted through device backups "
+                    "unless explicitly excluded."
+                ),
+                evidence='application android:allowBackup="true"',
+                file_path=source_path,
+                component="application",
+            )
+        )
+
+    if not _is_bool_false(allow_backup) and not (data_extraction_rules or "").strip():
+        findings.append(
+            _make_finding(
+                rule_id="android_manifest_missing_data_extraction_rules",
+                title="Missing Android dataExtractionRules with backup enabled",
+                severity="low",
+                confidence="medium",
+                platform="android",
+                layer="config",
+                description=(
+                    "android:allowBackup is not false and android:dataExtractionRules is missing. "
+                    "On Android 12+, define dataExtractionRules to restrict cloud backup and device transfer."
+                ),
+                evidence=f"allowBackup={allow_backup!r}; dataExtractionRules=missing",
+                file_path=source_path,
+                component="application",
+            )
+        )
+
+    if _is_bool_true(_android_attr(application, "usesCleartextTraffic")):
+        findings.append(
+            _make_finding(
+                rule_id="android_manifest_cleartext_traffic",
+                title="Android application allows cleartext HTTP traffic",
+                severity="high",
+                confidence="high",
+                platform="android",
+                layer="config",
+                description=(
+                    "android:usesCleartextTraffic is true. Unencrypted HTTP requests can expose tokens, "
+                    "credentials, and user data to network interception."
+                ),
+                evidence='application android:usesCleartextTraffic="true"',
+                file_path=source_path,
+                component="application",
+            )
+        )
+
+    component_tags = ("activity", "activity-alias", "service", "receiver", "provider")
+    for tag in component_tags:
+        for elem in application.findall(tag):
+            if _is_bool_false(_android_attr(elem, "enabled")):
+                continue
+
+            comp_name = (_android_attr(elem, "name") or f"<{tag}>").strip()
+            exported_raw = _android_attr(elem, "exported")
+            has_intent_filter = elem.find("intent-filter") is not None
+
+            is_exported = False
+            confidence = "high"
+            if _is_bool_true(exported_raw):
+                is_exported = True
+            elif _is_bool_false(exported_raw):
+                is_exported = False
+            elif tag == "provider":
+                if target_sdk is not None and target_sdk < 17:
+                    is_exported = True
+                    confidence = "medium"
+            elif has_intent_filter:
+                is_exported = True
+                confidence = "medium"
+
+            if not is_exported:
+                continue
+
+            if tag in ("activity", "activity-alias") and _is_launcher_activity(elem):
+                continue
+
+            comp_perm_attr = _android_attr(elem, "permission")
+            effective_perm = (
+                comp_perm_attr.strip() if comp_perm_attr is not None else app_permission
+            )
+
+            missing_note = "no android:permission"
+            protected = bool(effective_perm)
+            if tag == "provider" and not protected:
+                read_perm = (_android_attr(elem, "readPermission") or "").strip()
+                write_perm = (_android_attr(elem, "writePermission") or "").strip()
+                if read_perm and write_perm:
+                    protected = True
+                elif read_perm:
+                    missing_note = "readPermission set but missing writePermission"
+                elif write_perm:
+                    missing_note = "writePermission set but missing readPermission"
+                else:
+                    missing_note = "no permission, readPermission, or writePermission"
+
+            if protected:
+                continue
+
+            norm_tag = "activity" if tag == "activity-alias" else tag
+            severity = "medium" if norm_tag == "activity" else "high"
+            export_desc = (
+                'exported="true"' if _is_bool_true(exported_raw) else "implicitly exported via intent-filter"
+            )
+            findings.append(
+                _make_finding(
+                    rule_id=f"android_manifest_exported_{norm_tag}",
+                    title=f"Exported Android {norm_tag} without permission guard",
+                    severity=severity,
+                    confidence=confidence,
+                    platform="android",
+                    layer="config",
+                    description=(
+                        f"{tag} {comp_name} is exported without a protecting permission. "
+                        "Other apps on the device may invoke or query it directly."
+                    ),
+                    evidence=f"{tag} {comp_name} ({export_desc}; {missing_note})",
+                    file_path=source_path,
+                    component=comp_name,
+                )
+            )
+
+    return findings
+
+
+def _element_trusts_user_certs(config_elem: ET.Element) -> bool:
+    for anchors in config_elem.findall("trust-anchors"):
+        for cert in anchors.findall("certificates"):
+            if (cert.attrib.get("src") or "").strip().lower() == "user":
+                return True
+    return False
+
+
+def _pin_sets_without_expiration(config_elem: ET.Element) -> list[ET.Element]:
+    missing: list[ET.Element] = []
+    for pin_set in config_elem.findall("pin-set"):
+        if not (pin_set.attrib.get("expiration") or "").strip():
+            missing.append(pin_set)
+    return missing
+
+
+def analyze_network_security_config(
+    xml_text: str,
+    source_path: str = "res/xml/network_security_config.xml",
+) -> list[dict[str, Any]]:
+    """Inspect Android network_security_config.xml for cleartext, user CAs, and pins."""
+    findings: list[dict[str, Any]] = []
+    if not xml_text or not xml_text.strip():
+        return findings
+
+    try:
+        root = _parse_xml_safely(xml_text)
+    except (ET.ParseError, ValueError) as exc:
+        return [
+            _make_finding(
+                rule_id="android_nsc_parse_error",
+                title="network_security_config.xml could not be parsed",
+                severity="info",
+                confidence="low",
+                platform="android",
+                layer="config",
+                description="Network security config XML failed to parse cleanly; review it manually.",
+                evidence=str(exc),
+                file_path=source_path,
+            )
+        ]
+
+    for base_cfg in root.findall("base-config"):
+        if _is_bool_true(base_cfg.attrib.get("cleartextTrafficPermitted")):
+            findings.append(
+                _make_finding(
+                    rule_id="android_nsc_base_cleartext_permitted",
+                    title="Network security config allows cleartext traffic globally",
+                    severity="high",
+                    confidence="high",
+                    platform="android",
+                    layer="config",
+                    description="base-config sets cleartextTrafficPermitted=true for all domains.",
+                    evidence='<base-config cleartextTrafficPermitted="true">',
+                    file_path=source_path,
+                    component="base-config",
+                )
+            )
+        if _element_trusts_user_certs(base_cfg):
+            findings.append(
+                _make_finding(
+                    rule_id="android_nsc_base_trust_user_certs",
+                    title="Network security config trusts user-installed CAs globally",
+                    severity="high",
+                    confidence="high",
+                    platform="android",
+                    layer="config",
+                    description=(
+                        "base-config includes <certificates src=\"user\"/>. Any user-installed CA "
+                        "certificate can intercept TLS traffic in release builds."
+                    ),
+                    evidence='<base-config> trust-anchors includes <certificates src="user"/>',
+                    file_path=source_path,
+                    component="base-config",
+                )
+            )
+        if _pin_sets_without_expiration(base_cfg):
+            findings.append(
+                _make_finding(
+                    rule_id="android_nsc_pin_set_no_expiration",
+                    title="Certificate pin-set omits expiration date",
+                    severity="low",
+                    confidence="high",
+                    platform="android",
+                    layer="config",
+                    description=(
+                        "A <pin-set> without an expiration attribute can lock out older clients "
+                        "when certificates rotate."
+                    ),
+                    evidence="<base-config> contains <pin-set> without expiration",
+                    file_path=source_path,
+                    component="base-config",
+                )
+            )
+
+    # Note: <debug-overrides> only applies when android:debuggable="true", so skip it here.
+    for domain_cfg in root.findall(".//domain-config"):
+        all_domains = [
+            (dom.text or "").strip().lower()
+            for dom in domain_cfg.findall("domain")
+            if (dom.text or "").strip()
+        ]
+        non_loopback = [dom for dom in all_domains if dom not in LOOPBACK_HOSTS]
+        scope_label = ", ".join(non_loopback or all_domains) or "domain-config"
+
+        if _is_bool_true(domain_cfg.attrib.get("cleartextTrafficPermitted")):
+            if non_loopback or not all_domains:
+                findings.append(
+                    _make_finding(
+                        rule_id="android_nsc_domain_cleartext_permitted",
+                        title="Network security config permits cleartext for specific domains",
+                        severity="medium",
+                        confidence="high",
+                        platform="android",
+                        layer="config",
+                        description=(
+                            "domain-config permits unencrypted HTTP traffic for non-loopback domains."
+                        ),
+                        evidence=f"cleartextTrafficPermitted=true for {scope_label}",
+                        file_path=source_path,
+                        component=scope_label,
+                    )
+                )
+
+        if _element_trusts_user_certs(domain_cfg):
+            findings.append(
+                _make_finding(
+                    rule_id="android_nsc_domain_trust_user_certs",
+                    title="Network security config trusts user-installed CAs for domains",
+                    severity="medium",
+                    confidence="high",
+                    platform="android",
+                    layer="config",
+                    description=(
+                        "domain-config trusts user-installed CA certificates, weakening TLS validation "
+                        "for those hosts in release builds."
+                    ),
+                    evidence=f'trust-anchors includes src="user" for {scope_label}',
+                    file_path=source_path,
+                    component=scope_label,
+                )
+            )
+
+        if _pin_sets_without_expiration(domain_cfg):
+            findings.append(
+                _make_finding(
+                    rule_id="android_nsc_pin_set_no_expiration",
+                    title="Certificate pin-set omits expiration date",
+                    severity="low",
+                    confidence="high",
+                    platform="android",
+                    layer="config",
+                    description=(
+                        "A <pin-set> without an expiration attribute can lock out older clients "
+                        "when certificates rotate."
+                    ),
+                    evidence=f"<domain-config> ({scope_label}) contains <pin-set> without expiration",
+                    file_path=source_path,
+                    component=scope_label,
+                )
+            )
+
+    return findings
+
+
+def analyze_ios_info_plist(
+    plist_data: dict[str, Any],
+    bundle_files: list[str],
+    source_path: str = "Info.plist",
+) -> list[dict[str, Any]]:
+    """Inspect parsed iOS Info.plist contents and bundle file list for weaknesses."""
+    if not isinstance(plist_data, dict):
+        return []
+
+    findings: list[dict[str, Any]] = []
+    ats = plist_data.get("NSAppTransportSecurity")
+    if isinstance(ats, dict):
+        if ats.get("NSAllowsArbitraryLoads") is True:
+            findings.append(
+                _make_finding(
+                    rule_id="ios_ats_allows_arbitrary_loads",
+                    title="iOS ATS disables TLS enforcement globally",
+                    severity="high",
+                    confidence="high",
+                    platform="ios",
+                    layer="config",
+                    description=(
+                        "NSAllowsArbitraryLoads is true. The app allows plain HTTP and weaker TLS "
+                        "connections across all domains."
+                    ),
+                    evidence="NSAppTransportSecurity.NSAllowsArbitraryLoads = true",
+                    file_path=source_path,
+                    component="NSAppTransportSecurity",
+                )
+            )
+
+        if ats.get("NSAllowsArbitraryLoadsInWebContent") is True:
+            findings.append(
+                _make_finding(
+                    rule_id="ios_ats_allows_arbitrary_loads_web_content",
+                    title="iOS ATS allows arbitrary loads in web content",
+                    severity="medium",
+                    confidence="high",
+                    platform="ios",
+                    layer="config",
+                    description=(
+                        "NSAllowsArbitraryLoadsInWebContent is true. WebViews can load unencrypted "
+                        "HTTP content without ATS protection."
+                    ),
+                    evidence="NSAppTransportSecurity.NSAllowsArbitraryLoadsInWebContent = true",
+                    file_path=source_path,
+                    component="NSAppTransportSecurity",
+                )
+            )
+
+        exceptions = ats.get("NSExceptionDomains")
+        if isinstance(exceptions, dict):
+            for domain_raw, cfg in sorted(exceptions.items()):
+                if not isinstance(cfg, dict):
+                    continue
+                domain = str(domain_raw).strip()
+                domain_lower = domain.lower()
+                includes_subdomains = cfg.get("NSIncludesSubdomains") is True
+                allows_http = (
+                    cfg.get("NSExceptionAllowsInsecureHTTPLoads") is True
+                    or cfg.get("NSTemporaryExceptionAllowsInsecureHTTPLoads") is True
+                )
+                no_pfs = (
+                    cfg.get("NSExceptionRequiresForwardSecrecy") is False
+                    or cfg.get("NSTemporaryExceptionRequiresForwardSecrecy") is False
+                )
+                min_tls = str(
+                    cfg.get("NSExceptionMinimumTLSVersion")
+                    or cfg.get("NSTemporaryExceptionMinimumTLSVersion")
+                    or ""
+                ).strip()
+                weak_tls = min_tls in ("TLSv1.0", "TLSv1.1")
+                is_wildcard = "*" in domain_lower
+
+                if domain_lower in LOOPBACK_HOSTS and not includes_subdomains and not is_wildcard:
+                    continue
+
+                reasons: list[str] = []
+                if is_wildcard:
+                    reasons.append("wildcard domain")
+                if allows_http:
+                    reasons.append("allows insecure HTTP")
+                if no_pfs:
+                    reasons.append("disables forward secrecy")
+                if weak_tls:
+                    reasons.append(f"minimum TLS {min_tls}")
+                if reasons and includes_subdomains:
+                    reasons.append("includes subdomains")
+
+                if reasons:
+                    findings.append(
+                        _make_finding(
+                            rule_id="ios_ats_broad_exception_domain",
+                            title="iOS ATS exception weakens transport security for domain",
+                            severity="medium",
+                            confidence="high",
+                            platform="ios",
+                            layer="config",
+                            description=(
+                                f"NSExceptionDomains entry for {domain} relaxes ATS protections "
+                                f"({', '.join(reasons)})."
+                            ),
+                            evidence=f"{domain}: {', '.join(reasons)}",
+                            file_path=source_path,
+                            component=domain,
+                        )
+                    )
+
+    schemes: list[str] = []
+    url_types = plist_data.get("CFBundleURLTypes")
+    if isinstance(url_types, list):
+        for entry in url_types:
+            if not isinstance(entry, dict):
+                continue
+            raw_schemes = entry.get("CFBundleURLSchemes")
+            if isinstance(raw_schemes, list):
+                for scheme in raw_schemes:
+                    text = str(scheme).strip()
+                    if text:
+                        schemes.append(text)
+
+    unique_schemes = sorted(set(schemes))
+    if unique_schemes:
+        sample = ", ".join(unique_schemes[:MAX_URL_SCHEMES_SHOWN])
+        extra_note = (
+            f" (+{len(unique_schemes) - MAX_URL_SCHEMES_SHOWN} more)"
+            if len(unique_schemes) > MAX_URL_SCHEMES_SHOWN
+            else ""
+        )
+        findings.append(
+            _make_finding(
+                rule_id="ios_custom_url_schemes",
+                title="iOS app registers custom URL schemes",
+                severity="low",
+                confidence="medium",
+                platform="ios",
+                layer="config",
+                description=(
+                    "Custom URL schemes are not bound to a verified domain and can be hijacked by "
+                    "another app. Verify sensitive callbacks use Universal Links instead."
+                ),
+                evidence=f"CFBundleURLSchemes: {sample}{extra_note}",
+                file_path=source_path,
+                component="CFBundleURLTypes",
+            )
+        )
+
+    has_privacy_manifest = any(
+        PurePosixPath(path.replace("\\", "/")).name.lower() == "privacyinfo.xcprivacy"
+        for path in bundle_files
+    )
+    if not has_privacy_manifest:
+        findings.append(
+            _make_finding(
+                rule_id="ios_missing_privacy_manifest",
+                title="iOS bundle is missing PrivacyInfo.xcprivacy",
+                severity="low",
+                confidence="high",
+                platform="ios",
+                layer="config",
+                description=(
+                    "No PrivacyInfo.xcprivacy manifest was found in the app bundle. Apple requires "
+                    "a privacy manifest declaring tracking domains and required-reason API usage."
+                ),
+                evidence="PrivacyInfo.xcprivacy not present in bundle file list",
+                file_path=source_path,
+                component="bundle",
+            )
+        )
+
+    if plist_data.get("UIFileSharingEnabled") is True:
+        findings.append(
+            _make_finding(
+                rule_id="ios_ui_file_sharing_enabled",
+                title="iOS UIFileSharingEnabled exposes Documents directory",
+                severity="medium",
+                confidence="high",
+                platform="ios",
+                layer="config",
+                description=(
+                    "UIFileSharingEnabled is true. Files stored in the app Documents directory are "
+                    "accessible via Finder or iTunes file sharing."
+                ),
+                evidence="UIFileSharingEnabled = true",
+                file_path=source_path,
+                component="UIFileSharingEnabled",
+            )
+        )
+
+    return findings
+
+
+def analyze_entitlements_plist(
+    entitlements: dict[str, Any],
+    source_path: str = "entitlements.plist",
+) -> list[dict[str, Any]]:
+    """Inspect iOS code-signing or provisioning entitlements dictionary."""
+    if not isinstance(entitlements, dict):
+        return []
+
+    findings: list[dict[str, Any]] = []
+    if entitlements.get("get-task-allow") is True:
+        findings.append(
+            _make_finding(
+                rule_id="ios_entitlement_get_task_allow",
+                title="iOS app signed with get-task-allow enabled",
+                severity="high",
+                confidence="high",
+                platform="ios",
+                layer="config",
+                description=(
+                    "The get-task-allow entitlement permits debugger attachment and runtime "
+                    "inspection. Release builds must set it to false."
+                ),
+                evidence="get-task-allow = true",
+                file_path=source_path,
+                component="get-task-allow",
+            )
+        )
+
+    if entitlements.get("com.apple.security.get-task-allow") is True:
+        findings.append(
+            _make_finding(
+                rule_id="ios_entitlement_security_get_task_allow",
+                title="com.apple.security.get-task-allow is enabled",
+                severity="high",
+                confidence="high",
+                platform="ios",
+                layer="config",
+                description=(
+                    "com.apple.security.get-task-allow enables debugger attachment and should "
+                    "never appear in production builds."
+                ),
+                evidence="com.apple.security.get-task-allow = true",
+                file_path=source_path,
+                component="com.apple.security.get-task-allow",
+            )
+        )
+
+    keychain_groups = entitlements.get("keychain-access-groups")
+    if isinstance(keychain_groups, list):
+        broad_groups = [str(g).strip() for g in keychain_groups if "*" in str(g)]
+        if broad_groups:
+            findings.append(
+                _make_finding(
+                    rule_id="ios_entitlement_broad_keychain_access",
+                    title="Wildcard keychain-access-groups entitlement",
+                    severity="medium",
+                    confidence="high",
+                    platform="ios",
+                    layer="config",
+                    description=(
+                        "Wildcard keychain access groups allow broader keychain item sharing "
+                        "across apps signed by the same team than required."
+                    ),
+                    evidence=f"keychain-access-groups: {', '.join(broad_groups)}",
+                    file_path=source_path,
+                    component="keychain-access-groups",
+                )
+            )
+
+    assoc_domains = entitlements.get("com.apple.developer.associated-domains")
+    if isinstance(assoc_domains, list):
+        wildcard_domains = [str(d).strip() for d in assoc_domains if "*" in str(d)]
+        if wildcard_domains:
+            findings.append(
+                _make_finding(
+                    rule_id="ios_entitlement_wildcard_associated_domains",
+                    title="Wildcard associated domains entitlement",
+                    severity="medium",
+                    confidence="high",
+                    platform="ios",
+                    layer="config",
+                    description=(
+                        "Wildcard associated domains widen Universal Links or shared web "
+                        "credential scope beyond explicit hosts."
+                    ),
+                    evidence=f"associated-domains: {', '.join(wildcard_domains)}",
+                    file_path=source_path,
+                    component="com.apple.developer.associated-domains",
+                )
+            )
+
+    return findings
+
+
+def extract_embedded_mobileprovision_entitlements(
+    mobileprovision_bytes: bytes,
+) -> Optional[dict[str, Any]]:
+    """Extract the Entitlements dict from a CMS-wrapped .mobileprovision file."""
+    if not mobileprovision_bytes or not isinstance(mobileprovision_bytes, (bytes, bytearray)):
+        return None
+
+    data = bytes(mobileprovision_bytes)
+    start = data.find(b"<?xml")
+    if start == -1:
+        start = data.find(b"<plist")
+    end_marker = b"</plist>"
+    end = data.find(end_marker, start) if start != -1 else -1
+    if start == -1 or end == -1:
+        return None
+
+    xml_slice = data[start : end + len(end_marker)]
+    if len(xml_slice) > MAX_PLIST_BYTES:
+        return None
+    if _ENTITY_DECL_RE.search(xml_slice):
+        return None
+
+    try:
+        parsed = plistlib.loads(xml_slice)
+    except (plistlib.InvalidFileException, ValueError, TypeError, OverflowError, expat.ExpatError):
+        return None
+
+    if not isinstance(parsed, dict):
+        return None
+    entitlements = parsed.get("Entitlements")
+    if isinstance(entitlements, dict):
+        return entitlements
+    return None
+
+
+def _run_tool(cmd: Sequence[str], timeout: int = MAX_SUBPROCESS_TIMEOUT) -> Optional[subprocess.CompletedProcess[str]]:
+    try:
+        return subprocess.run(
+            list(cmd),
+            capture_output=True,
+            text=True,
+            errors="replace",
+            check=False,
+            timeout=timeout,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+
+
+def _parse_rabin2_info(output: str) -> dict[str, Any]:
+    parsed: dict[str, Any] = {}
+    for line in output.splitlines():
+        parts = line.split(None, 1)
+        if len(parts) != 2:
+            continue
+        key, raw_val = parts[0].strip().lower(), parts[1].strip().lower()
+        if raw_val in ("true", "false"):
+            parsed[key] = raw_val == "true"
+        else:
+            parsed[key] = raw_val
+    return parsed
+
+
+def _native_hardening_findings(
+    binary_path: Path,
+    kind: str,
+    checks: dict[str, Any],
+) -> list[dict[str, Any]]:
+    findings: list[dict[str, Any]] = []
+    platform = "ios" if kind == "macho" else "android"
+    fname = binary_path.name
+
+    if checks.get("pie") is False:
+        findings.append(
+            _make_finding(
+                rule_id=f"native_{kind}_no_pie",
+                title=f"Native {kind.upper()} binary built without PIE/ASLR",
+                severity="medium",
+                confidence="high",
+                platform=platform,
+                layer="binary",
+                description=(
+                    "Position-independent executable (PIE) is disabled, reducing ASLR effectiveness "
+                    "against memory corruption exploits."
+                ),
+                evidence=f"{fname}: pie=false",
+                file_path=fname,
+                component=fname,
+            )
+        )
+
+    if kind == "elf" and checks.get("nx") is False:
+        findings.append(
+            _make_finding(
+                rule_id="native_elf_executable_stack",
+                title="ELF binary enables an executable stack",
+                severity="high",
+                confidence="high",
+                platform=platform,
+                layer="binary",
+                description="GNU_STACK is marked executable, making stack-based shellcode execution easier.",
+                evidence=f"{fname}: nx=false",
+                file_path=fname,
+                component=fname,
+            )
+        )
+
+    if kind == "elf" and checks.get("relro") == "none":
+        findings.append(
+            _make_finding(
+                rule_id="native_elf_no_relro",
+                title="ELF binary built without RELRO",
+                severity="medium",
+                confidence="high",
+                platform=platform,
+                layer="binary",
+                description="RELRO is disabled, leaving GOT entries writable at runtime.",
+                evidence=f"{fname}: relro=none",
+                file_path=fname,
+                component=fname,
+            )
+        )
+
+    if checks.get("stack_canary") is False:
+        findings.append(
+            _make_finding(
+                rule_id=f"native_{kind}_no_stack_canary",
+                title=f"Native {kind.upper()} binary missing stack canary",
+                severity="low",
+                confidence="medium",
+                platform=platform,
+                layer="binary",
+                description="No stack canary symbol (__stack_chk_fail) was detected.",
+                evidence=f"{fname}: stack_canary=false",
+                file_path=fname,
+                component=fname,
+            )
+        )
+
+    return findings
+
+
+def _check_with_lief(binary_path: Path, kind: str) -> Optional[dict[str, Any]]:
+    try:
+        import lief  # type: ignore[import-not-found]
+    except ImportError:
+        return None
+
+    try:
+        binary = lief.parse(str(binary_path))
+    except Exception:  # noqa: BLE001
+        return None
+    if binary is None:
+        return None
+
+    checks: dict[str, Any] = {}
+    if kind == "elf":
+        checks["pie"] = bool(getattr(binary, "is_pie", False))
+        checks["nx"] = bool(getattr(binary, "has_nx", False))
+        has_relro = False
+        bind_now = False
+        try:
+            for seg in binary.segments:
+                if "GNU_RELRO" in str(seg.type):
+                    has_relro = True
+            for entry in binary.dynamic_entries:
+                tag_str = str(entry.tag)
+                if "BIND_NOW" in tag_str:
+                    bind_now = True
+                if "FLAGS" in tag_str:
+                    flags_str = str(getattr(entry, "flags_list", []))
+                    if "BIND_NOW" in flags_str or "NOW" in flags_str:
+                        bind_now = True
+        except Exception:  # noqa: BLE001
+            pass
+        if has_relro and bind_now:
+            checks["relro"] = "full"
+        elif has_relro:
+            checks["relro"] = "partial"
+        else:
+            checks["relro"] = "none"
+        try:
+            sym_names = {sym.name for sym in binary.symbols}
+            checks["stack_canary"] = "__stack_chk_fail" in sym_names
+        except Exception:  # noqa: BLE001
+            checks["stack_canary"] = None
+        return checks
+
+    if kind == "macho":
+        try:
+            flags = [str(f) for f in binary.header.flags_list]
+            checks["pie"] = any("PIE" in f for f in flags)
+        except Exception:  # noqa: BLE001
+            checks["pie"] = None
+        try:
+            sym_names = {sym.name for sym in binary.symbols}
+            checks["stack_canary"] = any("stack_chk_fail" in n for n in sym_names)
+            checks["arc"] = any("objc_release" in n for n in sym_names)
+        except Exception:  # noqa: BLE001
+            checks["stack_canary"] = None
+            checks["arc"] = None
+        try:
+            enc = getattr(binary, "encryption_info", None)
+            checks["encrypted"] = bool(enc.crypt_id != 0) if enc is not None else None
+        except Exception:  # noqa: BLE001
+            checks["encrypted"] = None
+        return checks
+
+    return None
+
+
+def _check_elf_with_readelf(binary_path: Path) -> Optional[dict[str, Any]]:
+    proc = _run_tool(["readelf", "-h", "-l", "-d", "-s", str(binary_path)])
+    if proc is None or proc.returncode != 0 or not proc.stdout:
+        return None
+    out = proc.stdout
+    pie: Optional[bool] = None
+    if re.search(r"Type:\s+DYN\b", out):
+        pie = True
+    elif re.search(r"Type:\s+EXEC\b", out):
+        pie = False
+
+    nx: Optional[bool] = None
+    stack_match = re.search(r"GNU_STACK\s+[^\n]+", out)
+    if stack_match:
+        tokens = stack_match.group(0).split()
+        # Flags appear right before alignment (typically second-to-last token, e.g. RW, RWE, RE).
+        flags_token = tokens[-2] if len(tokens) >= 2 else ""
+        nx = "E" not in flags_token
+
+    has_relro = "GNU_RELRO" in out
+    bind_now = "BIND_NOW" in out
+    relro = "full" if (has_relro and bind_now) else ("partial" if has_relro else "none")
+    stack_canary = "__stack_chk_fail" in out
+    return {"pie": pie, "nx": nx, "relro": relro, "stack_canary": stack_canary}
+
+
+def _check_macho_with_otool(binary_path: Path) -> Optional[dict[str, Any]]:
+    hv = _run_tool(["otool", "-hv", str(binary_path)])
+    if hv is None or hv.returncode != 0 or not hv.stdout:
+        return None
+    checks: dict[str, Any] = {
+        "pie": "PIE" in hv.stdout,
+        "stack_canary": None,
+        "arc": None,
+        "encrypted": None,
+    }
+    iv = _run_tool(["otool", "-Iv", str(binary_path)])
+    if iv is not None and iv.returncode == 0:
+        checks["stack_canary"] = "___stack_chk_fail" in iv.stdout
+        checks["arc"] = "_objc_release" in iv.stdout
+
+    lc = _run_tool(["otool", "-l", str(binary_path)])
+    if lc is not None and lc.returncode == 0:
+        crypt_match = re.search(r"cryptid\s+(\d+)", lc.stdout)
+        if crypt_match:
+            checks["encrypted"] = crypt_match.group(1) != "0"
+    return checks
+
+
+def _check_with_rabin2(binary_path: Path, kind: str) -> Optional[dict[str, Any]]:
+    proc = _run_tool(["rabin2", "-I", str(binary_path)])
+    if proc is None or proc.returncode != 0 or not proc.stdout:
+        return None
+    info = _parse_rabin2_info(proc.stdout)
+    if not info:
+        return None
+    checks: dict[str, Any] = {}
+    if "pic" in info and isinstance(info["pic"], bool):
+        checks["pie"] = info["pic"]
+    if "canary" in info and isinstance(info["canary"], bool):
+        checks["stack_canary"] = info["canary"]
+    if kind == "elf":
+        if "nx" in info and isinstance(info["nx"], bool):
+            checks["nx"] = info["nx"]
+        relro_val = info.get("relro")
+        if isinstance(relro_val, str):
+            checks["relro"] = "none" if relro_val == "no" else relro_val
+    elif kind == "macho":
+        if "crypto" in info and isinstance(info["crypto"], bool):
+            checks["encrypted"] = info["crypto"]
+    return checks
+
+
+def check_native_binary_hardening(binary_path: Path, kind: str) -> dict[str, Any]:
+    """Inspect ELF or Mach-O hardening flags via lief, rabin2, readelf, or otool."""
+    target = Path(binary_path)
+    norm_kind = kind.strip().lower().replace("-", "")
+    result: dict[str, Any] = {
+        "path": str(target),
+        "kind": norm_kind,
+        "tool_used": None,
+        "checks": {},
+        "findings": [],
+        "gaps": [],
+    }
+    if norm_kind not in ("elf", "macho"):
+        result["gaps"].append(f"Unsupported native binary kind: {kind}")
+        return result
+    if not target.is_file():
+        result["gaps"].append(f"Native binary not found for hardening check: {target.name}")
+        return result
+
+    checks = _check_with_lief(target, norm_kind)
+    if checks is not None:
+        result["tool_used"] = "lief"
+        result["checks"] = checks
+        result["findings"] = _native_hardening_findings(target, norm_kind, checks)
+        return result
+
+    fallback_order = (
+        ("rabin2", "readelf") if norm_kind == "elf" else ("otool", "rabin2")
+    )
+    available_fallbacks = [tool for tool in fallback_order if shutil.which(tool)]
+    for tool in available_fallbacks:
+        if tool == "rabin2":
+            checks = _check_with_rabin2(target, norm_kind)
+        elif tool == "readelf":
+            checks = _check_elf_with_readelf(target)
+        else:
+            checks = _check_macho_with_otool(target)
+        if checks is not None:
+            result["tool_used"] = tool
+            result["checks"] = checks
+            result["findings"] = _native_hardening_findings(target, norm_kind, checks)
+            return result
+
+    if not available_fallbacks:
+        needed = "lief, rabin2, or readelf" if norm_kind == "elf" else "lief, otool, or rabin2"
+        result["gaps"].append(
+            f"Native {norm_kind.upper()} hardening check skipped for {target.name}: "
+            f"none of {needed} is installed."
+        )
+    else:
+        result["gaps"].append(
+            f"Native {norm_kind.upper()} hardening check failed to parse {target.name} "
+            f"using {', '.join(available_fallbacks)}."
+        )
+    return result
+
+
+def _is_symlink_zipinfo(info: zipfile.ZipInfo) -> bool:
+    return ((info.external_attr >> 16) & _S_IFMT) == _S_IFLNK
+
+
+def _normalize_member_parts(member_name: str) -> tuple[str, ...]:
+    if not member_name or "\x00" in member_name:
+        raise _ArchiveSafetyError(f"Unsafe ZIP member name: {member_name!r}")
+    if member_name.startswith(("/", "\\")) or _DRIVE_PREFIX_RE.match(member_name):
+        raise _ArchiveSafetyError(f"Unsafe absolute ZIP member path: {member_name}")
+    normalized = member_name.replace("\\", "/")
+    parts = [part for part in normalized.split("/") if part not in ("", ".")]
+    if any(part == ".." for part in parts):
+        raise _ArchiveSafetyError(f"Zip Slip traversal rejected for member: {member_name}")
+    if not parts:
+        raise _ArchiveSafetyError(f"Empty ZIP member path: {member_name!r}")
+    return tuple(parts)
+
+
+def _safe_zip_member_path(work_dir: Path, member_name: str) -> Path:
+    parts = _normalize_member_parts(member_name)
+    work_root = work_dir.resolve()
+    candidate = (work_root / Path(*parts)).resolve()
+    try:
+        candidate.relative_to(work_root)
+    except ValueError as exc:
+        raise _ArchiveSafetyError(f"Zip Slip escape rejected for member: {member_name}") from exc
+    if candidate == work_root:
+        raise _ArchiveSafetyError(f"ZIP member resolves to extraction root: {member_name}")
+    return candidate
+
+
+def _safe_read_zip_member(
+    zf: zipfile.ZipFile,
+    info: zipfile.ZipInfo,
+    max_entry_bytes: int,
+    budget: _ReadBudget,
+) -> bytes:
+    _normalize_member_parts(info.filename)
+    if _is_symlink_zipinfo(info):
+        raise _ArchiveSafetyError(f"Unsafe symlink ZIP member skipped: {info.filename}")
+    if info.file_size > max_entry_bytes:
+        raise _ArchiveSafetyError(
+            f"ZIP member exceeds size cap ({info.file_size} > {max_entry_bytes}): {info.filename}"
+        )
+
+    limit = min(max_entry_bytes, budget.remaining)
+    chunks: list[bytes] = []
+    total = 0
+    with zf.open(info, "r") as stream:
+        while True:
+            to_read = min(_READ_CHUNK_BYTES, limit - total + 1)
+            chunk = stream.read(to_read)
+            if not chunk:
+                break
+            total += len(chunk)
+            if total > max_entry_bytes:
+                raise _ArchiveSafetyError(
+                    f"ZIP member expanded past size cap ({max_entry_bytes}): {info.filename}"
+                )
+            if total > budget.remaining:
+                raise _ArchiveSafetyError(
+                    f"Archive read budget exceeded while reading {info.filename}."
+                )
+            chunks.append(chunk)
+    budget.consume(total)
+    return b"".join(chunks)
+
+
+def _safe_extract_zip_member(
+    zf: zipfile.ZipFile,
+    info: zipfile.ZipInfo,
+    dest_dir: Path,
+    max_entry_bytes: int,
+    budget: _ReadBudget,
+) -> Path:
+    dest_path = _safe_zip_member_path(dest_dir, info.filename)
+    payload = _safe_read_zip_member(zf, info, max_entry_bytes, budget)
+    dest_path.parent.mkdir(parents=True, exist_ok=True)
+    dest_path.write_bytes(payload)
+    return dest_path
+
+
+def _looks_like_text_xml(raw: bytes) -> bool:
+    stripped = raw.lstrip(b"\xef\xbb\xbf\r\n\t ")
+    return stripped.startswith(b"<")
+
+
+def _attach_artifact(findings: list[dict[str, Any]], artifact_name: str) -> list[dict[str, Any]]:
+    for item in findings:
+        loc = item.get("location")
+        if isinstance(loc, dict):
+            loc["artifact"] = artifact_name
+    return findings
+
+
+def _detect_android_frameworks(
+    zf: zipfile.ZipFile,
+    entries_by_posix: dict[str, zipfile.ZipInfo],
+    budget: _ReadBudget,
+    gaps: list[str],
+) -> tuple[set[str], list[str], bool]:
+    platforms: set[str] = {"android"}
+    frameworks: list[str] = []
+    hermes_bytecode = False
+
+    lowered_keys = [name.lower() for name in entries_by_posix]
+    if any(
+        k.endswith("/libflutter.so")
+        or k.endswith("/libapp.so")
+        or k == "libflutter.so"
+        or k == "libapp.so"
+        or "flutter_assets/" in k
+        for k in lowered_keys
+    ):
+        platforms.add("flutter")
+        frameworks.append("flutter")
+
+    if any(
+        k.endswith("/libhermes.so")
+        or k.endswith("/libreactnativejni.so")
+        or k.endswith("/libreactnative.so")
+        or k.endswith("assets/index.android.bundle")
+        for k in lowered_keys
+    ):
+        platforms.add("react-native")
+        frameworks.append("react-native")
+
+    for posix_name, info in entries_by_posix.items():
+        lower = posix_name.lower()
+        if lower.endswith("assets/index.android.bundle") or lower.endswith(".hbc"):
+            try:
+                head = _safe_read_zip_member(zf, info, MAX_BINARY_HEADER_BYTES, budget)
+            except _ArchiveSafetyError:
+                # Bundles are typically larger than 64 bytes; peek only the header safely.
+                try:
+                    with zf.open(info, "r") as stream:
+                        head = stream.read(len(HERMES_MAGIC))
+                except (OSError, zipfile.BadZipFile):
+                    head = b""
+            if head.startswith(HERMES_MAGIC):
+                hermes_bytecode = True
+                platforms.add("react-native")
+                if "react-native" not in frameworks:
+                    frameworks.append("react-native")
+
+    has_capacitor = any(
+        "assets/public/" in k or k.endswith("capacitor.config.json")
+        for k in lowered_keys
+    )
+    has_cordova = any(
+        k.endswith("assets/www/cordova.js") or k.endswith("www/cordova.js")
+        for k in lowered_keys
+    )
+    if has_capacitor:
+        platforms.add("capacitor")
+        frameworks.append("capacitor")
+    elif has_cordova:
+        platforms.add("capacitor")
+        frameworks.append("cordova")
+
+    return platforms, _dedupe_preserve(frameworks), hermes_bytecode
+
+
+def _select_safe_entries(
+    zf: zipfile.ZipFile,
+    gaps: list[str],
+) -> dict[str, zipfile.ZipInfo]:
+    entries: dict[str, zipfile.ZipInfo] = {}
+    infos = zf.infolist()
+    if len(infos) > MAX_ARCHIVE_ENTRIES:
+        gaps.append(
+            f"Archive entry count ({len(infos)}) exceeded limit ({MAX_ARCHIVE_ENTRIES}); "
+            "remaining entries were skipped."
+        )
+        infos = infos[:MAX_ARCHIVE_ENTRIES]
+
+    unsafe_count = 0
+    for info in infos:
+        if info.is_dir():
+            continue
+        try:
+            parts = _normalize_member_parts(info.filename)
+        except _ArchiveSafetyError:
+            unsafe_count += 1
+            continue
+        if _is_symlink_zipinfo(info):
+            unsafe_count += 1
+            continue
+        entries["/".join(parts)] = info
+
+    if unsafe_count:
+        gaps.append(
+            f"Skipped {unsafe_count} unsafe archive member(s) (Zip Slip traversal, absolute path, or symlink)."
+        )
+    return entries
+
+
+def _find_nsc_xml_name(manifest_xml: str) -> Optional[str]:
+    try:
+        root = _parse_xml_safely(manifest_xml)
+    except (ET.ParseError, ValueError):
+        return None
+    app = root.find("application")
+    if app is None:
+        return None
+    raw_ref = (_android_attr(app, "networkSecurityConfig") or "").strip()
+    match = _XML_REF_RE.match(raw_ref)
+    if match:
+        return f"{match.group(1)}.xml"
+    return None
+
+
+def _prioritize_native_libs(names: list[str], ext: str) -> list[str]:
+    def _rank(path: str) -> tuple[int, str]:
+        lower = path.lower()
+        if "libapp.so" in lower or "app.framework/" in lower:
+            return (0, path)
+        if "libflutter.so" in lower or "flutter.framework/" in lower:
+            return (1, path)
+        if "libhermes.so" in lower:
+            return (2, path)
+        if "arm64-v8a" in lower:
+            return (3, path)
+        return (4, path)
+
+    filtered = [n for n in names if n.lower().endswith(ext)]
+    return sorted(filtered, key=_rank)[:MAX_NATIVE_BINARIES_PER_ARTIFACT]
+
+
+def _inspect_android_archive(
+    archive_path: Path,
+    work_dir: Path,
+    *,
+    artifact_label: str,
+    prefix: str = "",
+    degraded_reason: Optional[str] = None,
+) -> dict[str, Any]:
+    platforms: set[str] = {"android"}
+    frameworks: list[str] = []
+    findings: list[dict[str, Any]] = []
+    gaps: list[str] = []
+    hardening_results: list[dict[str, Any]] = []
+    hermes_bytecode = False
+    package_name: Optional[str] = None
+    tools_available = {name: shutil.which(name) is not None for name in OPTIONAL_ANDROID_TOOLS}
+    budget = _ReadBudget()
+
+    if degraded_reason:
+        gaps.append(degraded_reason)
+
+    with zipfile.ZipFile(archive_path, "r") as zf:
+        entries = _select_safe_entries(zf, gaps)
+        det_platforms, det_frameworks, hermes_bytecode = _detect_android_frameworks(
+            zf, entries, budget, gaps
+        )
+        platforms.update(det_platforms)
+        frameworks.extend(det_frameworks)
+
+        manifest_candidates = [
+            f"{prefix}manifest/AndroidManifest.xml" if prefix else "AndroidManifest.xml",
+            "AndroidManifest.xml",
+            "base/manifest/AndroidManifest.xml",
+        ]
+        manifest_key = next((k for k in manifest_candidates if k in entries), None)
+        manifest_xml_text: Optional[str] = None
+        if manifest_key:
+            try:
+                raw_manifest = _safe_read_zip_member(
+                    zf, entries[manifest_key], MAX_TEXT_ENTRY_BYTES, budget
+                )
+            except _ArchiveSafetyError as exc:
+                gaps.append(str(exc))
+                raw_manifest = b""
+
+            if raw_manifest and _looks_like_text_xml(raw_manifest):
+                manifest_xml_text = raw_manifest.decode("utf-8", errors="replace")
+            elif raw_manifest:
+                if tools_available["apktool"]:
+                    apktool_out = work_dir / "apktool"
+                    proc = _run_tool(
+                        ["apktool", "d", "-f", "-s", "-o", str(apktool_out), str(archive_path)],
+                        timeout=60,
+                    )
+                    decoded_manifest = apktool_out / "AndroidManifest.xml"
+                    if proc is not None and proc.returncode == 0 and decoded_manifest.is_file():
+                        manifest_xml_text = decoded_manifest.read_text(encoding="utf-8", errors="replace")
+                    else:
+                        gaps.append("apktool failed to decode binary AndroidManifest.xml.")
+                else:
+                    gaps.append(
+                        "apktool not installed: binary AndroidManifest.xml could not be decoded locally."
+                    )
+
+        if manifest_xml_text:
+            try:
+                root = _parse_xml_safely(manifest_xml_text)
+                pkg = (root.attrib.get("package") or "").strip()
+                if pkg:
+                    package_name = pkg
+            except (ET.ParseError, ValueError):
+                pass
+            findings.extend(
+                analyze_android_manifest_xml(manifest_xml_text, source_path=manifest_key or "AndroidManifest.xml")
+            )
+
+        # Inspect network_security_config.xml (explicit reference plus default/res/xml scan).
+        nsc_keys: list[str] = []
+        if manifest_xml_text:
+            ref_name = _find_nsc_xml_name(manifest_xml_text)
+            if ref_name:
+                for cand in (f"{prefix}res/xml/{ref_name}", f"res/xml/{ref_name}", f"base/res/xml/{ref_name}"):
+                    if cand in entries:
+                        nsc_keys.append(cand)
+        for key in entries:
+            lower = key.lower()
+            if "/res/xml/" in f"/{lower}" and lower.endswith("network_security_config.xml"):
+                nsc_keys.append(key)
+        for key in _dedupe_preserve(nsc_keys):
+            try:
+                raw_nsc = _safe_read_zip_member(zf, entries[key], MAX_TEXT_ENTRY_BYTES, budget)
+            except _ArchiveSafetyError as exc:
+                gaps.append(str(exc))
+                continue
+            if _looks_like_text_xml(raw_nsc):
+                findings.extend(
+                    analyze_network_security_config(
+                        raw_nsc.decode("utf-8", errors="replace"),
+                        source_path=key,
+                    )
+                )
+
+        # Inspect decoded apktool network security config if available and not yet read.
+        apktool_nsc = work_dir / "apktool" / "res" / "xml" / "network_security_config.xml"
+        if not nsc_keys and apktool_nsc.is_file():
+            findings.extend(
+                analyze_network_security_config(
+                    apktool_nsc.read_text(encoding="utf-8", errors="replace"),
+                    source_path="res/xml/network_security_config.xml",
+                )
+            )
+
+        # Extract and inspect a bounded set of native .so libraries.
+        native_dir = work_dir / "native"
+        for so_key in _prioritize_native_libs(list(entries.keys()), ".so"):
+            try:
+                extracted = _safe_extract_zip_member(
+                    zf, entries[so_key], native_dir, MAX_NATIVE_EXTRACT_BYTES, budget
+                )
+            except _ArchiveSafetyError as exc:
+                gaps.append(str(exc))
+                continue
+            hardening = check_native_binary_hardening(extracted, "elf")
+            hardening_results.append(hardening)
+            findings.extend(hardening["findings"])
+            gaps.extend(hardening["gaps"])
+
+    if not tools_available["apktool"]:
+        gaps.append("apktool not installed: resource decoding skipped.")
+    if not tools_available["jadx"]:
+        gaps.append("jadx not installed: Java/Kotlin bytecode decompilation skipped.")
+    if not tools_available["apkid"]:
+        gaps.append("apkid not installed: packer and obfuscator fingerprinting skipped.")
+    if not tools_available["apksigner"]:
+        gaps.append("apksigner not installed: APK signature verification skipped.")
+    elif archive_path.suffix.lower() == ".apk":
+        sig_proc = _run_tool(["apksigner", "verify", "--print-certs", str(archive_path)])
+        if sig_proc is not None and sig_proc.returncode != 0:
+            gaps.append("apksigner verification failed for artifact.")
+
+    _attach_artifact(findings, artifact_label)
+    return {
+        "platforms": platforms,
+        "frameworks": _dedupe_preserve(frameworks),
+        "hermes_bytecode": hermes_bytecode,
+        "package_name": package_name,
+        "findings": findings,
+        "gaps": _dedupe_preserve(gaps),
+        "native_hardening": hardening_results,
+        "tools_available": tools_available,
+        "degraded_mode": bool(degraded_reason),
+    }
+
+
+def _inspect_bundle_container(
+    container_path: Path,
+    work_dir: Path,
+    *,
+    artifact_label: str,
+) -> dict[str, Any]:
+    """Inspect .xapk or .apks archive by safely extracting inner APKs (depth cap 1)."""
+    platforms: set[str] = {"android"}
+    frameworks: list[str] = []
+    findings: list[dict[str, Any]] = []
+    gaps: list[str] = []
+    hardening_results: list[dict[str, Any]] = []
+    hermes_bytecode = False
+    package_name: Optional[str] = None
+    tools_available: dict[str, bool] = {name: shutil.which(name) is not None for name in OPTIONAL_ANDROID_TOOLS}
+    budget = _ReadBudget()
+    splits_dir = work_dir / "splits"
+
+    inner_apks: list[Path] = []
+    with zipfile.ZipFile(container_path, "r") as zf:
+        entries = _select_safe_entries(zf, gaps)
+        if "manifest.json" in entries:
+            try:
+                raw_json = _safe_read_zip_member(
+                    zf, entries["manifest.json"], MAX_TEXT_ENTRY_BYTES, budget
+                )
+                meta = json.loads(raw_json.decode("utf-8", errors="replace"))
+                if isinstance(meta, dict) and meta.get("package_name"):
+                    package_name = str(meta["package_name"]).strip()
+            except (_ArchiveSafetyError, json.JSONDecodeError, ValueError) as exc:
+                gaps.append(f"Container manifest.json could not be read: {exc}")
+
+        apk_keys = sorted(
+            (k for k in entries if k.lower().endswith(".apk")),
+            key=lambda k: (0 if ("base" in k.lower() or "master" in k.lower() or (package_name and package_name.lower() in k.lower())) else 1, k),
+        )
+        for idx, apk_key in enumerate(apk_keys):
+            try:
+                extracted = _safe_extract_zip_member(
+                    zf, entries[apk_key], splits_dir, MAX_NESTED_APK_BYTES, budget
+                )
+                inner_apks.append(extracted)
+            except _ArchiveSafetyError as exc:
+                gaps.append(str(exc))
+            if idx >= 4:
+                if len(apk_keys) > 5:
+                    gaps.append(f"Inspected first 5 of {len(apk_keys)} inner APKs in container.")
+                break
+
+    if not inner_apks:
+        gaps.append("No inner APK files found inside container archive.")
+        return {
+            "platforms": platforms,
+            "frameworks": frameworks,
+            "hermes_bytecode": hermes_bytecode,
+            "package_name": package_name,
+            "findings": findings,
+            "gaps": _dedupe_preserve(gaps),
+            "native_hardening": hardening_results,
+            "tools_available": tools_available,
+            "degraded_mode": True,
+        }
+
+    for idx, inner_apk in enumerate(inner_apks):
+        try:
+            sub = _inspect_android_archive(
+                inner_apk,
+                work_dir / f"inner_{idx}",
+                artifact_label=artifact_label,
+            )
+        except zipfile.BadZipFile:
+            gaps.append(f"Inner APK is not a valid ZIP archive: {inner_apk.name}")
+            continue
+        platforms.update(sub["platforms"])
+        frameworks.extend(sub["frameworks"])
+        hermes_bytecode = hermes_bytecode or sub["hermes_bytecode"]
+        if not package_name and sub["package_name"]:
+            package_name = sub["package_name"]
+        findings.extend(sub["findings"])
+        gaps.extend(sub["gaps"])
+        hardening_results.extend(sub["native_hardening"])
+
+    return {
+        "platforms": platforms,
+        "frameworks": _dedupe_preserve(frameworks),
+        "hermes_bytecode": hermes_bytecode,
+        "package_name": package_name,
+        "findings": findings,
+        "gaps": _dedupe_preserve(gaps),
+        "native_hardening": hardening_results,
+        "tools_available": tools_available,
+        "degraded_mode": False,
+    }
+
+
+def _find_ipa_app_prefix(entries: dict[str, zipfile.ZipInfo]) -> Optional[str]:
+    for key in sorted(entries):
+        parts = key.split("/")
+        if len(parts) >= 2 and parts[0].lower() == "payload" and parts[1].lower().endswith(".app"):
+            return f"{parts[0]}/{parts[1]}/"
+    return None
+
+
+def _inspect_ipa_archive(
+    ipa_path: Path,
+    work_dir: Path,
+    *,
+    artifact_label: str,
+) -> dict[str, Any]:
+    platforms: set[str] = {"ios"}
+    frameworks: list[str] = []
+    findings: list[dict[str, Any]] = []
+    gaps: list[str] = []
+    hardening_results: list[dict[str, Any]] = []
+    hermes_bytecode = False
+    bundle_id: Optional[str] = None
+    tools_available = {name: shutil.which(name) is not None for name in OPTIONAL_IOS_TOOLS}
+    budget = _ReadBudget()
+
+    with zipfile.ZipFile(ipa_path, "r") as zf:
+        entries = _select_safe_entries(zf, gaps)
+        bundle_files = sorted(entries.keys())
+        app_prefix = _find_ipa_app_prefix(entries)
+        if not app_prefix:
+            gaps.append("No Payload/*.app directory found inside IPA archive.")
+            return {
+                "platforms": platforms,
+                "frameworks": frameworks,
+                "hermes_bytecode": False,
+                "bundle_id": None,
+                "findings": [],
+                "gaps": _dedupe_preserve(gaps),
+                "native_hardening": [],
+                "tools_available": tools_available,
+                "degraded_mode": True,
+            }
+
+        lowered_keys = [k.lower() for k in bundle_files]
+        if any(
+            "flutter.framework" in k or "app.framework" in k or "flutter_assets/" in k
+            for k in lowered_keys
+        ):
+            platforms.add("flutter")
+            frameworks.append("flutter")
+
+        if any("hermes.framework" in k or k.endswith("/main.jsbundle") for k in lowered_keys):
+            platforms.add("react-native")
+            frameworks.append("react-native")
+
+        for key in bundle_files:
+            lower = key.lower()
+            if lower.endswith("/main.jsbundle") or lower.endswith(".hbc"):
+                try:
+                    with zf.open(entries[key], "r") as stream:
+                        head = stream.read(len(HERMES_MAGIC))
+                except (OSError, zipfile.BadZipFile):
+                    head = b""
+                if head.startswith(HERMES_MAGIC):
+                    hermes_bytecode = True
+                    platforms.add("react-native")
+                    if "react-native" not in frameworks:
+                        frameworks.append("react-native")
+
+        if any("public/capacitor.config.json" in k or "/public/index.html" in k for k in lowered_keys):
+            platforms.add("capacitor")
+            frameworks.append("capacitor")
+        elif any("/www/cordova.js" in k for k in lowered_keys):
+            platforms.add("capacitor")
+            frameworks.append("cordova")
+
+        info_key = f"{app_prefix}Info.plist"
+        plist_data: Optional[dict[str, Any]] = None
+        executable_name: Optional[str] = None
+        if info_key in entries:
+            try:
+                raw_plist = _safe_read_zip_member(
+                    zf, entries[info_key], MAX_PLIST_BYTES, budget
+                )
+                if _ENTITY_DECL_RE.search(raw_plist):
+                    raise ValueError("Info.plist contains disallowed ENTITY declarations.")
+                parsed_plist = plistlib.loads(raw_plist)
+                if isinstance(parsed_plist, dict):
+                    plist_data = parsed_plist
+                    raw_bid = parsed_plist.get("CFBundleIdentifier")
+                    if raw_bid:
+                        bundle_id = str(raw_bid).strip()
+                    raw_exec = parsed_plist.get("CFBundleExecutable")
+                    if raw_exec:
+                        executable_name = str(raw_exec).strip()
+                    findings.extend(
+                        analyze_ios_info_plist(parsed_plist, bundle_files, source_path=info_key)
+                    )
+            except (_ArchiveSafetyError, plistlib.InvalidFileException, ValueError, expat.ExpatError) as exc:
+                gaps.append(f"Info.plist could not be parsed cleanly: {exc}")
+        else:
+            gaps.append(f"Missing {info_key} in IPA archive.")
+
+        entitlements: Optional[dict[str, Any]] = None
+        ent_source = f"{app_prefix}embedded.mobileprovision"
+        if ent_source in entries:
+            try:
+                mp_bytes = _safe_read_zip_member(
+                    zf, entries[ent_source], MAX_PLIST_BYTES, budget
+                )
+                entitlements = extract_embedded_mobileprovision_entitlements(mp_bytes)
+            except _ArchiveSafetyError as exc:
+                gaps.append(str(exc))
+
+        # Inspect main Mach-O executable if present.
+        app_stem = PurePosixPath(app_prefix.rstrip("/")).stem
+        exec_candidates = _dedupe_preserve(
+            [
+                f"{app_prefix}{executable_name}" if executable_name else "",
+                f"{app_prefix}{app_stem}",
+            ]
+        )
+        macho_key = next((k for k in exec_candidates if k in entries), None)
+        extracted_macho: Optional[Path] = None
+        if macho_key:
+            try:
+                extracted_macho = _safe_extract_zip_member(
+                    zf, entries[macho_key], work_dir / "macho", MAX_NATIVE_EXTRACT_BYTES, budget
+                )
+            except _ArchiveSafetyError as exc:
+                gaps.append(str(exc))
+
+        if tools_available["codesign"] and extracted_macho is not None:
+            cs_proc = _run_tool(["codesign", "-d", "--entitlements", ":-", str(extracted_macho)])
+            if cs_proc is not None and cs_proc.returncode == 0 and cs_proc.stdout.strip():
+                try:
+                    cs_bytes = cs_proc.stdout.encode("utf-8", errors="replace")
+                    if not _ENTITY_DECL_RE.search(cs_bytes):
+                        cs_ent = plistlib.loads(cs_bytes)
+                        if isinstance(cs_ent, dict):
+                            entitlements = cs_ent
+                            ent_source = macho_key or ent_source
+                except (plistlib.InvalidFileException, ValueError, expat.ExpatError):
+                    pass
+        elif not tools_available["codesign"]:
+            if entitlements is not None:
+                gaps.append(
+                    "codesign not installed: entitlements read from embedded.mobileprovision XML instead."
+                )
+            else:
+                gaps.append("codesign not installed: code-signature entitlements could not be extracted.")
+
+        if entitlements is not None:
+            findings.extend(analyze_entitlements_plist(entitlements, source_path=ent_source))
+        elif f"{app_prefix}embedded.mobileprovision" not in entries:
+            gaps.append("No embedded.mobileprovision found in IPA bundle.")
+
+        if extracted_macho is not None:
+            hardening = check_native_binary_hardening(extracted_macho, "macho")
+            hardening_results.append(hardening)
+            findings.extend(hardening["findings"])
+            gaps.extend(hardening["gaps"])
+
+    if not tools_available["otool"]:
+        gaps.append("otool not installed: Mach-O header inspection fell back to lief/rabin2 if available.")
+    if not tools_available["plutil"]:
+        # plistlib already parses binary and XML plists cross-platform; mention only as informational gap.
+        gaps.append("plutil not installed: parsed plists with Python stdlib plistlib instead.")
+
+    _attach_artifact(findings, artifact_label)
+    return {
+        "platforms": platforms,
+        "frameworks": _dedupe_preserve(frameworks),
+        "hermes_bytecode": hermes_bytecode,
+        "bundle_id": bundle_id,
+        "findings": findings,
+        "gaps": _dedupe_preserve(gaps),
+        "native_hardening": hardening_results,
+        "tools_available": tools_available,
+        "degraded_mode": False,
+    }
+
+
+def inspect_binary(artifact_path: Path, work_dir: Path) -> dict[str, Any]:
+    """Inspect a mobile binary (.apk, .aab, .xapk, .apks, .ipa) without modifying it."""
+    artifact = Path(artifact_path).expanduser().resolve()
+    if not artifact.exists():
+        raise FileNotFoundError(f"Binary artifact does not exist: {artifact}")
+    if not artifact.is_file():
+        raise ValueError(f"Binary artifact path is not a file: {artifact}")
+
+    work = Path(work_dir).expanduser().resolve()
+    work.mkdir(parents=True, exist_ok=True)
+    ext = artifact.suffix.lower().lstrip(".")
+    artifact_label = artifact.name
+
+    if ext == "apk":
+        details = _inspect_android_archive(artifact, work, artifact_label=artifact_label)
+    elif ext == "aab":
+        if shutil.which("bundletool"):
+            out_apks = work / f"{artifact.stem}-universal.apks"
+            proc = _run_tool(
+                [
+                    "bundletool",
+                    "build-apks",
+                    f"--bundle={artifact}",
+                    f"--output={out_apks}",
+                    "--mode=universal",
+                ],
+                timeout=90,
+            )
+            if proc is not None and proc.returncode == 0 and out_apks.is_file():
+                details = _inspect_bundle_container(
+                    out_apks, work / "aab_apks", artifact_label=artifact_label
+                )
+            else:
+                details = _inspect_android_archive(
+                    artifact,
+                    work,
+                    artifact_label=artifact_label,
+                    prefix="base/",
+                    degraded_reason=(
+                        "bundletool failed to convert .aab to APK; inspecting archive directly in degraded mode."
+                    ),
+                )
+        else:
+            details = _inspect_android_archive(
+                artifact,
+                work,
+                artifact_label=artifact_label,
+                prefix="base/",
+                degraded_reason=(
+                    "bundletool not installed: inspecting .aab archive directly in degraded mode."
+                ),
+            )
+    elif ext in ("xapk", "apks"):
+        details = _inspect_bundle_container(artifact, work, artifact_label=artifact_label)
+    elif ext == "ipa":
+        details = _inspect_ipa_archive(artifact, work, artifact_label=artifact_label)
+    else:
+        raise ValueError(
+            f"Unsupported artifact format '.{ext}'. Expected one of: .apk, .aab, .xapk, .apks, .ipa."
+        )
+
+    hermes_bytecode = bool(details.get("hermes_bytecode", False))
+    return {
+        "tool": "binary_inspect",
+        "artifact": str(artifact),
+        "platforms_detected": _ordered_platforms(details["platforms"]),
+        "frameworks": details["frameworks"],
+        "hermes_bytecode": hermes_bytecode,
+        "findings": details["findings"],
+        "gaps": _dedupe_preserve(details["gaps"]),
+        "metadata": {
+            "format": ext,
+            "hermes_bytecode": hermes_bytecode,
+            "bundle_id": details.get("bundle_id"),
+            "package_name": details.get("package_name"),
+            "native_hardening": details.get("native_hardening", []),
+            "tools_available": details.get("tools_available", {}),
+            "degraded_mode": bool(details.get("degraded_mode", False)),
+        },
+    }
+
+
+def _parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
+    parser = argparse.ArgumentParser(
+        description=(
+            "Inspect an Android or iOS binary artifact (.apk, .aab, .xapk, .apks, .ipa) "
+            "locally and write findings JSON."
+        )
+    )
+    parser.add_argument(
+        "--file",
+        required=True,
+        help="Path to the mobile binary artifact.",
+    )
+    parser.add_argument(
+        "--out",
+        required=True,
+        help="Output JSON path for the binary_inspect report.",
+    )
+    parser.add_argument(
+        "--work",
+        default=".bullet/work",
+        help="Temporary working directory for safe extraction (default: .bullet/work).",
+    )
+    return parser.parse_args(argv)
+
+
+def main(argv: Optional[Sequence[str]] = None) -> int:
+    args = _parse_args(argv)
+    try:
+        report = inspect_binary(Path(args.file), Path(args.work))
+    except (FileNotFoundError, ValueError, zipfile.BadZipFile) as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 1
+
+    out_path = Path(args.out).expanduser()
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    out_path.write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

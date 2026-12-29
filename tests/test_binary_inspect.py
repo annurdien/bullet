@@ -1,0 +1,484 @@
+from __future__ import annotations
+
+import json
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+import unittest
+from unittest import mock
+import zipfile
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
+SCRIPTS_DIR = REPO_ROOT / "skills" / "bullet-audit" / "scripts"
+BINARY_INSPECT_PATH = SCRIPTS_DIR / "binary_inspect.py"
+FIXTURES_DIR = REPO_ROOT / "tests" / "fixtures"
+
+for _p in (str(SCRIPTS_DIR), str(REPO_ROOT)):
+    if _p not in sys.path:
+        sys.path.insert(0, _p)
+
+import binary_inspect  # noqa: E402
+from tests.fixtures.synthetic_builders import (  # noqa: E402
+    build_android_manifest_xml,
+    build_ios_info_plist,
+    build_mobileprovision_bytes,
+    build_network_security_config_xml,
+    build_synthetic_aab,
+    build_synthetic_apk,
+    build_synthetic_apks,
+    build_synthetic_ipa,
+    build_synthetic_xapk,
+)
+
+
+def _assert_finding_shape(tc: unittest.TestCase, finding: dict) -> None:
+    for key in (
+        "rule_id",
+        "title",
+        "severity",
+        "confidence",
+        "platform",
+        "layer",
+        "description",
+        "evidence",
+        "location",
+        "source_tool",
+    ):
+        tc.assertIn(key, finding, f"missing key {key} in finding {finding}")
+    tc.assertEqual(finding["source_tool"], "binary_inspect")
+    loc = finding["location"]
+    for loc_key in ("file", "symbol", "component", "artifact"):
+        tc.assertIn(loc_key, loc, f"missing location.{loc_key} in finding {finding}")
+
+
+class TestAndroidManifestAndNSC(unittest.TestCase):
+    def test_vulnerable_manifest_skips_launcher_activity(self) -> None:
+        xml_text = build_android_manifest_xml(
+            debuggable=True,
+            allow_backup=True,
+            uses_cleartext=True,
+            include_launcher=True,
+            launcher_exported=True,
+            exported_components=[
+                {"tag": "activity", "name": ".DeepLinkActivity", "exported": True},
+                {"tag": "service", "name": ".SyncService", "exported": True},
+                {"tag": "receiver", "name": ".AlarmReceiver", "exported": True},
+                {
+                    "tag": "provider",
+                    "name": ".DataProvider",
+                    "exported": True,
+                    "authorities": "com.example.demo.provider",
+                },
+                {
+                    "tag": "service",
+                    "name": ".ProtectedService",
+                    "exported": True,
+                    "permission": "com.example.demo.BIND",
+                },
+                {
+                    "tag": "activity",
+                    "name": ".InternalActivity",
+                    "exported": False,
+                },
+                {
+                    "tag": "provider",
+                    "name": ".ReadOnlyProtectedProvider",
+                    "exported": True,
+                    "readPermission": "com.example.demo.READ",
+                },
+                {
+                    "tag": "provider",
+                    "name": ".FullyProtectedProvider",
+                    "exported": True,
+                    "readPermission": "com.example.demo.READ",
+                    "writePermission": "com.example.demo.WRITE",
+                },
+            ],
+        )
+
+        findings = binary_inspect.analyze_android_manifest_xml(xml_text)
+        for item in findings:
+            _assert_finding_shape(self, item)
+
+        rule_ids = {f["rule_id"] for f in findings}
+        self.assertIn("android_manifest_debuggable", rule_ids)
+        self.assertIn("android_manifest_allow_backup", rule_ids)
+        self.assertIn("android_manifest_missing_data_extraction_rules", rule_ids)
+        self.assertIn("android_manifest_cleartext_traffic", rule_ids)
+
+        exported_components = {
+            f["location"]["component"]
+            for f in findings
+            if f["rule_id"].startswith("android_manifest_exported_")
+        }
+        self.assertIn(".DeepLinkActivity", exported_components)
+        self.assertIn(".SyncService", exported_components)
+        self.assertIn(".AlarmReceiver", exported_components)
+        self.assertIn(".DataProvider", exported_components)
+        self.assertIn(".ReadOnlyProtectedProvider", exported_components)
+        self.assertNotIn(".MainActivity", exported_components)
+        self.assertNotIn(".ProtectedService", exported_components)
+        self.assertNotIn(".InternalActivity", exported_components)
+        self.assertNotIn(".FullyProtectedProvider", exported_components)
+
+    def test_safe_manifest_has_no_findings(self) -> None:
+        xml_text = build_android_manifest_xml(
+            debuggable=False,
+            allow_backup=False,
+            uses_cleartext=False,
+            include_launcher=True,
+            launcher_exported=True,
+            exported_components=[
+                {"tag": "service", "name": ".PrivateService", "exported": False},
+            ],
+        )
+        findings = binary_inspect.analyze_android_manifest_xml(xml_text)
+        self.assertEqual(findings, [])
+
+    def test_network_security_config_findings_and_debug_override_ignored(self) -> None:
+        xml_text = build_network_security_config_xml(
+            cleartext_base=True,
+            trust_user_certs=True,
+            domain_cleartext=["api.example.com", "localhost"],
+            pin_set=["AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="],
+            pin_expiration=None,
+            debug_override_user_certs=True,
+        )
+        findings = binary_inspect.analyze_network_security_config(xml_text)
+        for item in findings:
+            _assert_finding_shape(self, item)
+
+        rule_ids = {f["rule_id"] for f in findings}
+        self.assertIn("android_nsc_base_cleartext_permitted", rule_ids)
+        self.assertIn("android_nsc_base_trust_user_certs", rule_ids)
+        self.assertIn("android_nsc_domain_cleartext_permitted", rule_ids)
+        self.assertIn("android_nsc_pin_set_no_expiration", rule_ids)
+
+        domain_findings = [
+            f for f in findings if f["rule_id"] == "android_nsc_domain_cleartext_permitted"
+        ]
+        self.assertEqual(len(domain_findings), 1)
+        self.assertIn("api.example.com", domain_findings[0]["evidence"])
+        self.assertNotIn("localhost", domain_findings[0]["evidence"])
+
+        # Debug override alone should not produce a finding.
+        debug_only = build_network_security_config_xml(
+            cleartext_base=False,
+            trust_user_certs=False,
+            debug_override_user_certs=True,
+        )
+        self.assertEqual(binary_inspect.analyze_network_security_config(debug_only), [])
+
+
+class TestIOSPlistAndEntitlements(unittest.TestCase):
+    def test_ios_info_plist_findings(self) -> None:
+        plist_data = build_ios_info_plist(
+            allows_arbitrary_loads=True,
+            allows_arbitrary_loads_in_web_content=True,
+            exception_domains={
+                "insecure.example.com": {
+                    "NSIncludesSubdomains": True,
+                    "NSExceptionAllowsInsecureHTTPLoads": True,
+                    "NSExceptionMinimumTLSVersion": "TLSv1.0",
+                },
+                "strict.example.com": {
+                    "NSExceptionMinimumTLSVersion": "TLSv1.2",
+                    "NSExceptionRequiresForwardSecrecy": True,
+                },
+            },
+            url_schemes=["myapp", "myapp-auth"],
+            file_sharing_enabled=True,
+        )
+        findings = binary_inspect.analyze_ios_info_plist(
+            plist_data,
+            bundle_files=["Payload/Demo.app/Info.plist", "Payload/Demo.app/Demo"],
+        )
+        for item in findings:
+            _assert_finding_shape(self, item)
+
+        rule_ids = {f["rule_id"] for f in findings}
+        self.assertIn("ios_ats_allows_arbitrary_loads", rule_ids)
+        self.assertIn("ios_ats_allows_arbitrary_loads_web_content", rule_ids)
+        self.assertIn("ios_ats_broad_exception_domain", rule_ids)
+        self.assertIn("ios_custom_url_schemes", rule_ids)
+        self.assertIn("ios_missing_privacy_manifest", rule_ids)
+        self.assertIn("ios_ui_file_sharing_enabled", rule_ids)
+
+        domain_comps = {
+            f["location"]["component"]
+            for f in findings
+            if f["rule_id"] == "ios_ats_broad_exception_domain"
+        }
+        self.assertEqual(domain_comps, {"insecure.example.com"})
+
+    def test_ios_info_plist_with_privacy_manifest(self) -> None:
+        plist_data = build_ios_info_plist(
+            allows_arbitrary_loads=False,
+            allows_arbitrary_loads_in_web_content=False,
+            url_schemes=[],
+            file_sharing_enabled=False,
+        )
+        findings = binary_inspect.analyze_ios_info_plist(
+            plist_data,
+            bundle_files=["Payload/Demo.app/Info.plist", "Payload/Demo.app/PrivacyInfo.xcprivacy"],
+        )
+        self.assertEqual(findings, [])
+
+    def test_entitlements_and_mobileprovision_extraction(self) -> None:
+        raw_entitlements = {
+            "get-task-allow": True,
+            "com.apple.security.get-task-allow": True,
+            "keychain-access-groups": ["ABCDE12345.*", "ABCDE12345.com.example.demo"],
+            "com.apple.developer.associated-domains": [
+                "applinks:*.example.com",
+                "applinks:app.example.com",
+            ],
+        }
+        mp_bytes = build_mobileprovision_bytes(raw_entitlements)
+        extracted = binary_inspect.extract_embedded_mobileprovision_entitlements(mp_bytes)
+        self.assertEqual(extracted, raw_entitlements)
+
+        self.assertIsNone(binary_inspect.extract_embedded_mobileprovision_entitlements(b"not a profile"))
+        self.assertIsNone(
+            binary_inspect.extract_embedded_mobileprovision_entitlements(b"<?xml><broken</plist>")
+        )
+
+        findings = binary_inspect.analyze_entitlements_plist(extracted)
+        for item in findings:
+            _assert_finding_shape(self, item)
+        rule_ids = {f["rule_id"] for f in findings}
+        self.assertIn("ios_entitlement_get_task_allow", rule_ids)
+        self.assertIn("ios_entitlement_security_get_task_allow", rule_ids)
+        self.assertIn("ios_entitlement_broad_keychain_access", rule_ids)
+        self.assertIn("ios_entitlement_wildcard_associated_domains", rule_ids)
+
+
+class TestInspectBinary(unittest.TestCase):
+    def test_inspect_flutter_apk_with_manifest_and_nsc(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            manifest = build_android_manifest_xml(
+                debuggable=True,
+                allow_backup=True,
+                uses_cleartext=True,
+                network_security_config="@xml/network_security_config",
+                exported_components=[
+                    {"tag": "activity", "name": ".ExportedView", "exported": True},
+                    {"tag": "service", "name": ".ExportedWorker", "exported": True},
+                ],
+            )
+            nsc = build_network_security_config_xml(trust_user_certs=True)
+            apk = build_synthetic_apk(
+                root / "flutter-demo.apk",
+                manifest_xml=manifest,
+                network_security_xml=nsc,
+                flutter=True,
+            )
+            report = binary_inspect.inspect_binary(apk, root / "work")
+
+            self.assertEqual(report["tool"], "binary_inspect")
+            self.assertIn("android", report["platforms_detected"])
+            self.assertIn("flutter", report["platforms_detected"])
+            self.assertIn("flutter", report["frameworks"])
+            self.assertFalse(report["hermes_bytecode"])
+            self.assertIsInstance(report["gaps"], list)
+
+            rule_ids = {f["rule_id"] for f in report["findings"]}
+            self.assertIn("android_manifest_debuggable", rule_ids)
+            self.assertIn("android_manifest_allow_backup", rule_ids)
+            self.assertIn("android_manifest_cleartext_traffic", rule_ids)
+            self.assertIn("android_nsc_base_trust_user_certs", rule_ids)
+            for item in report["findings"]:
+                _assert_finding_shape(self, item)
+                self.assertEqual(item["location"]["artifact"], "flutter-demo.apk")
+
+    def test_inspect_react_native_hermes_apk(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            apk = build_synthetic_apk(root / "rn-demo.apk", react_native_hermes=True)
+            report = binary_inspect.inspect_binary(apk, root / "work")
+
+            self.assertIn("android", report["platforms_detected"])
+            self.assertIn("react-native", report["platforms_detected"])
+            self.assertIn("react-native", report["frameworks"])
+            self.assertTrue(report["hermes_bytecode"])
+            self.assertTrue(report["metadata"]["hermes_bytecode"])
+
+    def test_inspect_capacitor_apk(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            apk = build_synthetic_apk(root / "cap-demo.apk", capacitor=True)
+            report = binary_inspect.inspect_binary(apk, root / "work")
+
+            self.assertIn("android", report["platforms_detected"])
+            self.assertIn("capacitor", report["platforms_detected"])
+            self.assertIn("capacitor", report["frameworks"])
+
+    def test_inspect_ipa_with_xml_and_binary_plist(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            plist = build_ios_info_plist(
+                allows_arbitrary_loads=True,
+                url_schemes=["demopay"],
+            )
+            for fmt in ("xml", "binary"):
+                with self.subTest(plist_format=fmt):
+                    ipa = build_synthetic_ipa(
+                        root / f"demo-{fmt}.ipa",
+                        info_plist=plist,
+                        plist_format=fmt,
+                        include_privacy_manifest=False,
+                        entitlements={"get-task-allow": True},
+                        include_mobileprovision=True,
+                    )
+                    report = binary_inspect.inspect_binary(ipa, root / f"work-{fmt}")
+
+                    self.assertEqual(report["tool"], "binary_inspect")
+                    self.assertIn("ios", report["platforms_detected"])
+                    self.assertEqual(report["metadata"]["bundle_id"], "com.example.demo")
+                    rule_ids = {f["rule_id"] for f in report["findings"]}
+                    self.assertIn("ios_ats_allows_arbitrary_loads", rule_ids)
+                    self.assertIn("ios_custom_url_schemes", rule_ids)
+                    self.assertIn("ios_missing_privacy_manifest", rule_ids)
+                    self.assertIn("ios_entitlement_get_task_allow", rule_ids)
+                    for item in report["findings"]:
+                        _assert_finding_shape(self, item)
+                        self.assertEqual(item["location"]["artifact"], f"demo-{fmt}.ipa")
+
+    def test_inspect_aab_degrades_cleanly_without_bundletool(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            aab = build_synthetic_aab(root / "demo.aab", flutter=True)
+            with mock.patch("binary_inspect.shutil.which", return_value=None):
+                report = binary_inspect.inspect_binary(aab, root / "work")
+
+            self.assertEqual(report["tool"], "binary_inspect")
+            self.assertIn("android", report["platforms_detected"])
+            self.assertIn("flutter", report["platforms_detected"])
+            self.assertTrue(report["metadata"]["degraded_mode"])
+            self.assertTrue(any("bundletool" in gap.lower() for gap in report["gaps"]))
+            rule_ids = {f["rule_id"] for f in report["findings"]}
+            self.assertIn("android_manifest_cleartext_traffic", rule_ids)
+
+    def test_inspect_xapk_and_apks(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            xapk = build_synthetic_xapk(root / "demo.xapk")
+            xapk_report = binary_inspect.inspect_binary(xapk, root / "work-xapk")
+            self.assertIn("android", xapk_report["platforms_detected"])
+            self.assertEqual(xapk_report["metadata"]["package_name"], "com.example.demo")
+            self.assertTrue(any(f["rule_id"] == "android_manifest_debuggable" for f in xapk_report["findings"]))
+
+            apks = build_synthetic_apks(root / "demo.apks")
+            apks_report = binary_inspect.inspect_binary(apks, root / "work-apks")
+            self.assertIn("android", apks_report["platforms_detected"])
+            self.assertTrue(any(f["rule_id"] == "android_manifest_debuggable" for f in apks_report["findings"]))
+
+    def test_zip_slip_members_are_rejected(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            escaped = root / "pwned.txt"
+            bad_apk = root / "evil.apk"
+            with zipfile.ZipFile(bad_apk, "w") as zf:
+                zf.writestr("../pwned.txt", b"escape")
+                zf.writestr("..\\pwned2.txt", b"escape2")
+                zf.writestr("/tmp/abs_pwned.txt", b"escape3")
+                zf.writestr("lib/arm64-v8a/../../evil.so", b"\x7fELF")
+                zf.writestr("AndroidManifest.xml", build_android_manifest_xml(debuggable=False, allow_backup=False, uses_cleartext=False))
+
+            work_dir = root / "work"
+            report = binary_inspect.inspect_binary(bad_apk, work_dir)
+            self.assertFalse(escaped.exists())
+            self.assertFalse((root / "pwned2.txt").exists())
+            self.assertTrue(any("unsafe" in gap.lower() or "zip slip" in gap.lower() for gap in report["gaps"]))
+
+    def test_native_hardening_records_gap_when_tools_missing(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            bin_path = Path(tmp) / "libapp.so"
+            bin_path.write_bytes(b"\x7fELFstub")
+            with mock.patch("binary_inspect.shutil.which", return_value=None), mock.patch.dict(
+                sys.modules, {"lief": None}
+            ):
+                result = binary_inspect.check_native_binary_hardening(bin_path, "elf")
+            self.assertEqual(result["kind"], "elf")
+            self.assertIsNone(result["tool_used"])
+            self.assertTrue(len(result["gaps"]) >= 1)
+
+    def test_native_hardening_readelf_detects_executable_stack_and_missing_relro(self) -> None:
+        readelf_out = (
+            "ELF Header:\n"
+            "  Type:                              EXEC (Executable file)\n"
+            "Program Headers:\n"
+            "  Type           Offset   VirtAddr   PhysAddr   FileSiz MemSiz  Flg Align\n"
+            "  GNU_STACK      0x000000 0x00000000 0x00000000 0x00000 0x00000 RE  0x10\n"
+        )
+        fake_proc = subprocess.CompletedProcess(
+            args=["readelf"], returncode=0, stdout=readelf_out, stderr=""
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            bin_path = Path(tmp) / "libvuln.so"
+            bin_path.write_bytes(b"\x7fELFstub")
+            with mock.patch.dict(sys.modules, {"lief": None}), mock.patch(
+                "binary_inspect.shutil.which",
+                side_effect=lambda name: "/usr/bin/readelf" if name == "readelf" else None,
+            ), mock.patch("binary_inspect._run_tool", return_value=fake_proc):
+                result = binary_inspect.check_native_binary_hardening(bin_path, "elf")
+
+        self.assertEqual(result["tool_used"], "readelf")
+        self.assertFalse(result["checks"]["pie"])
+        self.assertFalse(result["checks"]["nx"])
+        self.assertEqual(result["checks"]["relro"], "none")
+        self.assertFalse(result["checks"]["stack_canary"])
+        rule_ids = {f["rule_id"] for f in result["findings"]}
+        self.assertEqual(
+            rule_ids,
+            {
+                "native_elf_no_pie",
+                "native_elf_executable_stack",
+                "native_elf_no_relro",
+                "native_elf_no_stack_canary",
+            },
+        )
+
+    def test_cli_help_and_run(self) -> None:
+        help_proc = subprocess.run(
+            [sys.executable, str(BINARY_INSPECT_PATH), "--help"],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(help_proc.returncode, 0)
+        self.assertIn("--file", help_proc.stdout)
+        self.assertIn("--out", help_proc.stdout)
+        self.assertIn("--work", help_proc.stdout)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            apk = build_synthetic_apk(root / "cli.apk", flutter=True)
+            out_json = root / "out" / "binary-findings.json"
+            work_dir = root / "work"
+            proc = subprocess.run(
+                [
+                    sys.executable,
+                    str(BINARY_INSPECT_PATH),
+                    "--file",
+                    str(apk),
+                    "--out",
+                    str(out_json),
+                    "--work",
+                    str(work_dir),
+                ],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            self.assertTrue(out_json.is_file())
+            payload = json.loads(out_json.read_text(encoding="utf-8"))
+            self.assertEqual(payload["tool"], "binary_inspect")
+            self.assertIn("flutter", payload["platforms_detected"])
+
+
+if __name__ == "__main__":
+    unittest.main()
