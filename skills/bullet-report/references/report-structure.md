@@ -1,0 +1,97 @@
+# Report Structure, Scoring, and PDF Engine Guide
+
+Use this reference when running `skills/bullet-report/scripts/generate_report.py` to turn `.bullet/bullet-findings.json` into a print-ready PDF deliverable (works both immediately after `bullet-audit` and after `bullet-resolve` when remediation proof exists).
+
+## 1. Choosing a Report Profile (`--profile`)
+
+| Profile | Best Audience | Sections Included |
+| :--- | :--- | :--- |
+| `full` *(default)* | Engineering leads, AppSec teams, and executive sponsors needing one complete artifact | Cover page, Executive Summary & Risk Scorecard (with inline SVG Severity Distribution chart), Remediation Progress Summary (when fixes exist), Assessment Scope & Coverage/Gaps table, OWASP MASVS v2.1.0 8-Category Compliance Matrix, Detailed Technical Findings grouped by severity (with redacted evidence, remediation guidance, and verification proof), Appendix A (Dismissed / False Positives Audit Trail), Appendix B (Methodology & Standards). |
+| `executive` | Leadership, founders, product owners, and board briefings | Cover page, Executive Summary & Risk Scorecard, Remediation Progress Summary (when fixes exist), and Critical/High Executive Highlights. Omits low-level code excerpts and full compliance appendices. |
+| `compliance` | Auditors, GRC teams, and third-party vendor security reviews | Cover page, OWASP MASVS v2.1.0 + MASWE v1.0.0 Compliance Matrix (with chart), Remediation Progress Summary, Assessment Scope & Coverage/Gaps table, and Appendices A & B. |
+
+## 2. Exact CLI Invocation and Branding Flags
+
+Always invoke explicitly with `python3`:
+
+```bash
+python3 scripts/generate_report.py \
+  --findings /path/to/target/.bullet/bullet-findings.json \
+  --out /path/to/target/.bullet/bullet-security-report.pdf \
+  --profile full \
+  --narrative /path/to/target/.bullet/report-narrative.json \
+  --client "Acme Health" \
+  --app-name "Acme Mobile" \
+  --app-version "4.2.1 (4210)" \
+  --assessor "AppSec Team" \
+  --classification "Confidential" \
+  --html \
+  --strict-copy
+```
+
+Flag reference:
+
+- `--findings` *(required)*: path to `.bullet/bullet-findings.json`.
+- `--out` *(required)*: destination PDF file path.
+- `--profile`: `full`, `executive`, or `compliance` (default: `full`).
+- `--narrative`: optional JSON overlay containing dual-voice copy (`executive_summary`, `key_decisions`, `finding_notes`). See `writing-voice.md`.
+- `--client`: client or organization name displayed on the cover (default when omitted: `Unspecified Client`).
+- `--app-name`: application display name (default: target directory/artifact basename).
+- `--app-version`: version string such as `4.2.1 (4210)` (default: `Not specified`).
+- `--assessor`: assessor name or team (default: `Bullet Security Assessment`).
+- `--classification`: cover banner classification label (default: `Confidential`).
+- `--html`: also save the standalone, CSP-hardened HTML alongside the PDF.
+- `--engine`: `auto`, `weasyprint`, `chromium`, `wkhtmltopdf`, or `stdlib` (default: `auto`).
+- `--strict-copy`: fail with a non-zero exit code if the built-in antislop copy linter finds violations in `--narrative` or branding fields.
+- `--no-antislop-check`: skip antislop copy linting (use only when rendering owner-supplied legal boilerplate that cannot be edited).
+
+## 3. Risk Score and Grade Formula
+
+`compute_risk_posture()` in `generate_report.py` calculates the score deterministically from **open, confirmed/untriaged/needs_manual_check** findings (`false_positive`, `verified_fixed`, and `wont_fix` findings are excluded from open penalty counts):
+
+```text
+penalty = (critical * 25) + (high * 12) + (medium * 5) + (low * 2) + (info * 0)
+score   = max(0, min(100, 100 - penalty))
+```
+
+Grade thresholds:
+
+| Grade | Rule |
+| :--- | :--- |
+| `A` | `score >= 90` AND `open_critical == 0` |
+| `B` | `score >= 80` AND `open_critical == 0` |
+| `C` | `score >= 65` (also caps any build with `open_critical > 0` and `score >= 65` at `C`) |
+| `D` | `score >= 45` |
+| `F` | `score < 45` |
+
+Per-category MASVS v2.1.0 status badges (across all 8 categories):
+
+- `fail`: highest open finding in category is `critical` or `high`.
+- `warn`: highest open finding in category is `medium` or `low`.
+- `info`: only `info` open findings exist.
+- `pass`: zero open findings mapped to that category.
+
+Never override or hand-edit scores inside narrative text. Always quote the exact measured score, grade, and counts produced from `bullet-findings.json`.
+
+## 4. Security Hardening Built into Report Rendering
+
+- **Secret re-redaction:** All finding fields, branding fields, and narrative text pass through `redact_secrets()` before HTML or PDF rendering.
+- **Strict HTML escaping & CSP:** All dynamic values are escaped and HTML embeds `<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; img-src data:;">`, preventing malicious strings inside audited APKs/IPAs from executing script or loading remote resources.
+- **Hardened subprocess flags:** Headless Chromium runs with `--headless --disable-gpu --no-pdf-header-footer` and an isolated temporary user data directory (`60`s timeout). `wkhtmltopdf` runs with `--disable-javascript --disable-external-links --disable-local-file-access` (`60`s timeout).
+- **Output validation:** Confirms the PDF exists, begins with `%PDF-`, and contains at least one page (`/Type /Page`).
+
+## 5. PDF Engine Hierarchy and Troubleshooting
+
+When `--engine auto` is used, `generate_report.py` selects the first available renderer in this order:
+
+1. **`weasyprint`**: Best CSS Paged Media fidelity (`@page` running headers, footers, page counters, crisp SVG charts).
+2. **`chromium`**: Auto-detects `google-chrome`, `chromium`, `chromium-browser`, `msedge`, or `brave-browser` on `PATH`, plus macOS app bundles under `/Applications/Google Chrome.app/...`, `/Applications/Chromium.app/...`, and `/Applications/Microsoft Edge.app/...`.
+3. **`wkhtmltopdf`**: Legacy HTML-to-PDF renderer with JS, external links, and local file access disabled.
+4. **`stdlib`**: Built-in pure-Python PDF 1.4 vector writer (zero external dependencies). Renders banners, severity badges, scorecard, MASVS table, wrapped Helvetica/Courier finding cards, and page footers. Always succeeds even in minimal containers.
+
+### Troubleshooting
+
+- **Output used `stdlib` and looks simpler than HTML/SVG print:** Install WeasyPrint (`pip install weasyprint` plus system Pango/Cairo libraries) or ensure Google Chrome / Chromium is installed, then rerun with `--engine auto` or `--engine chromium`. You can also pass `--html` to inspect or print the hardened HTML manually.
+- **WeasyPrint import fails with missing `libpango` / `libcairo` / `gobject`:** On macOS, verify Homebrew `pango` and `cairo` libraries are on the dynamic loader path; on Debian/Ubuntu, install `libpango-1.0-0`, `libpangoft2-1.0-0`, and `libcairo2`. Or switch to `--engine chromium`.
+- **Chromium times out after 60s or exits non-zero inside Docker:** Confirm Chromium has a writable temp directory and sufficient `/dev/shm`. Retry with `--engine weasyprint` or `--engine stdlib`.
+- **PDF missing pages or non-zero exit with `--strict-copy`:** Read the reported JSON/stderr line numbers and `source` field from `lint_antislop_text()`, fix every flagged phrase or dash in `--narrative` or branding flags, and rerun.

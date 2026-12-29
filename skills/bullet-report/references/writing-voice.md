@@ -1,0 +1,159 @@
+# Writing Voice and Antislop Copy Guide
+
+Every Bullet narrative, executive summary, triage rationale, remediation note, and report paragraph follows strict anti-AI-slop rules and separates **Corporate Executive Voice** from **Plain-Spoken Engineering Voice**. Pass `--strict-copy` to `generate_report.py` to enforce the automated linter before producing a deliverable.
+
+## 1. Automated Antislop Rules
+
+`generate_report.py`'s `lint_antislop_text()` scans every field of `--narrative` and branding metadata outside fenced code blocks. Fix every violation before shipping:
+
+- **No em dashes (`U+2014`) and no spaced double hyphens.** Replace them with a period, comma, colon, or parentheses. (Code snippets and CLI flags such as `--profile` are unaffected.)
+- **No banned AI buzzwords or cliches.** Avoid the exact list enforced by the linter:
+
+```text
+delve, seamless, robust, holistic, cutting-edge, next-generation,
+revolutionary, game-changer, testament, tapestry, rapidly evolving,
+threat landscape, peace of mind, at its core, let's dive in, in conclusion
+```
+
+- **No decorative emoji headings.** Headings contain plain words only.
+- **No chatbot openers or closers.** Drop conversational filler matched by the linter:
+
+```text
+Great question, Certainly!, Absolutely!, I hope this helps,
+Let me know if, I'd be happy to help, Would you like me to, You're welcome
+```
+
+- **No unreplaced placeholders.** Remove unreplaced template markers before delivery:
+
+```text
+TBD, Lorem ipsum, [INSERT ...]
+```
+- **Evidence over claims.** Never invent percentages, SLA figures, user counts, or compliance certifications. Cite only measured counts from `bullet-findings.json` and real files or artifacts inspected.
+- **Active ownership.** Name the actor ("The mobile team should migrate...", "Release build disables...") instead of actorless passive phrasing ("It was determined that...").
+- **No essay filler or theatrical pacing.** Cut "in order to", "it is important to note that", "the result?", "read that again", "It's not just X, it's Y", and trailing "-ing" verdict clauses.
+
+## 2. Narrative Overlay JSON Shape (`--narrative`)
+
+`generate_report.py` reads these exact keys from `--narrative <file.json>`:
+
+```json
+{
+  "executive_summary": [
+    "First corporate-voice paragraph covering posture, business impact, and immediate release decision.",
+    "Second corporate-voice paragraph covering remediation progress, timeline, and open coverage gaps."
+  ],
+  "key_decisions": [
+    "Hold production release until BLT-0001 (hardcoded payment secret) is rotated and removed from mobile builds.",
+    "Schedule BLT-0004 (DataStore + Tink migration) for the next sprint after QA upgrade testing."
+  ],
+  "finding_notes": {
+    "BLT-0001": {
+      "what_is_wrong": "Plain-spoken summary of the defect and exact location.",
+      "how_it_fails": "Concrete failure path and realistic impact in one or two sentences.",
+      "how_to_fix": "Specific engineering change required and owner/tier.",
+      "how_to_verify": "Exact command, test, or check proving the defect is closed."
+    }
+  }
+}
+```
+
+## 3. Corporate Executive Voice (`executive_summary`, `key_decisions`)
+
+**Audience:** Founders, VPs, product owners, CISOs, legal/compliance stakeholders.
+
+**Goal:** Enable a release, budget, or staffing decision in under two minutes.
+
+**How to write it:**
+
+- Lead with posture and release impact (score, grade, open Critical/High counts, and whether launch should proceed or pause).
+- Frame risk around customer data, regulatory exposure, account takeover, revenue integrity, or store-rejection risk (for example, missing `PrivacyInfo.xcprivacy`).
+- Name clear owners and realistic sequencing (immediate rotation, sprint migration, quarterly roadmap).
+- Disclose audit coverage limits plainly (for example, "Dynamic testing was skipped because no staging account was supplied; runtime network behavior remains unverified").
+- Keep raw API names, regexes, and stack traces out of executive paragraphs.
+
+### Before and After (Executive Summary)
+
+Before (AI slop and wrong register, using a banned U+2014 em dash):
+
+```text
+In today's rapidly evolving threat landscape, our holistic assessment delved into
+your mobile app [em dash] revealing critical gaps in EncryptedSharedPreferences and
+badCertificateCallback that undermine peace of mind. Moving to a next-generation,
+robust security posture is a game-changer!
+```
+
+After (Corporate Executive Voice):
+
+```text
+The release candidate scored 63/100 (Grade D) with one Critical and two High
+open findings. Release should wait until the team revokes an embedded payment
+service key (BLT-0001) and restores TLS certificate validation on sign-in
+traffic (BLT-0002), both of which expose customer accounts and billing access.
+One Medium storage migration (BLT-0003) can ship in the following sprint after
+upgrade testing. Dynamic testing did not run because no staging test account
+was available, so runtime network behavior still needs verification before launch.
+```
+
+### Before and After (Key Decision)
+
+Before (vague):
+
+```text
+Enhance authentication security posture and streamline secret management workflows.
+```
+
+After (decisive and owned):
+
+```text
+Backend and Security teams must revoke key sk_l...9f2a (sha256:a1b2c3d4e5f6),
+move provider calls behind /v1/payments, and confirm the old key returns HTTP 401
+before releasing version 4.2.1.
+```
+
+## 4. Plain-Spoken Engineering Voice (`finding_notes`)
+
+**Audience:** Mobile engineers, backend developers, QA engineers.
+
+**Goal:** Let an engineer understand the exact risk, apply the fix, and verify it without translating corporate fluff or academic jargon.
+
+Every entry inside `finding_notes.<ID>` uses four crisp fields:
+
+1. **`what_is_wrong`:** State the concrete defect and where it lives (file, config key, or symbol). Define any unfamiliar security acronym in one plain clause on first mention.
+2. **`how_it_fails`:** Describe the realistic attacker position or failure condition and what gets exposed or modified. Avoid dramatized scenarios.
+3. **`how_to_fix`:** State the specific API, flag, config block, or architectural change (matching `remediation-android.md`, `remediation-ios.md`, `remediation-flutter.md`, or `escalation-playbooks.md`). Call out user-impact caveats such as backup exclusions or Keychain background reads.
+4. **`how_to_verify`:** Give the exact test, build check, or `verify_fix.py` / runtime check that confirms the issue is closed without breaking existing behavior.
+
+### Before and After (`finding_notes`)
+
+Before (academic bloat and buzzwords):
+
+```json
+{
+  "what_is_wrong": "The application exhibits a pervasive cryptographic storage deficiency leveraging deprecated primitives.",
+  "how_it_fails": "Malicious actors leveraging cutting-edge tooling can seamlessly compromise the integrity of the user journey.",
+  "how_to_fix": "Adopt a robust, holistic encryption architecture aligned with modern best practices.",
+  "how_to_verify": "Conduct comprehensive validation to ensure peace of mind."
+}
+```
+
+After (Plain-Spoken Engineering Voice):
+
+```json
+{
+  "what_is_wrong": "lib/services/auth_store.dart configures flutter_secure_storage with encryptedSharedPreferences: true and omits resetOnError, using an Android option deprecated in v10 and removed in v11.",
+  "how_it_fails": "Upgrading directly from v8 to v11 drops the legacy migration path and can strand stored tokens. With resetOnError defaulting to true, a transient Android Keystore error wipes every saved key and silently logs users out.",
+  "how_to_fix": "Upgrade to flutter_secure_storage v10 first as a migration milestone, remove encryptedSharedPreferences: true so v10 uses its Keystore-backed RSA-OAEP + AES-GCM backend, set migrateOnAlgorithmChange: true and migrateWithBackup: true, and set resetOnError: false with explicit error handling. Exclude Keystore-wrapped preference files in data_extraction_rules.xml.",
+  "how_to_verify": "Install the previous release build with a test session token, upgrade in place to the patched build, confirm the token reads back intact, and run flutter analyze, flutter test, and python3 scripts/verify_fix.py verify for this finding ID."
+}
+```
+
+## 5. Draft, Antislop Audit, Final Loop
+
+Run this three-step pass before invoking `generate_report.py`:
+
+1. **Draft:** Write `executive_summary`, `key_decisions`, and `finding_notes` strictly from verified entries in `.bullet/bullet-findings.json` and real triage notes.
+2. **Audit:** Ask three checks:
+   - Are there any em dashes (`U+2014`), spaced double hyphens, buzzwords, emoji headings, chatbot phrases, or placeholders?
+   - Does any sentence state a number, date, certification, or impact claim not backed by `bullet-findings.json` or actual source inspection?
+   - Would an executive understand the release decision without reading code, and would an engineer know the exact file and verification command?
+3. **Final:** Tighten weak sentences, run `generate_report.py --narrative <file> --strict-copy`, and resolve any linter error until exit code `0`.
