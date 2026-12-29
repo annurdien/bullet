@@ -400,6 +400,61 @@ class TestRedactionAndMapping(unittest.TestCase):
         self.assertEqual(m_ios["masvs"], "MASVS-NETWORK-1")
         self.assertEqual(m_ios["maswe"], "MASWE-0027")
 
+    def test_map_to_masvs_maswe_word_boundaries_and_deserialization_order(self) -> None:
+        m_deser = normalize_findings.map_to_masvs_maswe(
+            "java_unsafe_deserialization",
+            "Unsafe deserialization of untrusted input",
+            "source",
+            "android",
+        )
+        self.assertEqual(m_deser["masvs"], "MASVS-CODE-4")
+        self.assertEqual(m_deser["maswe"], "MASWE-0050")
+
+        for non_network_title in (
+            "Improper response formats",
+            "Unvalidated security threats",
+            "Unsafe file modes",
+            "Design flaw in retry codes",
+        ):
+            mapped = normalize_findings.map_to_masvs_maswe(
+                "generic_rule", non_network_title, "source", "android"
+            )
+            self.assertNotEqual(
+                (mapped["masvs"], mapped["maswe"]),
+                ("MASVS-NETWORK-1", "MASWE-0026"),
+                msg=f"False ATS/TLS match for {non_network_title}",
+            )
+            self.assertNotEqual(
+                (mapped["masvs"], mapped["maswe"]),
+                ("MASVS-CRYPTO-1", "MASWE-0009"),
+                msg=f"False DES match for {non_network_title}",
+            )
+
+        m_des = normalize_findings.map_to_masvs_maswe(
+            "weak_cipher", "DES cipher used for payload encryption", "source", "android"
+        )
+        self.assertEqual(m_des["masvs"], "MASVS-CRYPTO-1")
+        self.assertEqual(m_des["maswe"], "MASWE-0009")
+
+        m_ats = normalize_findings.map_to_masvs_maswe(
+            "ios_ats_exception", "ATS exception configured broadly", "config", "ios"
+        )
+        self.assertEqual(m_ats["masvs"], "MASVS-NETWORK-1")
+        self.assertEqual(m_ats["maswe"], "MASWE-0026")
+
+        m_clipboard = normalize_findings.map_to_masvs_maswe(
+            "android_clipboard_leak", "Sensitive value copied to clipboard", "source", "android"
+        )
+        self.assertEqual(m_clipboard["masvs"], "MASVS-PLATFORM-1")
+        self.assertEqual(m_clipboard["maswe"], "MASWE-0061")
+
+    def test_clean_text_redacts_multiline_pem_without_swallowing_trailing_text(self) -> None:
+        raw = f"{SAMPLE_PEM}\nTrailing non-secret description."
+        cleaned = normalize_findings._clean_text(raw)
+        self.assertNotIn("MIIEowIBAAKCAQEA0123456789abcdef", cleaned)
+        self.assertIn("-----BEGIN...KEY----- (sha256:", cleaned)
+        self.assertIn("Trailing non-secret description.", cleaned)
+
 
 class TestIngestionAndDedup(unittest.TestCase):
     def test_ingest_all_supported_tool_formats(self) -> None:
@@ -507,6 +562,81 @@ class TestIngestionAndDedup(unittest.TestCase):
             self.assertEqual(len(merged), 2)
             lines = [item["location"]["start_line"] for item in merged]
             self.assertEqual(sorted(lines), [14, 28])
+
+    def test_deduplicate_merges_flutter_hardcoded_secret_with_gitleaks(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            semgrep_path = _write_json(
+                root / "semgrep_flutter.json",
+                _sample_semgrep_payload(
+                    file_path="lib/config.dart",
+                    start_line=10,
+                    end_line=10,
+                    rule_id="bullet-flutter-hardcoded-secret",
+                    message="Potential hardcoded secret or cloud API credential found in Dart source.",
+                    severity="ERROR",
+                    lines=f'const awsKey = "{SAMPLE_AWS_KEY}";',
+                    metadata={
+                        "masvs": "MASVS-STORAGE-1",
+                        "maswe": "MASWE-0004",
+                        "cwe": "CWE-798",
+                        "fixability": "tier-3-human",
+                        "confidence": "HIGH",
+                    },
+                ),
+            )
+            gitleaks_path = _write_json(
+                root / "gitleaks_flutter.json",
+                [
+                    {
+                        "RuleID": "aws-access-token",
+                        "Description": "Identified an AWS Access Key ID.",
+                        "File": "lib/config.dart",
+                        "StartLine": 10,
+                        "EndLine": 10,
+                        "Match": f'const awsKey = "{SAMPLE_AWS_KEY}";',
+                        "Secret": SAMPLE_AWS_KEY,
+                        "Fingerprint": "flutter-aws-1",
+                    }
+                ],
+            )
+            semgrep_items = normalize_findings.ingest_source_file(semgrep_path)
+            gitleaks_items = normalize_findings.ingest_source_file(gitleaks_path)
+            merged = normalize_findings.deduplicate_findings(semgrep_items + gitleaks_items)
+            self.assertEqual(len(merged), 1)
+            self.assertEqual(merged[0]["source_tools"], ["gitleaks", "semgrep"])
+            self.assertEqual(merged[0]["masvs"], "MASVS-STORAGE-1")
+            self.assertEqual(merged[0]["maswe"], "MASWE-0004")
+
+    def test_empty_trivy_and_osv_scans_detect_cleanly(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            trivy_clean = _write_json(
+                root / "trivy-clean.json",
+                {"SchemaVersion": 2, "Results": None},
+            )
+            trivy_items, trivy_meta = normalize_findings._ingest_with_metadata(trivy_clean)
+            self.assertEqual(trivy_items, [])
+            self.assertEqual(trivy_meta["format"], "trivy")
+            self.assertEqual(trivy_meta["local_static_tools"], ["trivy"])
+
+            osv_clean = _write_json(
+                root / "osv-clean.json",
+                {"results": []},
+            )
+            osv_items, osv_meta = normalize_findings._ingest_with_metadata(osv_clean)
+            self.assertEqual(osv_items, [])
+            self.assertEqual(osv_meta["format"], "osv")
+            self.assertEqual(osv_meta["local_static_tools"], ["osv"])
+
+            semgrep_clean = _write_json(
+                root / "semgrep-clean.json",
+                {"results": [], "errors": []},
+            )
+            semgrep_items, semgrep_meta = normalize_findings._ingest_with_metadata(semgrep_clean)
+            self.assertEqual(semgrep_items, [])
+            self.assertEqual(semgrep_meta["format"], "semgrep")
+            self.assertEqual(semgrep_meta["local_static_tools"], ["semgrep"])
 
 
 class TestTriageValidationAndOutputs(unittest.TestCase):

@@ -76,6 +76,11 @@ _ISO_UTC_RE = re.compile(
     r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2})$"
 )
 _WHITESPACE_RE = re.compile(r"\s+")
+_NETWORK_WORD_RE = re.compile(r"(?<![a-z0-9])(?:ats|tls)(?![a-z0-9])")
+_AUTH_WORD_RE = re.compile(r"(?<![a-z0-9])(?:jwt|oauth)(?![a-z0-9])")
+_PLATFORM_WORD_RE = re.compile(r"(?<![a-z0-9])ipc(?![a-z0-9])")
+_CODE_INJECTION_WORD_RE = re.compile(r"(?<![a-z0-9])(?:sql|xss|xxe)(?![a-z0-9])")
+_CRYPTO_WORD_RE = re.compile(r"(?<![a-z0-9])(?:sha-?1|md5|des|rc4|ecb|prng)(?![a-z0-9])")
 
 _DYNAMIC_TOOLS = frozenset({"dynamic_probe"})
 _LOCAL_STATIC_TOOLS = frozenset(
@@ -318,9 +323,8 @@ def redact_secrets(text: str) -> str:
 def _clean_text(value: Any, limit: int = MAX_TEXT_CHARS) -> str:
     if value is None:
         return ""
-    text = str(value)
+    text = redact_secrets(str(value))
     text = _WHITESPACE_RE.sub(" ", text).strip()
-    text = redact_secrets(text)
     if len(text) > limit:
         return text[: max(0, limit - 3)] + "..."
     return text
@@ -562,8 +566,8 @@ def map_to_masvs_maswe(
         )
     elif any(k in haystack for k in ("clipboard", "pasteboard")):
         mapped = _entry(
-            "MASVS-STORAGE-2",
-            "MASWE-0004",
+            "MASVS-PLATFORM-1",
+            "MASWE-0061",
             ["MASTG-TEST-0204"],
             "CWE-200",
             "tier-2-guided",
@@ -595,7 +599,7 @@ def map_to_masvs_maswe(
         )
     ) and not any(k in haystack for k in ("shared_prefs", "sharedpreferences", "userdefaults", "plist", "sqlite")):
         mapped = _entry(
-            "MASVS-CRYPTO-2",
+            "MASVS-STORAGE-1",
             "MASWE-0004",
             ["MASTG-TEST-0209"],
             "CWE-798",
@@ -655,9 +659,9 @@ def map_to_masvs_maswe(
             "tier-2-guided",
             ref,
         )
-    elif any(
+    elif _NETWORK_WORD_RE.search(haystack) or any(
         k in haystack
-        for k in ("cleartext", "http://", "ats", "nsallowsarbitraryloads", "plaintext traffic", "tls")
+        for k in ("cleartext", "http://", "nsallowsarbitraryloads", "plaintext traffic")
     ):
         mapped = _entry(
             "MASVS-NETWORK-1",
@@ -676,7 +680,9 @@ def map_to_masvs_maswe(
             "tier-2-guided",
             ref,
         )
-    elif any(k in haystack for k in ("jwt", "oauth", "session", "auth bypass", "authentication")):
+    elif _AUTH_WORD_RE.search(haystack) or any(
+        k in haystack for k in ("session", "auth bypass", "authentication")
+    ):
         mapped = _entry(
             "MASVS-AUTH-1",
             "MASWE-0018",
@@ -694,9 +700,9 @@ def map_to_masvs_maswe(
             "tier-2-guided",
             ref,
         )
-    elif any(
+    elif _PLATFORM_WORD_RE.search(haystack) or any(
         k in haystack
-        for k in ("exported", "pendingintent", "deep link", "url_scheme", "associated_domains", "ipc")
+        for k in ("exported", "pendingintent", "deep link", "url_scheme", "associated_domains")
     ):
         mapped = _entry(
             "MASVS-PLATFORM-1",
@@ -724,24 +730,25 @@ def map_to_masvs_maswe(
             "binary-only-advisory",
             ref,
         )
-    elif any(
-        k in haystack
-        for k in ("sha1", "sha-1", "md5", "des", "rc4", "ecb", "weak hash", "weak cipher", "prng", "random")
+    elif _CODE_INJECTION_WORD_RE.search(haystack) or any(
+        k in haystack for k in ("injection", "traversal", "deserial")
+    ):
+        mapped = _entry(
+            "MASVS-CODE-4",
+            "MASWE-0050",
+            ["MASTG-TEST-0247"],
+            "CWE-89",
+            "tier-2-guided",
+            ref,
+        )
+    elif _CRYPTO_WORD_RE.search(haystack) or any(
+        k in haystack for k in ("weak hash", "weak cipher", "random")
     ):
         mapped = _entry(
             "MASVS-CRYPTO-1",
             "MASWE-0009",
             ["MASTG-TEST-0209"],
             "CWE-327",
-            "tier-2-guided",
-            ref,
-        )
-    elif any(k in haystack for k in ("sql", "injection", "xss", "traversal", "xxe", "deserial")):
-        mapped = _entry(
-            "MASVS-CODE-4",
-            "MASWE-0050",
-            ["MASTG-TEST-0247"],
-            "CWE-89",
             "tier-2-guided",
             ref,
         )
@@ -943,7 +950,7 @@ def _detect_format(data: Any, tool_hint: Optional[str]) -> str:
         return "bullet"
     if data.get("version") == "2.1.0" and isinstance(data.get("runs"), list):
         return "sarif"
-    if isinstance(data.get("Results"), list) and (
+    if "Results" in data and (data.get("Results") is None or isinstance(data.get("Results"), list)) and (
         "SchemaVersion" in data or "ArtifactName" in data
     ):
         return "trivy"
@@ -955,13 +962,17 @@ def _detect_format(data: Any, tool_hint: Optional[str]) -> str:
     results = data.get("results")
     if isinstance(results, list):
         if not results:
-            return "semgrep"
+            if "errors" in data or "version" in data or "paths" in data:
+                return "semgrep"
+            return "osv"
         first = results[0]
         if isinstance(first, dict):
             if "check_id" in first or "extra" in first:
                 return "semgrep"
             if "packages" in first and "source" in first:
                 return "osv"
+    if "results" in data and results is None and "errors" not in data:
+        return "osv"
     if isinstance(data.get("vulns"), list):
         return "osv"
     if isinstance(data.get("findings"), list):
@@ -1209,7 +1220,7 @@ def _ingest_gitleaks(data: list[Any]) -> list[dict[str, Any]]:
                 },
                 evidence=safe_evidence,
                 description="Rotate the exposed credential and load it from a secure backend or runtime secret store.",
-                masvs_override="MASVS-CRYPTO-2",
+                masvs_override="MASVS-STORAGE-1",
                 maswe_override="MASWE-0004",
                 cwe_override="CWE-798",
                 fixability_override="tier-3-human",
@@ -1301,7 +1312,7 @@ def _ingest_trivy(data: dict[str, Any]) -> list[dict[str, Any]]:
                     },
                     evidence=safe_ev,
                     description="Rotate the exposed credential and remove it from source control.",
-                    masvs_override="MASVS-CRYPTO-2",
+                    masvs_override="MASVS-STORAGE-1",
                     maswe_override="MASWE-0004",
                     cwe_override="CWE-798",
                     fixability_override="tier-3-human",
