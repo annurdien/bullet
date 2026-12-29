@@ -234,6 +234,27 @@ class TestPreflightDetection(unittest.TestCase):
             self.assertEqual(len(result["detected_artifacts"]), 1)
             self.assertEqual(result["detected_artifacts"][0]["path"], str(apk.resolve()))
 
+    def test_large_build_dir_does_not_starve_source_detection(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            build_dir = root / "build"
+            build_dir.mkdir()
+            for idx in range(preflight.MAX_VISITED_DIRS + 50):
+                (build_dir / f"d{idx:04d}").mkdir()
+            _write_file(root / "pubspec.yaml", "name: sample\n")
+            _write_file(root / "lib" / "main.dart", "void main() {}\n")
+            _write_file(root / "ios" / "Info.plist", "<plist/>\n")
+
+            result = preflight.detect_target(root)
+            self.assertEqual(result["input_mode"], "source")
+            self.assertIn("flutter", result["platforms_detected"])
+            self.assertIn("ios", result["platforms_detected"])
+            self.assertIn("ios/Info.plist", result["project_markers"])
+            self.assertIn("pubspec.yaml", result["project_markers"])
+            self.assertEqual(result["native_wrappers"], ["ios"])
+            self.assertTrue(result["walk_truncated"])
+            self.assertTrue(any("build/" in w for w in result["warnings"]))
+
 
 class TestPreflightGitignoreAndSafety(unittest.TestCase):
     def test_gitignore_missing_bullet_warns_without_modifying(self) -> None:
@@ -275,6 +296,55 @@ class TestPreflightGitignoreAndSafety(unittest.TestCase):
             self.assertTrue(info["bullet_ignored"])
             self.assertIsNone(info["warning"])
             self.assertEqual(gitignore.read_text(encoding="utf-8"), "node_modules/\n.bullet/\n")
+
+    def test_subdir_gitignore_negation_anchored_root_and_subdir_rule(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            init_proc = subprocess.run(
+                ["git", "init", str(root)],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(init_proc.returncode, 0, init_proc.stderr)
+            mobile = root / "mobile"
+            mobile.mkdir()
+
+            # Subdirectory negation overrides root .bullet/ rule.
+            _write_file(root / ".gitignore", ".bullet/\n")
+            _write_file(mobile / ".gitignore", "!.bullet/\n")
+            neg_info = preflight.check_gitignore_for_bullet(mobile)
+            self.assertTrue(neg_info["is_git_repo"])
+            self.assertFalse(neg_info["bullet_ignored"])
+            self.assertTrue(neg_info["warning"])
+            with mock.patch("preflight.subprocess.run", side_effect=OSError("no git")):
+                fb_neg = preflight.check_gitignore_for_bullet(mobile)
+                self.assertFalse(fb_neg["bullet_ignored"])
+
+            # Anchored root /.bullet/ ignores root only, not mobile/.bullet/.
+            (mobile / ".gitignore").unlink()
+            _write_file(root / ".gitignore", "/.bullet/\n")
+            root_info = preflight.check_gitignore_for_bullet(root)
+            sub_info = preflight.check_gitignore_for_bullet(mobile)
+            self.assertTrue(root_info["bullet_ignored"])
+            self.assertIsNone(root_info["warning"])
+            self.assertFalse(sub_info["bullet_ignored"])
+            self.assertTrue(sub_info["warning"])
+            with mock.patch("preflight.subprocess.run", side_effect=OSError("no git")):
+                self.assertTrue(preflight.check_gitignore_for_bullet(root)["bullet_ignored"])
+                self.assertFalse(preflight.check_gitignore_for_bullet(mobile)["bullet_ignored"])
+
+            # Explicit mobile/.bullet/ rule ignores mobile target only.
+            _write_file(root / ".gitignore", "mobile/.bullet/\n")
+            sub_match = preflight.check_gitignore_for_bullet(mobile)
+            root_miss = preflight.check_gitignore_for_bullet(root)
+            self.assertTrue(sub_match["bullet_ignored"])
+            self.assertIsNone(sub_match["warning"])
+            self.assertFalse(root_miss["bullet_ignored"])
+            self.assertTrue(root_miss["warning"])
+            with mock.patch("preflight.subprocess.run", side_effect=OSError("no git")):
+                self.assertTrue(preflight.check_gitignore_for_bullet(mobile)["bullet_ignored"])
+                self.assertFalse(preflight.check_gitignore_for_bullet(root)["bullet_ignored"])
 
 
 class TestPreflightMobSFAndTools(unittest.TestCase):

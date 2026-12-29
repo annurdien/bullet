@@ -40,8 +40,10 @@ SKIP_DIRS = {
     "venv",
     ".worktrees",
 }
+ARTIFACT_SUBTREE_DIRS = {"build", "dist"}
 MAX_WALK_DEPTH = 4
 MAX_VISITED_DIRS = 2000
+MAX_ARTIFACT_VISITED_DIRS = 200
 
 CLI_TOOLS = (
     "docker",
@@ -90,27 +92,6 @@ CAPACITOR_DEPS = {
     "@capacitor/ios",
 }
 RN_DEPS = {"react-native", "expo"}
-
-BULLET_IGNORE_PATTERNS = {
-    ".bullet",
-    ".bullet/",
-    "/.bullet",
-    "/.bullet/",
-    "**/.bullet",
-    "**/.bullet/",
-    ".bullet/*",
-    "/.bullet/*",
-    ".bullet/**",
-    "/.bullet/**",
-}
-BULLET_UNIGNORE_PATTERNS = {
-    "!.bullet",
-    "!.bullet/",
-    "!/.bullet",
-    "!/.bullet/",
-    "!**/.bullet",
-    "!**/.bullet/",
-}
 
 _FLUTTER_PUBSPEC_RE = re.compile(r"(?m)(?:^\s*flutter\s*:|sdk\s*:\s*flutter)")
 _ANDROID_GRADLE_RE = re.compile(r"(?:com\.android\.|^\s*android\s*\{)", re.MULTILINE)
@@ -253,6 +234,8 @@ def detect_target(target_path: Path, binary_path: Optional[Path] = None) -> dict
     target_is_binary = _is_binary_path(target)
     source_dir_present = target.is_dir() and not target_is_binary
     has_source_markers = False
+    walk_truncated = False
+    warnings: list[str] = []
 
     if target_is_binary:
         add_artifact(target)
@@ -269,11 +252,15 @@ def detect_target(target_path: Path, binary_path: Optional[Path] = None) -> dict
         package_swift_ios = False
         android_marker_under_wrapper = False
         ios_marker_under_wrapper = False
+        artifact_roots: list[Path] = []
         visited_dirs = 0
+        source_cap_hit = False
 
+        # Phase 1: walk source directories first so large build/dist trees cannot starve them.
         for dirpath, dirnames, filenames in os.walk(root):
             visited_dirs += 1
             if visited_dirs > MAX_VISITED_DIRS:
+                source_cap_hit = True
                 dirnames[:] = []
                 break
 
@@ -287,6 +274,9 @@ def detect_target(target_path: Path, binary_path: Optional[Path] = None) -> dict
                 child = current / dname
                 lower_dname = dname.lower()
                 if dname in SKIP_DIRS:
+                    continue
+                if dname in ARTIFACT_SUBTREE_DIRS:
+                    artifact_roots.append(child)
                     continue
                 if lower_dname.endswith(".xcodeproj") or lower_dname.endswith(".xcworkspace"):
                     rel = _rel_posix(child, root)
@@ -368,6 +358,51 @@ def detect_target(target_path: Path, binary_path: Optional[Path] = None) -> dict
                     platforms.add("react-native")
                     has_source_markers = True
 
+        # Phase 2: scan build/dist artifact subtrees under a separate budget.
+        artifact_visited = 0
+        artifact_cap_hit = False
+        for art_root in artifact_roots:
+            if artifact_cap_hit:
+                break
+            for dirpath, dirnames, filenames in os.walk(art_root):
+                artifact_visited += 1
+                if artifact_visited > MAX_ARTIFACT_VISITED_DIRS:
+                    artifact_cap_hit = True
+                    dirnames[:] = []
+                    break
+
+                current = Path(dirpath)
+                depth = len(current.relative_to(root).parts)
+                next_dirnames = []
+                for dname in sorted(dirnames):
+                    child = current / dname
+                    if dname in SKIP_DIRS:
+                        continue
+                    if dname.lower().endswith(".app"):
+                        add_artifact(child)
+                        continue
+                    if depth < MAX_WALK_DEPTH:
+                        next_dirnames.append(dname)
+                dirnames[:] = next_dirnames
+
+                for fname in sorted(filenames):
+                    fpath = current / fname
+                    if _is_binary_path(fpath):
+                        add_artifact(fpath)
+
+        if source_cap_hit:
+            walk_truncated = True
+            warnings.append(
+                f"Source directory scan stopped after {MAX_VISITED_DIRS} directories; "
+                "some project markers may be missing."
+            )
+        if artifact_cap_hit:
+            walk_truncated = True
+            warnings.append(
+                f"Artifact directory scan under build/ or dist/ stopped after "
+                f"{MAX_ARTIFACT_VISITED_DIRS} directories; some build outputs may be skipped."
+            )
+
         has_android_dir = (root / "android").is_dir()
         has_ios_dir = (root / "ios").is_dir()
 
@@ -407,6 +442,8 @@ def detect_target(target_path: Path, binary_path: Optional[Path] = None) -> dict
         "native_wrappers": _ordered_platforms(native_wrappers_set),
         "detected_artifacts": detected_artifacts,
         "project_markers": sorted(markers),
+        "walk_truncated": walk_truncated,
+        "warnings": warnings,
     }
 
 
@@ -419,6 +456,39 @@ def _find_git_root(start_dir: Path) -> Optional[Path]:
         if parent == current:
             return None
         current = parent
+
+
+def _match_gitignore_bullet_rule(raw_line: str, rel_dir: str) -> Optional[bool]:
+    """Return True to ignore, False to unignore, or None if rule does not target .bullet/."""
+    line = raw_line.strip()
+    if not line or line.startswith("#"):
+        return None
+
+    negated = line.startswith("!")
+    pat = line[1:] if negated else line
+    if pat.endswith("/**"):
+        pat_core = pat[:-3]
+    elif pat.endswith("/*"):
+        pat_core = pat[:-2]
+    else:
+        pat_core = pat.rstrip("/")
+
+    leading_slash = pat_core.startswith("/")
+    pat_body = pat_core.lstrip("/")
+    if not pat_body:
+        return None
+
+    expected = ".bullet" if not rel_dir else f"{rel_dir}/.bullet"
+    if pat_body == "**/.bullet":
+        matched = True
+    elif leading_slash or "/" in pat_body:
+        matched = pat_body == expected
+    else:
+        matched = pat_body == ".bullet"
+
+    if not matched:
+        return None
+    return False if negated else True
 
 
 def check_gitignore_for_bullet(target_path: Path) -> dict:
@@ -444,24 +514,18 @@ def check_gitignore_for_bullet(target_path: Path) -> dict:
             candidate_files.append(gi)
 
     gitignore_exists = bool(candidate_files)
-    bullet_ignored = False
+    bullet_ignored: Optional[bool] = None
 
-    # Evaluate from repo root down so closer .gitignore rules win.
-    for gi_path in reversed(candidate_files):
-        content = _safe_read_text(gi_path)
-        for raw_line in content.splitlines():
-            line = raw_line.strip()
-            if not line or line.startswith("#"):
-                continue
-            if line in BULLET_UNIGNORE_PATTERNS:
-                bullet_ignored = False
-            elif line in BULLET_IGNORE_PATTERNS:
-                bullet_ignored = True
-
-    if is_git_repo and not bullet_ignored and git_root is not None:
+    # Prefer git check-ignore on the target-relative .bullet/ path when authoritative (rc 0 or 1).
+    if is_git_repo and git_root is not None:
+        bullet_rel = (
+            ".bullet/"
+            if base_dir == git_root
+            else f"{_rel_posix(base_dir, git_root)}/.bullet/"
+        )
         try:
             proc = subprocess.run(
-                ["git", "-C", str(git_root), "check-ignore", "-q", ".bullet/"],
+                ["git", "-C", str(git_root), "check-ignore", "-q", bullet_rel],
                 capture_output=True,
                 text=True,
                 check=False,
@@ -469,8 +533,22 @@ def check_gitignore_for_bullet(target_path: Path) -> dict:
             )
             if proc.returncode == 0:
                 bullet_ignored = True
+            elif proc.returncode == 1:
+                bullet_ignored = False
         except (OSError, subprocess.SubprocessError):
             pass
+
+    if bullet_ignored is None:
+        bullet_ignored = False
+        # Evaluate from repo root down so closer .gitignore rules win.
+        for gi_path in reversed(candidate_files):
+            gi_dir = gi_path.parent
+            rel_dir = "" if gi_dir == base_dir else _rel_posix(base_dir, gi_dir)
+            content = _safe_read_text(gi_path)
+            for raw_line in content.splitlines():
+                decision = _match_gitignore_bullet_rule(raw_line, rel_dir)
+                if decision is not None:
+                    bullet_ignored = decision
 
     warning: Optional[str] = None
     if (is_git_repo or gitignore_exists) and not bullet_ignored:
@@ -657,6 +735,8 @@ def run_preflight(
         "native_wrappers": detection["native_wrappers"],
         "detected_artifacts": detection["detected_artifacts"],
         "project_markers": detection["project_markers"],
+        "walk_truncated": detection["walk_truncated"],
+        "warnings": detection["warnings"],
         "gitignore": gitignore_info,
         "mobsf": mobsf_info,
         "cli_tools": cli_tools,
