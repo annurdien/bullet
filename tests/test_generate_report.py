@@ -891,8 +891,10 @@ class TestGenerateReport(unittest.TestCase):
         self.assertNotIn('<td>MobSF Static Analysis</td><td>True</td>', html_out)
         self.assertNotIn('<td>MobSF Dynamic Analysis</td><td>False</td>', html_out)
         self.assertIn('<td class="nowrap">confirmed</td>', html_out)
-        self.assertIn('<table class="data-table data-table-compact"><colgroup>', html_out)
-        self.assertIn('<col style="width:11%"><col style="width:18%"><col style="width:10%"><col style="width:16%"><col style="width:23%"><col style="width:22%">', html_out)
+        self.assertIn('<table class="data-table data-table-compact data-table-fixed"><colgroup>', html_out)
+        self.assertIn('<col style="width:13%"><col style="width:20%"><col style="width:9.5%"><col style="width:15.5%"><col style="width:19%"><col style="width:23%">', html_out)
+        self.assertIn("table-layout: fixed;", html_out)
+        self.assertIn("overflow-wrap: anywhere;", html_out)
         loc_doc = _make_document(
             [
                 _make_finding(
@@ -901,13 +903,17 @@ class TestGenerateReport(unittest.TestCase):
                     triage_status="false_positive",
                     triage_rationale="Debug only.",
                     file_path="app/src/main/AndroidManifest.xml",
-                    component="application",
+                    component="Broadcast Receiver, com.example.pkg.Receiver, Permission: <script>x</script>",
                 )
             ]
         )
         loc_html = self.mod.render_html_report(loc_doc, profile="full")
         self.assertIn('class="loc-cell"', loc_html)
-        self.assertIn("app/<wbr>src/<wbr>main/<wbr>AndroidManifest.xml:12 |<wbr>component=application", loc_html)
+        self.assertIn(
+            "app/<wbr>src/<wbr>main/<wbr>AndroidManifest.xml:12 |<wbr>component=Broadcast Receiver, <wbr>com.example.pkg.Receiver, <wbr>Permission: &lt;script&gt;x&lt;/<wbr>script&gt;",
+            loc_html,
+        )
+        self.assertNotIn("<script>x</script>", loc_html)
         for margin_box in ("@top-left", "@top-right", "@bottom-left", "@bottom-right"):
             match = re.search(rf"{margin_box}\s*\{{([^}}]+)\}}", html_out)
             self.assertIsNotNone(match, f"Missing {margin_box} rule")

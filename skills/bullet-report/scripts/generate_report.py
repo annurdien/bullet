@@ -1026,6 +1026,22 @@ li { margin-bottom: 3px; }
 .data-table-compact {
   font-size: 7.7pt;
 }
+.data-table-fixed {
+  table-layout: fixed;
+}
+.data-table-fixed td {
+  word-break: normal;
+  overflow-wrap: break-word;
+}
+.data-table-fixed td.nowrap code {
+  font-size: 6.8pt;
+}
+.data-table-fixed td.loc-cell,
+.data-table-fixed td.loc-cell code {
+  font-size: 6.8pt;
+  word-break: normal;
+  overflow-wrap: anywhere;
+}
 .data-table thead { display: table-header-group; }
 .data-table th {
   background: #0F172A;
@@ -1598,7 +1614,7 @@ def _render_findings_section_html(
 
 def _format_location_html(loc: dict[str, Any]) -> str:
     escaped = _esc(_format_location(loc))
-    return escaped.replace(" | ", " |<wbr>").replace("/", "/<wbr>")
+    return escaped.replace(" | ", " |<wbr>").replace("/", "/<wbr>").replace(", ", ", <wbr>")
 
 
 def _render_appendices_html(doc: dict[str, Any]) -> str:
@@ -1617,14 +1633,14 @@ def _render_appendices_html(doc: dict[str, Any]) -> str:
                 "</tr>"
             )
         app_a_body = (
-            '<table class="data-table data-table-compact">'
+            '<table class="data-table data-table-compact data-table-fixed">'
             '<colgroup>'
-            '<col style="width:11%">'
-            '<col style="width:18%">'
-            '<col style="width:10%">'
-            '<col style="width:16%">'
+            '<col style="width:13%">'
+            '<col style="width:20%">'
+            '<col style="width:9.5%">'
+            '<col style="width:15.5%">'
+            '<col style="width:19%">'
             '<col style="width:23%">'
-            '<col style="width:22%">'
             '</colgroup>'
             '<thead><tr><th class="nowrap">ID</th><th>Title</th><th class="nowrap">Severity</th>'
             '<th class="nowrap">MASVS</th><th>Location</th><th>Triage Rationale</th></tr></thead>'
