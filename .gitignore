@@ -1,0 +1,7 @@
+.worktrees/
+.superpowers/
+__pycache__/
+*.py[cod]
+.bullet/
+.env
+.DS_Store
