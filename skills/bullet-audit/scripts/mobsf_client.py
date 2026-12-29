@@ -24,6 +24,7 @@ DEFAULT_MOBSF_URL = "http://127.0.0.1:8000"
 DEFAULT_TIMEOUT = 120.0
 DEFAULT_MAX_FINDINGS = 200
 MAX_FILES_PER_CODE_FINDING = 10
+MAX_LOG_SECRET_SAMPLE = 3
 MAX_DESCRIPTION_CHARS = 500
 MAX_EVIDENCE_CHARS = 400
 MAX_LIST_SUMMARY = 50
@@ -64,7 +65,11 @@ IGNORED_CLEARTEXT_HOSTS = frozenset(
 _HTML_TAG_RE = re.compile(r"<[^>]+>")
 _WHITESPACE_RE = re.compile(r"\s+")
 _REDACTED_TAIL_RE = re.compile(r"^\s*\(sha256:[0-9a-f]{12}\)")
-_REDACTED_VALUE_RE = re.compile(r"^(?:.{1,6}\.\.\..{1,6}|<redacted>)$")
+_REDACTED_VALUE_RE = re.compile(r"^(?:.{1,6}\.\.\..{1,6}|<redacted>|\[redacted\])$")
+_SHA256_MARKER_RE = re.compile(r"\(sha256:[0-9a-f]{12}\)")
+_XML_SECRET_RE = re.compile(
+    r"""(?is)(<string\b[^>]*\bname\s*=\s*["'][^"']*(?:password|passwd|client_?secret|secret|api_?key|auth_?token|access_?token|refresh_?token|token)[^"']*["'][^>]*>)([^<]+)(</string>)"""
+)
 
 _PEM_RE = re.compile(
     r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----.*?-----END [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----",
@@ -100,7 +105,7 @@ def _mask_secret(secret: str) -> str:
     if cleaned.startswith("-----BEGIN "):
         return f"-----BEGIN...KEY----- (sha256:{digest})"
     if len(cleaned) <= 6:
-        return f"<redacted> (sha256:{digest})"
+        return f"[redacted] (sha256:{digest})"
     if len(cleaned) <= 10:
         return f"{cleaned[:2]}...{cleaned[-2:]} (sha256:{digest})"
     return f"{cleaned[:4]}...{cleaned[-4:]} (sha256:{digest})"
@@ -162,10 +167,28 @@ def _scrub_extra_secrets(text: str, extra_secrets: Sequence[str]) -> str:
     return result
 
 
+def _redact_xml_secrets(text: str) -> str:
+    """Redact unpatterned values inside Android shared_prefs/XML secret <string> entries."""
+    if not text or "<string" not in text.lower():
+        return text
+
+    def _replace_xml_secret(match: re.Match[str]) -> str:
+        open_tag, raw_val, close_tag = match.group(1), match.group(2), match.group(3)
+        stripped = raw_val.strip()
+        if not stripped or stripped.lower() in _IGNORED_KV_VALUES:
+            return match.group(0)
+        if _SHA256_MARKER_RE.search(stripped):
+            return match.group(0)
+        return f"{open_tag}{_mask_secret(stripped)}{close_tag}"
+
+    return _XML_SECRET_RE.sub(_replace_xml_secret, text)
+
+
 def _clean_text(
     value: Any,
     limit: int = MAX_DESCRIPTION_CHARS,
     extra_secrets: Sequence[str] = (),
+    center_on_redaction: bool = False,
 ) -> str:
     if value is None:
         return ""
@@ -180,6 +203,24 @@ def _clean_text(
     text = redact_secrets(text)
     text = _scrub_extra_secrets(text, extra_secrets)
     if len(text) > limit:
+        if center_on_redaction:
+            match = _SHA256_MARKER_RE.search(text)
+            if match:
+                target_start = max(0, match.start() - 20)
+                target_end = match.end()
+                avail = max(0, limit - 6)
+                span = target_end - target_start
+                if span >= avail:
+                    start = max(0, target_end - avail)
+                    end = min(len(text), target_end)
+                else:
+                    pad = (avail - span) // 2
+                    start = max(0, target_start - pad)
+                    end = min(len(text), start + avail)
+                    start = max(0, end - avail)
+                prefix = "..." if start > 0 else ""
+                suffix = "..." if end < len(text) else ""
+                return f"{prefix}{text[start:end]}{suffix}"
         return text[: max(0, limit - 3)] + "..."
     return text
 
@@ -236,6 +277,7 @@ def _make_finding(
     symbol: Optional[str] = None,
     component: Optional[str] = None,
     extra_secrets: Sequence[str] = (),
+    center_on_redaction: bool = False,
 ) -> dict[str, Any]:
     clean_file = _scrub_extra_secrets(redact_secrets(str(file_path)), extra_secrets) if file_path else None
     clean_symbol = _scrub_extra_secrets(redact_secrets(str(symbol)), extra_secrets) if symbol else None
@@ -250,7 +292,12 @@ def _make_finding(
         "platform": platform,
         "layer": layer,
         "description": _clean_text(description, limit=MAX_DESCRIPTION_CHARS, extra_secrets=extra_secrets),
-        "evidence": _clean_text(evidence, limit=MAX_EVIDENCE_CHARS, extra_secrets=extra_secrets),
+        "evidence": _clean_text(
+            evidence,
+            limit=MAX_EVIDENCE_CHARS,
+            extra_secrets=extra_secrets,
+            center_on_redaction=center_on_redaction,
+        ),
         "location": {
             "file": clean_file,
             "symbol": clean_symbol,
@@ -1043,7 +1090,43 @@ def _finalize_envelope(
         ),
     )
     total_raw = len(sorted_findings)
-    kept = sorted_findings[:max_findings]
+    if total_raw > max_findings:
+        # Select distinct rule_ids round-robin inside each severity tier before repeating rules.
+        kept: list[dict[str, Any]] = []
+        remaining = max_findings
+        tier_buckets: dict[int, dict[str, list[dict[str, Any]]]] = {}
+        for item in sorted_findings:
+            rank = SEVERITY_RANK.get(item["severity"], 99)
+            rule_buckets = tier_buckets.setdefault(rank, {})
+            rule_buckets.setdefault(item["rule_id"], []).append(item)
+        for rank in sorted(tier_buckets.keys()):
+            if remaining <= 0:
+                break
+            rule_buckets = tier_buckets[rank]
+            round_idx = 0
+            while remaining > 0:
+                picked_any = False
+                for rule_id in sorted(rule_buckets.keys()):
+                    items = rule_buckets[rule_id]
+                    if round_idx < len(items):
+                        kept.append(items[round_idx])
+                        remaining -= 1
+                        picked_any = True
+                        if remaining <= 0:
+                            break
+                if not picked_any:
+                    break
+                round_idx += 1
+        kept.sort(
+            key=lambda f: (
+                SEVERITY_RANK.get(f["severity"], 99),
+                f["rule_id"],
+                f["location"]["file"] or "",
+                f["title"],
+            )
+        )
+    else:
+        kept = sorted_findings
     truncated = total_raw > len(kept)
 
     if truncated:
@@ -1229,24 +1312,36 @@ def distill_dynamic_report(
     log_lines, logs_truncated = _iter_dynamic_log_lines(report)
     if logs_truncated:
         gaps.append(f"Dynamic logs scanned only the first {MAX_DYNAMIC_LOG_LINES} lines.")
+    log_secret_hits: list[str] = []
     for line in log_lines:
         redacted = redact_secrets(line)
         redacted = _scrub_extra_secrets(redacted, extra_secrets)
         if redacted != line:
-            findings.append(
-                _make_finding(
-                    rule_id="mobsf_dynamic_log_secret",
-                    title="Sensitive Data Exposed in Runtime Logs",
-                    severity="high",
-                    confidence="medium",
-                    platform="android",
-                    layer="dynamic",
-                    description="Runtime log output contained a secret or credential pattern (redacted).",
-                    evidence=redacted,
-                    component="logcat",
-                    extra_secrets=extra_secrets,
-                )
+            log_secret_hits.append(redacted)
+    if log_secret_hits:
+        sample_lines = log_secret_hits[:MAX_LOG_SECRET_SAMPLE]
+        remainder = len(log_secret_hits) - len(sample_lines)
+        evidence_text = " | ".join(sample_lines)
+        if remainder > 0:
+            evidence_text += f" (+{remainder} more lines)"
+        findings.append(
+            _make_finding(
+                rule_id="mobsf_dynamic_log_secret",
+                title=f"Sensitive Data Exposed in Runtime Logs ({len(log_secret_hits)} hit(s))",
+                severity="high",
+                confidence="medium",
+                platform="android",
+                layer="dynamic",
+                description=(
+                    f"Runtime log output contained {len(log_secret_hits)} line(s) matching "
+                    "secret or credential patterns (redacted)."
+                ),
+                evidence=evidence_text,
+                component="logcat",
+                extra_secrets=extra_secrets,
+                center_on_redaction=True,
             )
+        )
 
     file_analysis = report.get("file_analysis")
     if isinstance(file_analysis, list):
@@ -1293,7 +1388,10 @@ def distill_dynamic_report(
             continue
         for fname, content in block.items():
             text = content if isinstance(content, str) else json.dumps(content, ensure_ascii=True)
-            redacted = _scrub_extra_secrets(redact_secrets(text), extra_secrets)
+            redacted = redact_secrets(text)
+            if storage_key in ("shared_prefs", "xml"):
+                redacted = _redact_xml_secrets(redacted)
+            redacted = _scrub_extra_secrets(redacted, extra_secrets)
             if redacted != text:
                 findings.append(
                     _make_finding(
@@ -1308,6 +1406,7 @@ def distill_dynamic_report(
                         file_path=str(fname),
                         component=storage_key,
                         extra_secrets=extra_secrets,
+                        center_on_redaction=True,
                     )
                 )
 
@@ -1325,9 +1424,8 @@ def distill_dynamic_report(
                         platform="android",
                         layer="dynamic",
                         description="Application wrote data to the system clipboard (value redacted).",
-                        evidence=redact_secrets(text),
+                        evidence=_mask_secret(text),
                         component="clipboard",
-                        extra_secrets=extra_secrets,
                     )
                 )
 

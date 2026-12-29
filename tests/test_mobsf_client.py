@@ -766,6 +766,111 @@ class TestSecretRedactionAndDistillers(unittest.TestCase):
         no_tls = mobsf_client.distill_dynamic_report(SAMPLE_DYNAMIC_RAW, tls_tests=None)
         self.assertTrue(any("TLS tests" in gap for gap in no_tls["gaps"]))
 
+    def test_clipboard_unpatterned_values_are_always_masked(self) -> None:
+        raw_dynamic = {
+            "app_name": "DemoBank",
+            "package": "com.example.demobank",
+            "clipboard": ["482910", "my plain bank password"],
+        }
+        distilled = mobsf_client.distill_dynamic_report(raw_dynamic, tls_tests={})
+        clip_findings = [
+            f for f in distilled["findings"] if f["rule_id"] == "mobsf_dynamic_clipboard_secret"
+        ]
+        self.assertEqual(len(clip_findings), 2)
+        serialized = json.dumps(distilled)
+        self.assertNotIn("482910", serialized)
+        self.assertNotIn("my plain bank password", serialized)
+        self.assertIn(f"[redacted] (sha256:{_expected_digest12('482910')})", serialized)
+        self.assertIn(f"(sha256:{_expected_digest12('my plain bank password')})", serialized)
+
+    def test_dynamic_log_secrets_do_not_crowd_out_tls_or_domain_findings(self) -> None:
+        raw_dynamic = {
+            "app_name": "DemoBank",
+            "package": "com.example.demobank",
+            "logs": [f"E/Leak{i}: password=LogSecretPass{i:03d}!" for i in range(250)],
+            "domains": {"evil.tracker.example": {"bad": "yes"}},
+        }
+        tls_tests = {"tls_misconfiguration": True}
+        distilled = mobsf_client.distill_dynamic_report(
+            raw_dynamic,
+            tls_tests=tls_tests,
+            max_findings=200,
+        )
+        by_rule = {f["rule_id"]: f for f in distilled["findings"]}
+        self.assertIn("mobsf_tls_misconfiguration", by_rule)
+        self.assertIn("mobsf_dynamic_malicious_domain", by_rule)
+        self.assertIn("mobsf_dynamic_log_secret", by_rule)
+        log_finding = by_rule["mobsf_dynamic_log_secret"]
+        self.assertIn("250", log_finding["title"])
+        self.assertIn("+247 more lines", log_finding["evidence"])
+        self.assertNotIn("LogSecretPass000!", json.dumps(distilled))
+        self.assertNotIn("LogSecretPass249!", json.dumps(distilled))
+
+    def test_finalize_envelope_round_robins_distinct_rules_before_duplicates(self) -> None:
+        raw_findings = [
+            mobsf_client._make_finding(
+                rule_id="rule_a_dup",
+                title=f"Dup {i}",
+                severity="high",
+                confidence="high",
+                platform="android",
+                layer="dynamic",
+                description="dup",
+                evidence="dup",
+            )
+            for i in range(5)
+        ] + [
+            mobsf_client._make_finding(
+                rule_id="rule_z_unique",
+                title="Unique",
+                severity="high",
+                confidence="high",
+                platform="android",
+                layer="dynamic",
+                description="unique",
+                evidence="unique",
+            )
+        ]
+        envelope = mobsf_client._finalize_envelope(
+            mode="dynamic",
+            app_info={},
+            scorecard={},
+            raw_findings=raw_findings,
+            gaps=[],
+            max_findings=2,
+        )
+        self.assertTrue(envelope["truncated"])
+        self.assertEqual(
+            {f["rule_id"] for f in envelope["findings"]},
+            {"rule_a_dup", "rule_z_unique"},
+        )
+
+    def test_xml_shared_prefs_unpatterned_secret_past_400_chars(self) -> None:
+        xml_secret = "PlainXmlSecretValue987654"
+        padding = '<string name="pad_entry">' + ("p" * 60) + "</string>"
+        prefs_xml = (
+            "<map>"
+            + (padding * 9)
+            + f'<string name="user_password">{xml_secret}</string>'
+            + "</map>"
+        )
+        raw_dynamic = {
+            "app_name": "DemoBank",
+            "package": "com.example.demobank",
+            "shared_prefs": {"auth_prefs.xml": prefs_xml},
+        }
+        distilled = mobsf_client.distill_dynamic_report(raw_dynamic, tls_tests={})
+        prefs_findings = [
+            f for f in distilled["findings"] if f["rule_id"] == "mobsf_dynamic_shared_prefs_secret"
+        ]
+        self.assertEqual(len(prefs_findings), 1)
+        evidence = prefs_findings[0]["evidence"]
+        self.assertLessEqual(len(evidence), mobsf_client.MAX_EVIDENCE_CHARS)
+        self.assertNotIn(xml_secret, json.dumps(distilled))
+        self.assertIn(f"(sha256:{_expected_digest12(xml_secret)})", evidence)
+        self.assertIn("Plai...7654", evidence)
+        self.assertTrue(evidence.startswith("..."))
+
 
 class TestMobSFCLI(unittest.TestCase):
     def test_cli_help_exits_zero(self) -> None:
