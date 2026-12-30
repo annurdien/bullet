@@ -77,3 +77,10 @@ Bullet detects Capacitor/Cordova via `capacitor.config.{json,ts,js}`, `config.xm
 ```bash
 semgrep --config skills/bullet-audit/assets/semgrep/flutter.yaml --json --output .bullet/raw/semgrep-flutter.json /path/to/flutter-project
 ```
+
+
+## Cross-Platform CVE, Taint, and Attack-Class Checks
+
+- **Binary SBOM and CVEs (`scripts/cve_scanner.py`):** Reads Flutter `pubspec.yaml`, `pubspec.lock`, and compressed `NOTICES.Z`, plus React Native/Capacitor `package.json`, into CycloneDX 1.5 (`.bullet/sbom.cdx.json`), then runs `syft`, `grype`, `trivy`, and `osv-scanner`.
+- **Expanded Flutter rules (`assets/semgrep/flutter.yaml`):** Covers `InAppWebView` `ServerTrustAuthResponseAction.PROCEED`, `JavaScriptMode.unrestricted`, `sqflite` raw SQL string interpolation, unencrypted sensitive `Hive.openBox`, non-secure `Random()`, `md5`/`sha1`, sensitive `Clipboard.setData`, and sensitive `print`/`debugPrint` logs.
+- **New React Native and Capacitor pack (`assets/semgrep/react-native-capacitor.yaml`):** Covers plaintext `AsyncStorage`/`localStorage` secrets, `react-native-webview` file access and wildcard `originWhitelist`, deep link URL taint (`Linking`, Capacitor `appUrlOpen`), `NODE_TLS_REJECT_UNAUTHORIZED = "0"`, cleartext HTTP, `eval`/`dangerouslySetInnerHTML`, hardcoded secrets, sensitive `console.*` logs, and Capacitor `cleartext: true` or wildcard `allowNavigation`.

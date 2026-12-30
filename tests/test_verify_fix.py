@@ -1000,6 +1000,54 @@ class TestVerifyFix(unittest.TestCase):
                     self.assertEqual(updated["summary"]["verified_fixed"], 0)
                     self.assertEqual(updated["summary"]["total_open"], 1)
 
+    def test_new_structural_verifiers_fail_and_pass(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            project = Path(tmp) / "proj"
+            project.mkdir()
+            with mock.patch("shutil.which", return_value=None):
+                # StrandHogg
+                m_bad = project / "AndroidManifest.xml"
+                m_bad.write_text(
+                    '<manifest><application><activity android:name=".A" android:launchMode="singleTask" android:allowTaskReparenting="true" /></application></manifest>',
+                    encoding="utf-8",
+                )
+                f_sh = _make_finding("BLT-SH01", rule_id="android_manifest_strandhogg_task_hijacking", file_path="AndroidManifest.xml")
+                self.assertFalse(self.mod.run_security_verifier(f_sh, project, [m_bad], ASSETS_DIR)["passed"])
+                m_bad.write_text(
+                    '<manifest><application><activity android:name=".A" android:launchMode="singleTask" android:taskAffinity="" /></application></manifest>',
+                    encoding="utf-8",
+                )
+                self.assertTrue(self.mod.run_security_verifier(f_sh, project, [m_bad], ASSETS_DIR)["passed"])
+
+                # Unverified deep link
+                m_bad.write_text(
+                    '<manifest><application><activity android:name=".D"><intent-filter><action android:name="android.intent.action.VIEW"/><category android:name="android.intent.category.BROWSABLE"/><data android:scheme="https" android:host="example.com"/></intent-filter></activity></application></manifest>',
+                    encoding="utf-8",
+                )
+                f_dl = _make_finding("BLT-DL01", rule_id="android_manifest_unverified_deeplink", file_path="AndroidManifest.xml")
+                self.assertFalse(self.mod.run_security_verifier(f_dl, project, [m_bad], ASSETS_DIR)["passed"])
+                m_bad.write_text(
+                    '<manifest><application><activity android:name=".D"><intent-filter android:autoVerify="true"><action android:name="android.intent.action.VIEW"/><category android:name="android.intent.category.BROWSABLE"/><data android:scheme="https" android:host="example.com"/></intent-filter></activity></application></manifest>',
+                    encoding="utf-8",
+                )
+                self.assertTrue(self.mod.run_security_verifier(f_dl, project, [m_bad], ASSETS_DIR)["passed"])
+
+                # FileProvider broad path
+                fp = project / "file_paths.xml"
+                fp.write_text('<paths><root-path name="r" path="" /></paths>', encoding="utf-8")
+                f_fp = _make_finding("BLT-FP01", rule_id="android_fileprovider_broad_path", file_path="file_paths.xml")
+                self.assertFalse(self.mod.run_security_verifier(f_fp, project, [fp], ASSETS_DIR)["passed"])
+                fp.write_text('<paths><cache-path name="shared" path="shared/" /></paths>', encoding="utf-8")
+                self.assertTrue(self.mod.run_security_verifier(f_fp, project, [fp], ASSETS_DIR)["passed"])
+
+                # WebView SSL error proceed
+                wv = project / "Web.kt"
+                wv.write_text("override fun onReceivedSslError(v: WebView, h: SslErrorHandler, e: SslError) { h.proceed() }", encoding="utf-8")
+                f_ssl = _make_finding("BLT-SS01", rule_id="bullet-android-webview-ssl-error-proceed", file_path="Web.kt")
+                self.assertFalse(self.mod.run_security_verifier(f_ssl, project, [wv], ASSETS_DIR)["passed"])
+                wv.write_text("override fun onReceivedSslError(v: WebView, h: SslErrorHandler, e: SslError) { h.cancel() }", encoding="utf-8")
+                self.assertTrue(self.mod.run_security_verifier(f_ssl, project, [wv], ASSETS_DIR)["passed"])
+
     def test_dependency_verifier_respects_package_and_version_boundaries(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             project = Path(tmp) / "flutter-app"

@@ -1015,6 +1015,96 @@ class TestTriageValidationAndOutputs(unittest.TestCase):
             self.assertFalse((out_dir / "work").exists())
             self.assertFalse(draft_path.exists())
 
+    def test_new_parsers_attack_chains_and_test_path_noise(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            grype_file = _write_json(
+                root / "grype.json",
+                {
+                    "descriptor": {"name": "grype"},
+                    "matches": [
+                        {
+                            "vulnerability": {"id": "CVE-2023-4863", "severity": "Critical", "fix": {"versions": ["1.3.2"]}},
+                            "artifact": {"name": "libwebp", "version": "1.3.1", "locations": [{"path": "lib/libwebp.so"}]},
+                        }
+                    ],
+                },
+            )
+            cbt_file = _write_json(
+                root / "cbt.json",
+                [{"product": "openssl", "version": "1.1.1k", "cve_number": "CVE-2022-0778", "severity": "HIGH", "paths": "libcrypto.so"}],
+            )
+            quark_file = _write_json(
+                root / "quark.json",
+                {"crimes": [{"crime": "Dynamic code load", "confidence": "90%", "rule": "dex_load"}]},
+            )
+            mt_file = _write_json(
+                root / "mt.json",
+                [{"issue": {"code": 1001, "name": "Intent Redirection", "callable": "Lcom/acme/ProxyActivity;->onCreate()V", "position": {"path": "ProxyActivity.java", "line": 12}, "message": "Flow into startActivity"}}],
+            )
+            oxo_file = _write_json(
+                root / "oxo.json",
+                {"vulnerabilities": [{"title": "OXO Test Hit", "risk_rating": "medium", "technical_detail": "Detail"}]},
+            )
+            self.assertEqual(normalize_findings.ingest_source_file(grype_file)[0]["rule_id"], "cve:CVE-2023-4863")
+            self.assertEqual(normalize_findings.ingest_source_file(cbt_file)[0]["layer"], "binary")
+            self.assertEqual(normalize_findings.ingest_source_file(quark_file)[0]["source_tools"], ["quark"])
+            self.assertEqual(normalize_findings.ingest_source_file(mt_file)[0]["source_tools"], ["mariana-trench"])
+            self.assertEqual(normalize_findings.ingest_source_file(oxo_file)[0]["source_tools"], ["oxo"])
+
+            # Test attack-chain correlation + test-path noise downgrade.
+            env_file = _write_json(
+                root / "env.json",
+                {
+                    "tool": "binary_inspect",
+                    "platforms_detected": ["android"],
+                    "findings": [
+                        {
+                            "rule_id": "android_manifest_exported_activity",
+                            "title": "Exported ProxyActivity",
+                            "severity": "medium",
+                            "confidence": "high",
+                            "platform": "android",
+                            "layer": "config",
+                            "location": {"file": "AndroidManifest.xml", "component": "com.acme.ProxyActivity"},
+                            "evidence": "exported=true",
+                        },
+                        {
+                            "rule_id": "bullet-android-intent-redirection-taint",
+                            "title": "Intent redirection taint",
+                            "severity": "high",
+                            "confidence": "high",
+                            "platform": "android",
+                            "layer": "source",
+                            "location": {"file": "src/main/java/com/acme/ProxyActivity.kt", "start_line": 22, "component": "ProxyActivity"},
+                            "evidence": "startActivity(nested)",
+                        },
+                        {
+                            "rule_id": "bullet-android-sensitive-log",
+                            "title": "Sensitive log in unit test",
+                            "severity": "low",
+                            "confidence": "high",
+                            "platform": "android",
+                            "layer": "source",
+                            "location": {"file": "app/src/test/java/AuthTest.kt", "start_line": 9},
+                            "evidence": "Log.d(token)",
+                        },
+                    ],
+                },
+            )
+            draft_path = root / "draft.json"
+            doc = normalize_findings.build_draft(
+                target=root,
+                input_paths=[env_file],
+                out_path=draft_path,
+                schema_path=SCHEMA_PATH,
+            )
+            rule_ids = {f["rule_id"] for f in doc["findings"]}
+            self.assertIn("attack_chain_exported_intent_hijack", rule_ids)
+            test_hit = next(f for f in doc["findings"] if f["rule_id"] == "bullet-android-sensitive-log")
+            self.assertEqual(test_hit["confidence"], "low")
+            self.assertIn("Test or debug path", test_hit["triage"]["rationale"])
+
     def test_mobsf_distinct_binary_checks_stay_separate(self) -> None:
         raw_items = [
             {

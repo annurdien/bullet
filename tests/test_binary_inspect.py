@@ -781,6 +781,82 @@ class TestInspectBinary(unittest.TestCase):
             self.assertFalse(exec_checks["pie"])
             self.assertIn("native_macho_no_pie", {f["rule_id"] for f in binary_inspect._native_hardening_findings(fake_bin, "macho", exec_checks)})
 
+    def test_strandhogg_deeplink_weak_perm_fileprovider_and_ios_privacy(self) -> None:
+        manifest_xml = """<?xml version="1.0" encoding="utf-8"?>
+<manifest xmlns:android="http://schemas.android.com/apk/res/android" package="com.example.demo">
+  <permission android:name="com.example.demo.INTERNAL" android:protectionLevel="normal" />
+  <application android:allowBackup="false">
+    <activity android:name=".MainActivity" android:launchMode="singleTask" android:exported="true" android:allowTaskReparenting="true">
+      <intent-filter>
+        <action android:name="android.intent.action.VIEW" />
+        <category android:name="android.intent.category.DEFAULT" />
+        <category android:name="android.intent.category.BROWSABLE" />
+        <data android:scheme="https" android:host="example.com" />
+      </intent-filter>
+    </activity>
+  </application>
+</manifest>"""
+        m_rules = {f["rule_id"] for f in binary_inspect.analyze_android_manifest_xml(manifest_xml)}
+        self.assertIn("android_manifest_strandhogg_task_hijacking", m_rules)
+        self.assertIn("android_manifest_unverified_deeplink", m_rules)
+        self.assertIn("android_manifest_weak_custom_permission", m_rules)
+
+        fp_xml = '<?xml version="1.0"?><paths><root-path name="root" path="." /><root-path name="emptyroot" path="" /><files-path name="allfiles" path="" /><cache-path name="c" path="shared/" /></paths>'
+        fp_findings = binary_inspect.analyze_file_provider_paths(fp_xml, "res/xml/file_paths.xml")
+        self.assertEqual(len(fp_findings), 3)
+        self.assertTrue(all(f["rule_id"] == "android_fileprovider_broad_path" for f in fp_findings))
+
+        with tempfile.TemporaryDirectory() as tmp:
+            import subprocess as _sp
+            apk = Path(tmp) / "deep.apk"
+            with zipfile.ZipFile(apk, "w") as zf:
+                zf.writestr("AndroidManifest.xml", b"\x03\x00\x08\x00bad")
+            seen_apktool: list[list[str]] = []
+
+            def _fake_run_tool(cmd, timeout=30):
+                if cmd and cmd[0] == "apktool":
+                    seen_apktool.append(list(cmd))
+                return _sp.CompletedProcess(cmd, 1, stdout="", stderr="")
+
+            with unittest.mock.patch.object(
+                binary_inspect.shutil,
+                "which",
+                side_effect=lambda name: "/usr/bin/apktool" if name == "apktool" else None,
+            ):
+                with unittest.mock.patch.object(binary_inspect, "_run_tool", side_effect=_fake_run_tool):
+                    binary_inspect._inspect_android_archive(
+                        apk,
+                        Path(tmp) / "work",
+                        artifact_label="deep.apk",
+                        depth="deep",
+                    )
+            self.assertTrue(seen_apktool)
+            self.assertIn("-p", seen_apktool[0])
+            p_idx = seen_apktool[0].index("-p")
+            self.assertTrue(seen_apktool[0][p_idx + 1].endswith("apktool-framework"))
+
+        with tempfile.TemporaryDirectory() as tmp:
+            import plistlib as _pl
+            ipa = Path(tmp) / "privacy.ipa"
+            info_bytes = _pl.dumps(
+                {
+                    "CFBundleIdentifier": "com.example.ios",
+                    "CFBundleExecutable": "Runner",
+                    "CFBundleURLTypes": [{"CFBundleURLSchemes": ["myapp"]}],
+                }
+            )
+            empty_priv = _pl.dumps({"NSPrivacyTracking": False, "NSPrivacyAccessedAPITypes": []})
+            mp_xml = _pl.dumps({"Entitlements": {"application-identifier": "TEAM.com.example.ios"}})
+            with zipfile.ZipFile(ipa, "w") as zf:
+                zf.writestr("Payload/Runner.app/Info.plist", info_bytes)
+                zf.writestr("Payload/Runner.app/PrivacyInfo.xcprivacy", empty_priv)
+                zf.writestr("Payload/Runner.app/embedded.mobileprovision", b"CMS" + mp_xml + b"END")
+            with unittest.mock.patch.object(binary_inspect.shutil, "which", return_value=None):
+                res = binary_inspect._inspect_ipa_archive(ipa, Path(tmp) / "w", artifact_label="privacy.ipa")
+            ios_rules = {f["rule_id"] for f in res["findings"]}
+            self.assertIn("ios_privacy_manifest_empty", ios_rules)
+            self.assertIn("ios_url_scheme_without_universal_links", ios_rules)
+
 
 if __name__ == "__main__":
     unittest.main()

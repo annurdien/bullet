@@ -158,6 +158,24 @@ class TestSetupEnv(unittest.TestCase):
             elif isinstance(node, ast.ImportFrom) and node.module:
                 self.assertNotIn(node.module.split(".")[0], forbidden)
 
+    def test_profiles_and_keg_only_readelf_detection(self) -> None:
+        self.assertIn("syft", self.mod.PROFILE_TOOLS["standard"])
+        self.assertIn("grype", self.mod.PROFILE_TOOLS["standard"])
+        for tool in ("cve-bin-tool", "quark", "oxo"):
+            self.assertIn(tool, self.mod.PROFILE_TOOLS["full"])
+
+        orig_is_file = Path.is_file
+
+        def fake_is_file(path_obj: Path) -> bool:
+            if str(path_obj) == "/opt/homebrew/opt/binutils/bin/readelf":
+                return True
+            return orig_is_file(path_obj)
+
+        with mock.patch.object(self.mod.shutil, "which", return_value=None):
+            with mock.patch.object(Path, "is_file", autospec=True, side_effect=fake_is_file):
+                found = self.mod._detect_tools()
+        self.assertTrue(found["readelf"])
+
 
 if __name__ == "__main__":
     unittest.main()

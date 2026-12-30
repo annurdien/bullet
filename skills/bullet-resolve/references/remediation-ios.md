@@ -262,3 +262,12 @@ python3 scripts/verify_fix.py verify \
   --files ios/App/Info.plist ios/App/PrivacyInfo.xcprivacy \
   --snapshot-dir /path/to/target/.bullet/snapshots/BLT-0002
 ```
+
+## 8. Universal Links, WKWebView Bridges, Pasteboard, Logs, and CVEs
+
+- **Custom URL schemes (`ios_url_scheme_without_universal_links`, `bullet-ios-url-scheme-to-webview-taint`):** Add verified `applinks:` domains under `com.apple.developer.associated-domains` and host `apple-app-site-association` on your server. Validate URL scheme (`https`) and host before calling `WKWebView.load` or `evaluateJavaScript`.
+- **WKWebView KVC and JS bridges (`bullet-ios-wkwebview-file-access-kvc`, `bullet-ios-wkwebview-js-bridge`):** Remove `setValue(true, forKey: "allowFileAccessFromFileURLs")` and `allowUniversalAccessFromFileURLs`. Inside `userContentController(_:didReceive:)`, verify `message.frameInfo.securityOrigin.host` against an explicit HTTPS allowlist.
+- **Keychain sync and file protection (`bullet-ios-keychain-icloud-sync`, `bullet-ios-file-protection-none`):** Keep `kSecAttrSynchronizable` set to `false` for device-bound tokens, and use `FileProtectionType.complete` or `completeUnlessOpen` instead of `.none`.
+- **Pasteboard and logs (`bullet-ios-pasteboard-sensitive`, `bullet-ios-sensitive-log`):** Avoid copying passwords, OTPs, or tokens to `UIPasteboard.general`; if required, use `setItems` with `.localOnly: true` and a short `.expirationDate`. Remove secrets and `%{public}` markers from `NSLog`, `print`, and `os_log`.
+- **Empty privacy manifest (`ios_privacy_manifest_empty`):** Fill `NSPrivacyAccessedAPITypes`, `NSPrivacyCollectedDataTypes`, and `NSPrivacyTrackingDomains` rather than shipping an empty `PrivacyInfo.xcprivacy` file.
+- **CVEs (`cve:*`):** Update CocoaPods, Swift Package Manager dependencies, and embedded `.framework` SDKs flagged in `.bullet/sbom.cdx.json`.

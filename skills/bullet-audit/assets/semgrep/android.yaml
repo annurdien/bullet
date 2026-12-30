@@ -223,3 +223,379 @@ rules:
       cwe: CWE-319
       fixability: tier-1-auto
     pattern-regex: 'android:usesCleartextTraffic\s*=\s*"true"'
+
+  - id: bullet-android-intent-redirection-taint
+    severity: ERROR
+    languages:
+      - java
+      - kotlin
+    mode: taint
+    message: >-
+      Untrusted Intent data flows directly into an outgoing component launch or
+      result call (Intent redirection / proxy component). Verify the calling
+      package or strictly allowlist target component class and flags before
+      launching.
+    metadata:
+      masvs: MASVS-PLATFORM-1
+      maswe: MASWE-0032
+      cwe: CWE-926
+      fixability: tier-2-guided
+    pattern-sources:
+      - pattern: getIntent().getParcelableExtra(...)
+      - pattern: getIntent().getExtras()
+      - pattern: $INTENT.getParcelableExtra(...)
+      - pattern: intent.getParcelableExtra(...)
+      - pattern: intent.extras
+    pattern-sinks:
+      - pattern: startActivity($X, ...)
+      - pattern: startActivityForResult($X, ...)
+      - pattern: startService($X, ...)
+      - pattern: startForegroundService($X, ...)
+      - pattern: bindService($X, ...)
+      - pattern: sendBroadcast($X, ...)
+      - pattern: setResult($CODE, $X)
+
+  - id: bullet-android-implicit-intent-sensitive
+    severity: WARNING
+    languages:
+      - java
+      - kotlin
+    message: >-
+      Implicit Intent constructed with an action string is sent to a service or
+      broadcast without setting an explicit package or component. Other apps on
+      the device can intercept or hijack the call. Use setPackage(...) or an
+      explicit ComponentName.
+    metadata:
+      masvs: MASVS-PLATFORM-1
+      maswe: MASWE-0032
+      cwe: CWE-927
+      fixability: tier-2-guided
+    patterns:
+      - pattern-either:
+          - pattern: startService(new Intent($ACT))
+          - pattern: startService(Intent($ACT))
+          - pattern: sendBroadcast(new Intent($ACT))
+          - pattern: sendBroadcast(Intent($ACT))
+          - pattern: bindService(new Intent($ACT), ...)
+          - pattern: bindService(Intent($ACT), ...)
+
+  - id: bullet-android-sticky-broadcast
+    severity: WARNING
+    languages:
+      - java
+      - kotlin
+    message: >-
+      Sticky broadcast detected. Any app can read, spoof, or modify sticky
+      broadcast data. Replace with LocalBroadcastManager alternatives,
+      LiveData/Flow, or permission-protected explicit broadcasts.
+    metadata:
+      masvs: MASVS-PLATFORM-1
+      maswe: MASWE-0032
+      cwe: CWE-927
+      fixability: tier-2-guided
+    pattern-either:
+      - pattern: sendStickyBroadcast(...)
+      - pattern: sendStickyOrderedBroadcast(...)
+      - pattern: sendStickyBroadcastAsUser(...)
+
+  - id: bullet-android-dynamic-receiver-missing-export-flag
+    severity: WARNING
+    languages:
+      - java
+      - kotlin
+    message: >-
+      Dynamic registerReceiver call omits RECEIVER_EXPORTED or
+      RECEIVER_NOT_EXPORTED flag. On Android 13+, unflagged receivers can accept
+      unintended broadcasts from other apps. Pass Context.RECEIVER_NOT_EXPORTED
+      for internal receivers.
+    metadata:
+      masvs: MASVS-PLATFORM-1
+      maswe: MASWE-0032
+      cwe: CWE-926
+      fixability: tier-1-auto
+    pattern-either:
+      - pattern: registerReceiver($RECV, $FILTER)
+      - pattern: ContextCompat.registerReceiver($CTX, $RECV, $FILTER)
+
+  - id: bullet-android-deeplink-to-webview-taint
+    severity: ERROR
+    languages:
+      - java
+      - kotlin
+    mode: taint
+    message: >-
+      Incoming Intent URI or extra flows into WebView.loadUrl or loadData.
+      Attackers can trigger arbitrary navigation, phishing pages, or JavaScript
+      injection through deep links. Validate scheme (https only) and host
+      against a strict allowlist before loading.
+    metadata:
+      masvs: MASVS-PLATFORM-2
+      maswe: MASWE-0031
+      cwe: CWE-79
+      fixability: tier-2-guided
+    pattern-sources:
+      - pattern: getIntent().getData()
+      - pattern: getIntent().getDataString()
+      - pattern: getIntent().getStringExtra(...)
+      - pattern: $URI.getQueryParameter(...)
+      - pattern: intent.data
+      - pattern: intent.getStringExtra(...)
+    pattern-sinks:
+      - pattern: $WV.loadUrl($URL, ...)
+      - pattern: $WV.loadData($DATA, ...)
+      - pattern: $WV.loadDataWithBaseURL($BASE, $DATA, ...)
+
+  - id: bullet-android-webview-ssl-error-proceed
+    severity: ERROR
+    languages:
+      - java
+      - kotlin
+    message: >-
+      WebView onReceivedSslError calls handler.proceed(), ignoring TLS
+      certificate errors and allowing traffic interception inside the WebView.
+      Call handler.cancel() in production builds.
+    metadata:
+      masvs: MASVS-NETWORK-1
+      maswe: MASWE-0027
+      cwe: CWE-295
+      fixability: tier-1-auto
+    patterns:
+      - pattern: $HANDLER.proceed()
+      - metavariable-type:
+          metavariable: $HANDLER
+          types:
+            - android.webkit.SslErrorHandler
+            - SslErrorHandler
+
+  - id: bullet-android-webview-mixed-content-allow
+    severity: WARNING
+    languages:
+      - java
+      - kotlin
+    message: >-
+      WebView allows mixed HTTP and HTTPS content via
+      MIXED_CONTENT_ALWAYS_ALLOW. Set MIXED_CONTENT_NEVER_ALLOW so encrypted
+      pages cannot load unencrypted scripts or assets.
+    metadata:
+      masvs: MASVS-NETWORK-1
+      maswe: MASWE-0026
+      cwe: CWE-319
+      fixability: tier-1-auto
+    pattern-either:
+      - pattern: WebSettings.MIXED_CONTENT_ALWAYS_ALLOW
+      - pattern: $SETTINGS.setMixedContentMode(WebSettings.MIXED_CONTENT_ALWAYS_ALLOW)
+      - pattern: $SETTINGS.mixedContentMode = WebSettings.MIXED_CONTENT_ALWAYS_ALLOW
+
+  - id: bullet-android-webview-remote-debugging
+    severity: WARNING
+    languages:
+      - java
+      - kotlin
+    message: >-
+      WebView.setWebContentsDebuggingEnabled(true) enables Chrome DevTools
+      debugging on WebViews. Gate this call behind BuildConfig.DEBUG or remove
+      it from release builds.
+    metadata:
+      masvs: MASVS-RESILIENCE-4
+      maswe: MASWE-0063
+      cwe: CWE-489
+      fixability: tier-1-auto
+    pattern: WebView.setWebContentsDebuggingEnabled(true)
+
+  - id: bullet-android-content-provider-sqli-taint
+    severity: ERROR
+    languages:
+      - java
+      - kotlin
+    mode: taint
+    message: >-
+      External URI or selection input flows into rawQuery or execSQL. Use
+      parameterized selectionArgs (?) instead of building SQL strings from
+      caller input.
+    metadata:
+      masvs: MASVS-PLATFORM-1
+      maswe: MASWE-0032
+      cwe: CWE-89
+      fixability: tier-2-guided
+    pattern-sources:
+      - pattern: getIntent().getStringExtra(...)
+      - pattern: $URI.getLastPathSegment()
+      - pattern: $URI.getQueryParameter(...)
+      - pattern: $URI.getPath()
+    pattern-sinks:
+      - pattern: $DB.rawQuery($Q, ...)
+      - pattern: $DB.execSQL($Q, ...)
+
+  - id: bullet-android-zip-slip-taint
+    severity: ERROR
+    languages:
+      - java
+      - kotlin
+    mode: taint
+    message: >-
+      Archive entry name flows into a File or FileOutputStream without checking
+      getCanonicalPath() against the target directory prefix (Zip Slip). Verify
+      the resolved path stays inside the intended extraction folder.
+    metadata:
+      masvs: MASVS-CODE-4
+      maswe: MASWE-0032
+      cwe: CWE-22
+      fixability: tier-2-guided
+    pattern-sources:
+      - patterns:
+          - pattern-either:
+              - pattern: $ENTRY.getName()
+              - pattern: $ENTRY.name
+          - metavariable-type:
+              metavariable: $ENTRY
+              types:
+                - java.util.zip.ZipEntry
+                - ZipEntry
+                - java.util.jar.JarEntry
+                - JarEntry
+    pattern-sanitizers:
+      - pattern: $FILE.getCanonicalPath()
+      - pattern: $FILE.canonicalPath
+    pattern-sinks:
+      - pattern: new File($DIR, $NAME)
+      - pattern: File($DIR, $NAME)
+      - pattern: new FileOutputStream($PATH, ...)
+      - pattern: FileOutputStream($PATH, ...)
+
+  - id: bullet-android-dynamic-dex-loading
+    severity: ERROR
+    languages:
+      - java
+      - kotlin
+    message: >-
+      Dynamic code loading via DexClassLoader or InMemoryDexClassLoader
+      detected. Loading code from writable storage or remote downloads enables
+      arbitrary code execution if tampered with. Bundle code in signed APKs or
+      verify cryptographic signatures before loading.
+    metadata:
+      masvs: MASVS-CODE-4
+      maswe: MASWE-0046
+      cwe: CWE-470
+      fixability: tier-3-human
+    pattern-either:
+      - pattern: new DexClassLoader(...)
+      - pattern: DexClassLoader(...)
+      - pattern: new InMemoryDexClassLoader(...)
+      - pattern: InMemoryDexClassLoader(...)
+
+  - id: bullet-android-weak-cipher-or-hash
+    severity: ERROR
+    languages:
+      - java
+      - kotlin
+    message: >-
+      Weak encryption mode or hash algorithm detected (ECB, DES, RC4, MD5, or
+      SHA-1). Switch to AES/GCM/NoPadding with random IVs and SHA-256 or
+      SHA-512 for hashing.
+    metadata:
+      masvs: MASVS-CRYPTO-1
+      maswe: MASWE-0014
+      cwe: CWE-327
+      fixability: tier-2-guided
+    pattern-regex: '(?:Cipher\.getInstance\s*\(\s*"[^"]*(?:ECB|DES|RC4|Blowfish)[^"]*"|MessageDigest\.getInstance\s*\(\s*"(?:MD5|SHA-?1)"\s*\))'
+
+  - id: bullet-android-static-iv
+    severity: WARNING
+    languages:
+      - java
+      - kotlin
+    message: >-
+      IvParameterSpec is created with a hardcoded string or byte literal.
+      Reusing a static IV weakens symmetric encryption. Generate a fresh random
+      IV with SecureRandom for every encryption call.
+    metadata:
+      masvs: MASVS-CRYPTO-2
+      maswe: MASWE-0015
+      cwe: CWE-329
+      fixability: tier-2-guided
+    pattern-either:
+      - pattern: new IvParameterSpec("...".getBytes(...))
+      - pattern: IvParameterSpec("...".getBytes(...))
+      - pattern: IvParameterSpec("...".toByteArray(...))
+
+  - id: bullet-android-world-readable-file
+    severity: ERROR
+    languages:
+      - java
+      - kotlin
+    message: >-
+      Deprecated MODE_WORLD_READABLE or MODE_WORLD_WRITEABLE flag exposes app
+      files to other apps on older Android builds. Use Context.MODE_PRIVATE and
+      share specific files through FileProvider with narrow path grants.
+    metadata:
+      masvs: MASVS-STORAGE-1
+      maswe: MASWE-0001
+      cwe: CWE-732
+      fixability: tier-1-auto
+    pattern-either:
+      - pattern: Context.MODE_WORLD_READABLE
+      - pattern: Context.MODE_WORLD_WRITEABLE
+      - pattern: MODE_WORLD_READABLE
+      - pattern: MODE_WORLD_WRITEABLE
+
+  - id: bullet-android-sensitive-log
+    severity: WARNING
+    languages:
+      - java
+      - kotlin
+    message: >-
+      Android Log call prints a label or variable matching a token, password,
+      secret, or credential. Device logs can be read by debug tools and crash
+      reporters. Strip sensitive values before logging.
+    metadata:
+      masvs: MASVS-STORAGE-2
+      maswe: MASWE-0007
+      cwe: CWE-532
+      fixability: tier-2-guided
+    pattern-regex: '(?i)\bLog\.(?:v|d|i|w|e|wtf)\s*\([^;\n]*(?:token|password|passwd|secret|api[_-]?key|jwt|bearer|authorization|session_?id)[^;\n]*\)'
+
+  - id: bullet-android-fragment-injection
+    severity: ERROR
+    languages:
+      - java
+      - kotlin
+    message: >-
+      PreferenceActivity.isValidFragment unconditionally returns true, allowing
+      exported activities to instantiate arbitrary fragments. Allowlist valid
+      fragment class names explicitly.
+    metadata:
+      masvs: MASVS-PLATFORM-1
+      maswe: MASWE-0032
+      cwe: CWE-470
+      fixability: tier-2-guided
+    pattern-regex: '(?:boolean\s+isValidFragment|fun\s+isValidFragment)\s*\([^)]*\)(?:\s*:\s*Boolean)?\s*\{\s*return\s+true\s*;?\s*\}'
+
+  - id: bullet-android-fileprovider-broad-path
+    severity: ERROR
+    languages:
+      - xml
+    message: >-
+      FileProvider paths XML exposes root-path or an entire files/cache/external
+      directory (path="."). Narrow FileProvider grants to a dedicated subfolder
+      such as shared/.
+    metadata:
+      masvs: MASVS-STORAGE-1
+      maswe: MASWE-0001
+      cwe: CWE-22
+      fixability: tier-2-guided
+    pattern-regex: '(?:<root-path\b[^>]*>|<(?:files|cache|external|external-files|external-cache)-path\b[^>]*path\s*=\s*"(?:\.|/|\./|)")'
+
+  - id: bullet-android-manifest-task-reparenting
+    severity: WARNING
+    languages:
+      - xml
+    message: >-
+      AndroidManifest.xml sets android:allowTaskReparenting="true", increasing
+      exposure to task hijacking (StrandHogg). Remove allowTaskReparenting and
+      set android:taskAffinity="" on sensitive or singleTask activities.
+    metadata:
+      masvs: MASVS-PLATFORM-1
+      maswe: MASWE-0039
+      cwe: CWE-1021
+      fixability: tier-1-auto
+    pattern-regex: 'android:allowTaskReparenting\s*=\s*"true"'

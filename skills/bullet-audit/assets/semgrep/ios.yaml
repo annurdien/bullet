@@ -202,3 +202,165 @@ rules:
       cwe: CWE-287
       fixability: tier-2-guided
     pattern: '$CTX.evaluatePolicy($POLICY, localizedReason: $REASON, reply: $REPLY)'
+
+  - id: bullet-ios-url-scheme-to-webview-taint
+    severity: ERROR
+    languages:
+      - swift
+    mode: taint
+    message: >-
+      Incoming URL query item or URL flows into WKWebView.load or
+      evaluateJavaScript without host/scheme validation. Validate the URL
+      scheme (https only) and host against an explicit allowlist first.
+    metadata:
+      masvs: MASVS-PLATFORM-2
+      maswe: MASWE-0031
+      cwe: CWE-79
+      fixability: tier-2-guided
+    pattern-sources:
+      - pattern: 'URLComponents(url: $U, resolvingAgainstBaseURL: $F)'
+      - pattern: '$COMP.queryItems'
+    pattern-sinks:
+      - pattern: '$WV.load($REQ)'
+      - pattern: '$WV.evaluateJavaScript($JS, ...)'
+
+  - id: bullet-ios-wkwebview-file-access-kvc
+    severity: ERROR
+    languages:
+      - swift
+    message: >-
+      WKWebView enables private file URL access via KVC
+      (allowFileAccessFromFileURLs or allowUniversalAccessFromFileURLs). Scripts
+      loaded in the WebView can read local app files. Remove these overrides.
+    metadata:
+      masvs: MASVS-PLATFORM-2
+      maswe: MASWE-0034
+      cwe: CWE-200
+      fixability: tier-1-auto
+    pattern-regex: 'setValue\s*\(\s*true\s*,\s*forKey:\s*"(?:allowFileAccessFromFileURLs|allowUniversalAccessFromFileURLs)"\s*\)'
+
+  - id: bullet-ios-wkwebview-js-bridge
+    severity: WARNING
+    languages:
+      - swift
+    message: >-
+      WKWebView registers a JavaScript message handler via
+      userContentController.add. Confirm the handler verifies
+      message.frameInfo.securityOrigin.host against a strict HTTPS allowlist.
+    metadata:
+      masvs: MASVS-PLATFORM-2
+      maswe: MASWE-0033
+      cwe: CWE-749
+      fixability: tier-2-guided
+    pattern-either:
+      - pattern: '$CFG.userContentController.add($HANDLER, name: $NAME)'
+      - pattern: 'userContentController.add($HANDLER, name: $NAME)'
+      - patterns:
+          - pattern: '$UCC.add($HANDLER, name: $NAME)'
+          - pattern-either:
+              - pattern-inside: |
+                  let $UCC: WKUserContentController
+                  ...
+              - pattern-inside: |
+                  let $UCC = WKUserContentController()
+                  ...
+              - pattern-inside: |
+                  var $UCC = WKUserContentController()
+                  ...
+
+  - id: bullet-ios-keychain-icloud-sync
+    severity: WARNING
+    languages:
+      - swift
+    message: >-
+      Keychain item enables kSecAttrSynchronizable, syncing credentials to
+      iCloud Keychain. Set kSecAttrSynchronizable to false for device-bound
+      tokens and secrets.
+    metadata:
+      masvs: MASVS-STORAGE-2
+      maswe: MASWE-0006
+      cwe: CWE-312
+      fixability: tier-1-auto
+    pattern-regex: 'kSecAttrSynchronizable["\s]*[:=]\s*(?:true|kCFBooleanTrue)'
+
+  - id: bullet-ios-file-protection-none
+    severity: ERROR
+    languages:
+      - swift
+    message: >-
+      File protection is disabled (FileProtectionType.none or
+      noFileProtection). Sensitive files remain readable even when the device is
+      locked. Use FileProtectionType.complete or completeUnlessOpen.
+    metadata:
+      masvs: MASVS-STORAGE-1
+      maswe: MASWE-0001
+      cwe: CWE-311
+      fixability: tier-1-auto
+    pattern-either:
+      - pattern: FileProtectionType.none
+      - pattern: NSFileProtectionNone
+      - pattern: .noFileProtection
+
+  - id: bullet-ios-weak-crypto
+    severity: ERROR
+    languages:
+      - swift
+    message: >-
+      Weak hash or cipher algorithm detected (MD5, SHA-1, DES, or ECB mode).
+      Switch to CryptoKit SHA256/SHA512 and AES.GCM.
+    metadata:
+      masvs: MASVS-CRYPTO-1
+      maswe: MASWE-0014
+      cwe: CWE-327
+      fixability: tier-2-guided
+    pattern-either:
+      - pattern: Insecure.MD5
+      - pattern: Insecure.SHA1
+      - pattern: CC_MD5(...)
+      - pattern: CC_SHA1(...)
+      - pattern: kCCAlgorithmDES
+      - pattern: kCCOptionECBMode
+
+  - id: bullet-ios-pasteboard-sensitive
+    severity: WARNING
+    languages:
+      - swift
+    message: >-
+      Sensitive value is written to UIPasteboard.general without expiration or
+      localOnly options. Other apps can read pasteboard data. Use setItems with
+      localOnly and expirationDate if copying is required.
+    metadata:
+      masvs: MASVS-STORAGE-2
+      maswe: MASWE-0030
+      cwe: CWE-200
+      fixability: tier-2-guided
+    pattern-regex: '(?i)UIPasteboard\.general\.string\s*=\s*[^\n]*(?:token|password|passwd|otp|secret|pin|seed|mnemonic|apiKey)'
+
+  - id: bullet-ios-sensitive-log
+    severity: WARNING
+    languages:
+      - swift
+    message: >-
+      Logging call prints sensitive terms or uses %{public} formatting. Redact
+      tokens, passwords, and secrets before calling NSLog, print, or os_log.
+    metadata:
+      masvs: MASVS-STORAGE-2
+      maswe: MASWE-0007
+      cwe: CWE-532
+      fixability: tier-2-guided
+    pattern-regex: '(?i)\b(?:NSLog|print|os_log)\s*\([^;\n]*(?:%\{public\}|token|password|passwd|secret|api[_-]?key|jwt|bearer)[^;\n]*\)'
+
+  - id: bullet-ios-plist-ui-file-sharing
+    severity: WARNING
+    languages:
+      - xml
+    message: >-
+      Info.plist sets UIFileSharingEnabled to true, exposing the app Documents
+      directory via Finder and iTunes file sharing. Disable it unless user file
+      sharing is required, and move secrets to Application Support.
+    metadata:
+      masvs: MASVS-STORAGE-2
+      maswe: MASWE-0006
+      cwe: CWE-200
+      fixability: tier-1-auto
+    pattern-regex: '<key>\s*UIFileSharingEnabled\s*</key>\s*<true\s*/>'

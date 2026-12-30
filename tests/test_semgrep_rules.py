@@ -9,7 +9,7 @@ import unittest
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 SEMGREP_DIR = REPO_ROOT / "skills" / "bullet-audit" / "assets" / "semgrep"
-SEMGREP_FILES = ("android.yaml", "ios.yaml", "flutter.yaml")
+SEMGREP_FILES = ("android.yaml", "ios.yaml", "flutter.yaml", "react-native-capacitor.yaml")
 
 VALID_SEVERITIES = {"ERROR", "WARNING", "INFO"}
 VALID_FIXABILITY = {
@@ -391,6 +391,139 @@ class TestSemgrepRules(unittest.TestCase):
                 0,
                 f"semgrep --validate failed for {filename}:\n{proc.stdout}\n{proc.stderr}",
             )
+
+    def test_live_taint_and_precision_regressions(self) -> None:
+        semgrep_bin = shutil.which("semgrep")
+        if semgrep_bin is None:
+            self.skipTest("semgrep CLI not installed on host")
+
+        import json
+        import tempfile
+
+        def run_pack(filename: str, target_file: Path) -> set[str]:
+            proc = subprocess.run(
+                [
+                    semgrep_bin,
+                    "--config",
+                    str(SEMGREP_DIR / filename),
+                    "--json",
+                    "--metrics=off",
+                    "--no-git-ignore",
+                    str(target_file),
+                ],
+                capture_output=True,
+                text=True,
+                check=False,
+                env={**os.environ, "SEMGREP_SEND_METRICS": "off"},
+            )
+            combined = f"{proc.stdout}\n{proc.stderr}"
+            if proc.returncode != 0 and "ca-certs: empty trust anchors" in combined:
+                self.skipTest("Semgrep CA trust store blocked by sandbox")
+            self.assertEqual(proc.returncode, 0, f"semgrep failed for {filename}:\n{combined}")
+            data = json.loads(proc.stdout)
+            return {r["check_id"].split(".")[-1] for r in (data.get("results") or [])}
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+
+            # Android positive: Intent redirection, deeplink->WebView, ZipEntry zip slip, SslErrorHandler.proceed
+            android_pos = root / "Vuln.java"
+            android_pos.write_text(
+                """
+import android.app.Activity;
+import android.content.Intent;
+import android.webkit.SslErrorHandler;
+import android.webkit.WebView;
+import android.net.http.SslError;
+import java.io.File;
+import java.util.zip.ZipEntry;
+class Vuln extends Activity {
+  void f(WebView wv, ZipEntry entry, File dir) {
+    Intent next = getIntent().getParcelableExtra("n");
+    startActivity(next);
+    wv.loadUrl(getIntent().getDataString());
+    new File(dir, entry.getName());
+  }
+  void onReceivedSslError(WebView v, SslErrorHandler handler, SslError e) {
+    handler.proceed();
+  }
+}
+""",
+                encoding="utf-8",
+            )
+            pos_ids = run_pack("android.yaml", android_pos)
+            self.assertIn("bullet-android-intent-redirection-taint", pos_ids)
+            self.assertIn("bullet-android-deeplink-to-webview-taint", pos_ids)
+            self.assertIn("bullet-android-zip-slip-taint", pos_ids)
+            self.assertIn("bullet-android-webview-ssl-error-proceed", pos_ids)
+
+            # Android negative: File.getName() (not ZipEntry), sanitized canonicalPath, unrelated obj.proceed()
+            android_neg = root / "Safe.java"
+            android_neg.write_text(
+                """
+import java.io.File;
+import java.io.FileOutputStream;
+import java.util.zip.ZipEntry;
+class Safe {
+  void f(File f, ZipEntry entry, File dir, Other obj) throws Exception {
+    new File(dir, f.getName());
+    String safe = new File(dir, entry.getName()).getCanonicalPath();
+    if (!safe.startsWith(dir.getCanonicalPath() + File.separator)) return;
+    new FileOutputStream(safe);
+    obj.proceed();
+  }
+}
+class Other { void proceed() {} }
+""",
+                encoding="utf-8",
+            )
+            neg_ids = run_pack("android.yaml", android_neg)
+            self.assertNotIn("bullet-android-zip-slip-taint", neg_ids)
+            self.assertNotIn("bullet-android-webview-ssl-error-proceed", neg_ids)
+
+            # iOS precision: WKWebView userContentController.add vs generic store.add
+            ios_file = root / "Bridge.swift"
+            ios_file.write_text(
+                """
+import WebKit
+func setup(config: WKWebViewConfiguration, handler: WKScriptMessageHandler, store: MyStore) {
+  config.userContentController.add(handler, name: "bridge")
+}
+func safe(store: MyStore, item: String) {
+  store.add(item, name: "x")
+}
+""",
+                encoding="utf-8",
+            )
+            ios_ids = run_pack("ios.yaml", ios_file)
+            self.assertIn("bullet-ios-wkwebview-js-bridge", ios_ids)
+
+            ios_neg = root / "SafeStore.swift"
+            ios_neg.write_text(
+                """
+func safe(store: MyStore, item: String) {
+  store.add(item, name: "x")
+}
+""",
+                encoding="utf-8",
+            )
+            self.assertNotIn("bullet-ios-wkwebview-js-bridge", run_pack("ios.yaml", ios_neg))
+
+            # React Native: deeplink taint + AsyncStorage sensitive key
+            rn_file = root / "App.js"
+            rn_file.write_text(
+                """
+async function handle(token) {
+  await AsyncStorage.setItem("access_token", token);
+  const url = await Linking.getInitialURL();
+  Linking.openURL(url);
+}
+""",
+                encoding="utf-8",
+            )
+            rn_ids = run_pack("react-native-capacitor.yaml", rn_file)
+            self.assertIn("bullet-rn-async-storage-sensitive", rn_ids)
+            self.assertIn("bullet-rn-deeplink-unvalidated-taint", rn_ids)
 
 
 if __name__ == "__main__":

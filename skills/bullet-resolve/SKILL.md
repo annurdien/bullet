@@ -19,7 +19,7 @@ Remediate confirmed mobile security findings in small, verified edits. Violating
 
 ## Three-Tier Safety Gate
 
-Load only the matching reference: [remediation-android.md](references/remediation-android.md), [remediation-ios.md](references/remediation-ios.md), [remediation-flutter.md](references/remediation-flutter.md), or [escalation-playbooks.md](references/escalation-playbooks.md).
+Load only the matching reference: [remediation-android.md](references/remediation-android.md), [remediation-ios.md](references/remediation-ios.md), [remediation-flutter.md](references/remediation-flutter.md), [remediation-react-native-capacitor.md](references/remediation-react-native-capacitor.md), or [escalation-playbooks.md](references/escalation-playbooks.md).
 
 - **`tier-1-auto`:** Safe deterministic config, manifest, plist, or build hardening on a clean git tree.
 - **`tier-2-guided`:** Storage migrations, Keychain accessibility, `BiometricPrompt` + `CryptoObject`, exported components, log stripping, and `PrivacyInfo.xcprivacy`. Present risk and migration notes first, and obtain explicit approval before editing files.

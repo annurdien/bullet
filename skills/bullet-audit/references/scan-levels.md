@@ -4,11 +4,11 @@ Ask the user which scan level they want before starting any build or source scan
 
 ## Comparison Table
 
-| Level | Best For | Typical Time | MobSF Static | Binary Checks (`binary_inspect.py`) | Source Checks | Dynamic Checks |
+| Level | Best For | Typical Time | MobSF Static | Binary & CVE Checks | Source Checks | Dynamic Checks |
 | --- | --- | --- | --- | --- | --- | --- |
-| `quick` | Fast pre-PR or smoke check | 15 to 30 sec | Skipped (local only) | Manifest/AXML, NSC, Info.plist, entitlements, Flutter `.env`/key/map/debug files. Skips native libs, frameworks, `apktool`, and `apksigner`. | `semgrep` + `gitleaks` | Skipped |
-| `standard` *(recommended)* | Normal release check | 1 to 2 min | On (`max 200` findings, `20` generic secrets, `180s` timeout) | Everything in `quick` plus Flutter asset URL scan (`256 KB`), top `5` `.so` libs, main Mach-O + top `5` embedded frameworks, and `apksigner`. | `semgrep` + `gitleaks` + `trivy` or `osv-scanner` | Skipped |
-| `deep` | Pre-launch, security sign-off, or compliance audit | 3 to 10 min | On (`max 500` findings, `50` generic secrets, `300s` timeout) | Everything in `standard` plus `apktool` decode when installed, up to `20` `.so` libs, up to `25` embedded frameworks, `1 MB` Flutter asset scan, and `apkid`/`jadx` review when installed. | Everything in `standard` plus `trufflehog --no-verification` and full 8-area MASVS manual review | Optional (ask first; requires `--authorized`) |
+| `quick` | Fast pre-PR or smoke check | 15 to 30 sec | Skipped (local only) | Manifest/AXML (including StrandHogg, deep links, custom permissions), `file_paths.xml`, NSC, `Info.plist`, entitlements, `PrivacyInfo.xcprivacy`, and Flutter secret files. | Expanded Semgrep (`mode: taint`) across Android, iOS, Flutter, RN/Capacitor + `gitleaks` | Skipped |
+| `standard` *(recommended)* | Normal release check | 1 to 3 min | On (`max 200` findings, `20` generic secrets, `180s` timeout) | Everything in `quick` + CycloneDX 1.5 SBOM (`cve_scanner.py`) + Grype/Trivy/OSV CVEs + Flutter asset URLs (`256 KB`) + top `5` `.so` libs and frameworks + `apksigner`. | Everything in `quick` + Grype/Trivy/OSV source CVE checks | Skipped |
+| `deep` | Pre-launch, security sign-off, or compliance audit | 4 to 15 min | On (`max 500` findings, `50` generic secrets, `300s` timeout) | Everything in `standard` + `jadx`+Semgrep decompiled APK scan + `cve-bin-tool` on `.so`/Mach-O + Meta Mariana Trench + Quark-Engine + optional Ostorlab OXO (`--enable-oxo`) + `apktool` + up to `20` `.so` libs and `25` frameworks + `1 MB` Flutter asset scan. | Everything in `standard` + `trufflehog --no-verification` and full 8-area MASVS review | Optional (ask first; requires `--authorized`) |
 
 ## Exact Commands by Level
 
@@ -24,15 +24,21 @@ python3 scripts/mobsf_client.py static-scan --file <path> --depth <level> --out 
 # 3. Local binary check (for APK, AAB, XAPK, APKS, IPA)
 python3 scripts/binary_inspect.py --file <artifact> --depth <level> --out <out-dir>/raw/binary-findings.json --work <out-dir>/work
 
-# 4. Normalize draft (adds an automatic gap note when --depth quick)
+# 4. Binary and source SBOM + CVE scan (standard and deep)
+python3 scripts/cve_scanner.py --target <path> [--binary <artifact>] --depth <level> --sbom-out <out-dir>/sbom.cdx.json --out <out-dir>/raw/cve-findings.json
+
+# 5. Deep open-source engines (deep; jadx+semgrep also works on standard)
+python3 scripts/deep_engines.py --binary <artifact> --depth <level> --out <out-dir>/raw/deep-findings.json --work <out-dir>/work
+
+# 6. Normalize draft (correlates attack chains and tags test/debug paths)
 python3 scripts/normalize_findings.py --phase draft --target <path> --depth <level> --inputs <files> --out <out-dir>/bullet-findings.draft.json
 ```
 
 ## Triage Depth
 
 - **`quick`:** Triage Critical and High items first. Keep skipped checks listed clearly in `coverage.gaps`.
-- **`standard`:** Triage Critical, High, and actionable Medium or Low items.
-- **`deep`:** Triage every Critical, High, Medium, and Low item, check obfuscated classes with R8 mappings or `jadx` when available, and check whether dynamic probes are approved.
+- **`standard`:** Triage Critical, High, CVE, attack-chain, and actionable Medium or Low items.
+- **`deep`:** Triage every Critical, High, Medium, Low, CVE, taint trace, and attack chain. Check whether authorized dynamic probes are approved.
 
 ## Upgrading from `quick` to `deep`
 

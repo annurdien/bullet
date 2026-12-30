@@ -750,6 +750,172 @@ def analyze_android_manifest_xml(
                 )
             )
 
+    # StrandHogg / task hijacking checks on activities and activity-aliases.
+    for tag in ("activity", "activity-alias"):
+        for elem in application.findall(tag):
+            if _is_bool_false(_android_attr(elem, "enabled")):
+                continue
+            comp_name = (_android_attr(elem, "name") or f"<{tag}>").strip()
+            launch_mode = (_android_attr(elem, "launchMode") or "").strip()
+            task_affinity = _android_attr(elem, "taskAffinity")
+            allow_reparent = _is_bool_true(_android_attr(elem, "allowTaskReparenting"))
+            reasons: list[str] = []
+            if launch_mode in ("singleTask", "singleInstance", "2", "3", "4") and task_affinity != "":
+                lm_label = {"2": "singleTask", "3": "singleInstance", "4": "singleInstancePerTask"}.get(launch_mode, launch_mode)
+                reasons.append(f'launchMode="{lm_label}" without taskAffinity=""')
+            if allow_reparent:
+                reasons.append('allowTaskReparenting="true"')
+            if reasons:
+                findings.append(
+                    _make_finding(
+                        rule_id="android_manifest_strandhogg_task_hijacking",
+                        title=f"Activity {comp_name} exposed to task hijacking (StrandHogg)",
+                        severity="medium",
+                        confidence="medium",
+                        platform="android",
+                        layer="config",
+                        description=(
+                            "Task affinity or reparenting settings can let a malicious app hijack "
+                            "the activity task stack and display spoofed phishing screens."
+                        ),
+                        evidence=f"{tag} {comp_name} ({'; '.join(reasons)})",
+                        file_path=source_path,
+                        component=comp_name,
+                        remediation='Set android:taskAffinity="" and remove android:allowTaskReparenting="true" on sensitive or singleTask activities.',
+                    )
+                )
+
+            # Unverified browsable deep links / custom URL schemes.
+            for intent_filter in elem.findall("intent-filter"):
+                actions = {
+                    (_android_attr(a, "name") or "").strip()
+                    for a in intent_filter.findall("action")
+                }
+                categories = {
+                    (_android_attr(c, "name") or "").strip()
+                    for c in intent_filter.findall("category")
+                }
+                if (
+                    "android.intent.action.VIEW" not in actions
+                    or "android.intent.category.BROWSABLE" not in categories
+                ):
+                    continue
+                auto_verify = _is_bool_true(_android_attr(intent_filter, "autoVerify"))
+                data_elems = intent_filter.findall("data")
+                schemes = sorted(
+                    {
+                        (_android_attr(d, "scheme") or "").strip()
+                        for d in data_elems
+                        if (_android_attr(d, "scheme") or "").strip()
+                    }
+                )
+                if not schemes:
+                    continue
+                has_custom = any(s.lower() not in ("http", "https") for s in schemes)
+                has_web_unverified = any(s.lower() in ("http", "https") for s in schemes) and not auto_verify
+                if has_custom or has_web_unverified:
+                    reason = (
+                        "custom scheme can be claimed by any installed app"
+                        if has_custom
+                        else 'http/https deep link missing android:autoVerify="true"'
+                    )
+                    findings.append(
+                        _make_finding(
+                            rule_id="android_manifest_unverified_deeplink",
+                            title=f"Unverified browsable deep link in {comp_name}",
+                            severity="medium",
+                            confidence="high",
+                            platform="android",
+                            layer="config",
+                            description=(
+                                f"Browsable intent-filter on {comp_name} uses schemes ({', '.join(schemes)}) "
+                                f"without verified App Links ({reason})."
+                            ),
+                            evidence=f"{tag} {comp_name}: schemes={','.join(schemes)}; autoVerify={auto_verify}",
+                            file_path=source_path,
+                            component=comp_name,
+                            remediation='Migrate sensitive deep links to HTTPS Android App Links with android:autoVerify="true" and a hosted assetlinks.json file.',
+                        )
+                    )
+
+    # Weak custom <permission> definitions.
+    for perm_elem in root.findall("permission"):
+        perm_name = (_android_attr(perm_elem, "name") or "").strip()
+        prot_level = (_android_attr(perm_elem, "protectionLevel") or "").strip().lower()
+        if not perm_name:
+            continue
+        if prot_level in ("", "normal", "0", "0x0"):
+            findings.append(
+                _make_finding(
+                    rule_id="android_manifest_weak_custom_permission",
+                    title=f"Custom Android permission {perm_name} uses normal protectionLevel",
+                    severity="medium",
+                    confidence="high",
+                    platform="android",
+                    layer="config",
+                    description=(
+                        f"Custom permission {perm_name} is declared with protectionLevel="
+                        f"{prot_level or 'normal'!r}. Any app on the device can request and obtain it automatically."
+                    ),
+                    evidence=f'permission {perm_name} protectionLevel="{prot_level or "default(normal)"}"',
+                    file_path=source_path,
+                    component=perm_name,
+                    remediation='Set android:protectionLevel="signature" (or "signatureOrSystem") for internal custom permissions.',
+                )
+            )
+
+    return findings
+
+
+def analyze_file_provider_paths(
+    xml_text: str,
+    source_path: str = "res/xml/file_paths.xml",
+) -> list[dict[str, Any]]:
+    """Flag overly broad FileProvider path definitions (root-path or path='.')."""
+    findings: list[dict[str, Any]] = []
+    if not xml_text or not xml_text.strip():
+        return findings
+    try:
+        root = _parse_xml_safely(xml_text)
+    except (ET.ParseError, ValueError):
+        return findings
+    if root.tag != "paths":
+        return findings
+
+    broad_tags = {
+        "root-path",
+        "files-path",
+        "cache-path",
+        "external-path",
+        "external-files-path",
+        "external-cache-path",
+        "external-media-path",
+    }
+    for child in list(root):
+        tag = child.tag.rsplit("}", 1)[-1]
+        if tag not in broad_tags:
+            continue
+        rel_path = (child.attrib.get("path") or "").strip()
+        if tag == "root-path" or rel_path in ("", ".", "/", "./"):
+            name = (child.attrib.get("name") or "").strip() or "(unnamed)"
+            findings.append(
+                _make_finding(
+                    rule_id="android_fileprovider_broad_path",
+                    title=f"Overly broad FileProvider <{tag}> exposes app storage",
+                    severity="high",
+                    confidence="high",
+                    platform="android",
+                    layer="config",
+                    description=(
+                        f"FileProvider entry <{tag} name=\"{name}\" path=\"{rel_path}\"> "
+                        "can expose private files, databases, or shared preferences if combined with URI grants."
+                    ),
+                    evidence=f'<{tag} name="{name}" path="{rel_path}" />',
+                    file_path=source_path,
+                    component=name,
+                    remediation='Replace <root-path> and path="." with a narrow subfolder such as <cache-path name="shared" path="shared/" />.',
+                )
+            )
     return findings
 
 
@@ -1418,7 +1584,17 @@ def _check_with_lief(binary_path: Path, kind: str) -> Optional[dict[str, Any]]:
 
     checks: dict[str, Any] = {}
     if kind == "elf":
-        checks["pie"] = bool(getattr(binary, "is_pie", False))
+        try:
+            elf_type = str(getattr(binary.header, "file_type", "")).upper()
+        except Exception:  # noqa: BLE001
+            elf_type = ""
+        if "DYN" in elf_type:
+            # Shared objects (ET_DYN) are position-independent and match readelf Type: DYN.
+            checks["pie"] = True
+        elif "EXEC" in elf_type:
+            checks["pie"] = False
+        else:
+            checks["pie"] = bool(getattr(binary, "is_pie", False))
         checks["nx"] = bool(getattr(binary, "has_nx", False))
         has_relro = False
         bind_now = False
@@ -1478,7 +1654,18 @@ def _check_with_lief(binary_path: Path, kind: str) -> Optional[dict[str, Any]]:
 
 
 def _check_elf_with_readelf(binary_path: Path) -> Optional[dict[str, Any]]:
-    proc = _run_tool(["readelf", "-W", "-h", "-l", "-d", "-s", str(binary_path)])
+    readelf_bin = shutil.which("readelf")
+    if not readelf_bin:
+        for cand in (
+            "/opt/homebrew/opt/binutils/bin/readelf",
+            "/usr/local/opt/binutils/bin/readelf",
+        ):
+            if Path(cand).is_file():
+                readelf_bin = cand
+                break
+    if not readelf_bin:
+        return None
+    proc = _run_tool([readelf_bin, "-W", "-h", "-l", "-d", "-s", str(binary_path)])
     if proc is None or proc.returncode != 0 or not proc.stdout:
         return None
     out = proc.stdout
@@ -1903,8 +2090,10 @@ def _inspect_android_archive(
                     manifest_xml_text = decoded_axml
                 elif tools_available["apktool"]:
                     apktool_out = work_dir / "apktool"
+                    fw_dir = work_dir / "apktool-framework"
+                    fw_dir.mkdir(parents=True, exist_ok=True)
                     proc = _run_tool(
-                        ["apktool", "d", "-f", "-s", "-o", str(apktool_out), str(archive_path)],
+                        ["apktool", "d", "-f", "-s", "-p", str(fw_dir), "-o", str(apktool_out), str(archive_path)],
                         timeout=60,
                     )
                     decoded_manifest = apktool_out / "AndroidManifest.xml"
@@ -2004,12 +2193,36 @@ def _inspect_android_archive(
                 f"{', '.join(_dedupe_preserve(binary_nsc_keys))}."
             )
 
+        # Inspect FileProvider path definitions inside res/xml/*path*.xml.
+        fp_keys = [
+            key
+            for key in entries
+            if "/res/xml/" in f"/{key.lower()}"
+            and "path" in PurePosixPath(key.lower()).name
+            and key.lower().endswith(".xml")
+        ]
+        for key in _dedupe_preserve(fp_keys)[:10]:
+            try:
+                raw_fp = _safe_read_zip_member(zf, entries[key], MAX_TEXT_ENTRY_BYTES, budget)
+            except _ArchiveSafetyError as exc:
+                gaps.append(str(exc))
+                continue
+            fp_xml = ""
+            if _looks_like_text_xml(raw_fp):
+                fp_xml = raw_fp.decode("utf-8", errors="replace")
+            elif raw_fp:
+                fp_xml = decode_axml_to_xml(raw_fp) or ""
+            if fp_xml:
+                findings.extend(analyze_file_provider_paths(fp_xml, source_path=key))
+
         # In deep mode, run apktool when installed even if AXML decoded the manifest,
         # so extra res/xml files are decoded locally.
         apktool_out = work_dir / "apktool"
         if cfg["run_apktool"] and tools_available["apktool"] and not (apktool_out / "AndroidManifest.xml").is_file():
+            fw_dir = work_dir / "apktool-framework"
+            fw_dir.mkdir(parents=True, exist_ok=True)
             proc = _run_tool(
-                ["apktool", "d", "-f", "-s", "-o", str(apktool_out), str(archive_path)],
+                ["apktool", "d", "-f", "-s", "-p", str(fw_dir), "-o", str(apktool_out), str(archive_path)],
                 timeout=60,
             )
             if proc is None or proc.returncode != 0:
@@ -2331,6 +2544,79 @@ def _inspect_ipa_archive(
             findings.extend(analyze_entitlements_plist(entitlements, source_path=ent_source))
         elif f"{app_prefix}embedded.mobileprovision" not in entries:
             gaps.append("No embedded.mobileprovision found in IPA bundle.")
+
+        # Parse PrivacyInfo.xcprivacy content (not only presence).
+        privacy_key = next(
+            (k for k in bundle_files if k.lower() == f"{app_prefix.lower()}privacyinfo.xcprivacy"),
+            None,
+        )
+        if privacy_key is not None:
+            try:
+                raw_priv = _safe_read_zip_member(zf, entries[privacy_key], MAX_PLIST_BYTES, budget)
+                if not _ENTITY_DECL_RE.search(raw_priv):
+                    priv_obj = plistlib.loads(raw_priv)
+                    if isinstance(priv_obj, dict):
+                        has_api = bool(priv_obj.get("NSPrivacyAccessedAPITypes"))
+                        has_data = bool(priv_obj.get("NSPrivacyCollectedDataTypes"))
+                        has_tracking = bool(priv_obj.get("NSPrivacyTrackingDomains"))
+                        if not (has_api or has_data or has_tracking):
+                            findings.append(
+                                _make_finding(
+                                    rule_id="ios_privacy_manifest_empty",
+                                    title="iOS PrivacyInfo.xcprivacy declares no APIs, data types, or tracking domains",
+                                    severity="low",
+                                    confidence="high",
+                                    platform="ios",
+                                    layer="config",
+                                    description=(
+                                        "PrivacyInfo.xcprivacy exists in the app bundle but all three declaration "
+                                        "arrays (NSPrivacyAccessedAPITypes, NSPrivacyCollectedDataTypes, "
+                                        "NSPrivacyTrackingDomains) are empty or absent."
+                                    ),
+                                    evidence=f"{privacy_key}: empty declaration arrays",
+                                    file_path=privacy_key,
+                                    component="PrivacyInfo.xcprivacy",
+                                    remediation="Populate required-reason API types, collected data types, and tracking domains in PrivacyInfo.xcprivacy.",
+                                )
+                            )
+            except (_ArchiveSafetyError, plistlib.InvalidFileException, ValueError, expat.ExpatError):
+                pass
+
+        # Correlate custom URL schemes with missing Universal Links (applinks:).
+        if isinstance(plist_data, dict):
+            url_types = plist_data.get("CFBundleURLTypes")
+            custom_schemes: list[str] = []
+            if isinstance(url_types, list):
+                for entry in url_types:
+                    if isinstance(entry, dict) and isinstance(entry.get("CFBundleURLSchemes"), list):
+                        for s in entry["CFBundleURLSchemes"]:
+                            st = str(s).strip()
+                            if st:
+                                custom_schemes.append(st)
+            assoc_domains = (entitlements or {}).get("com.apple.developer.associated-domains") if isinstance(entitlements, dict) else None
+            has_applinks = isinstance(assoc_domains, list) and any(
+                str(d).strip().lower().startswith("applinks:") for d in assoc_domains
+            )
+            if custom_schemes and entitlements is not None and not has_applinks:
+                findings.append(
+                    _make_finding(
+                        rule_id="ios_url_scheme_without_universal_links",
+                        title="iOS custom URL schemes registered without Universal Links",
+                        severity="medium",
+                        confidence="high",
+                        platform="ios",
+                        layer="config",
+                        description=(
+                            "The app registers custom URL schemes but declares no applinks: entries in "
+                            "com.apple.developer.associated-domains. Another app can register the same scheme "
+                            "and hijack OAuth callbacks or deep links."
+                        ),
+                        evidence=f"CFBundleURLSchemes={','.join(sorted(set(custom_schemes))[:6])}; applinks=missing",
+                        file_path=info_key,
+                        component="CFBundleURLTypes",
+                        remediation="Add verified applinks: entries under com.apple.developer.associated-domains and migrate sensitive callbacks to Universal Links.",
+                    )
+                )
 
         if extracted_macho is not None:
             hardening = check_native_binary_hardening(extracted_macho, "macho")

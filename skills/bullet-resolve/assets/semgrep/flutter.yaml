@@ -115,3 +115,117 @@ rules:
       cwe: CWE-755
       fixability: tier-2-guided
     pattern-regex: 'resetOnError\s*:\s*true'
+
+  - id: bullet-flutter-inappwebview-ssl-proceed
+    severity: ERROR
+    languages:
+      - dart
+    message: >-
+      InAppWebView accepts invalid TLS certificates via
+      ServerTrustAuthResponseAction.PROCEED. Return CANCEL in production builds.
+    metadata:
+      masvs: MASVS-NETWORK-1
+      maswe: MASWE-0027
+      cwe: CWE-295
+      fixability: tier-1-auto
+    pattern-regex: 'ServerTrustAuthResponseAction\.PROCEED'
+
+  - id: bullet-flutter-webview-unrestricted-js
+    severity: WARNING
+    languages:
+      - dart
+    message: >-
+      WebView enables JavaScriptMode.unrestricted. Verify navigation delegates
+      enforce an explicit HTTPS origin allowlist before loading external pages.
+    metadata:
+      masvs: MASVS-PLATFORM-2
+      maswe: MASWE-0033
+      cwe: CWE-749
+      fixability: tier-2-guided
+    pattern-regex: 'JavaScriptMode\.unrestricted'
+
+  - id: bullet-flutter-sqflite-raw-query-interpolation
+    severity: ERROR
+    languages:
+      - dart
+    message: >-
+      sqflite raw SQL call uses string interpolation ($var), risking SQL
+      injection. Pass bound parameters through the second argument list (?).
+    metadata:
+      masvs: MASVS-CODE-4
+      maswe: MASWE-0032
+      cwe: CWE-89
+      fixability: tier-2-guided
+    pattern-regex: '\.(?:rawQuery|rawDelete|rawUpdate|rawInsert|execute)\s*\(\s*[''"][^''"]*\$'
+
+  - id: bullet-flutter-hive-unencrypted-sensitive-box
+    severity: WARNING
+    languages:
+      - dart
+    message: >-
+      Hive.openBox opens a potentially sensitive box without encryptionCipher.
+      Pass a HiveAesCipher backed by flutter_secure_storage.
+    metadata:
+      masvs: MASVS-STORAGE-1
+      maswe: MASWE-0001
+      cwe: CWE-312
+      fixability: tier-2-guided
+    pattern-regex: '(?i)Hive\.openBox(?:<[^>]+>)?\s*\(\s*[''"][^''"]*(?:auth|token|session|user|secret|cred|wallet|vault)[^''"]*[''"]\s*\)'
+
+  - id: bullet-flutter-insecure-random
+    severity: WARNING
+    languages:
+      - dart
+    message: >-
+      Non-cryptographic Random() is used near a security-sensitive variable.
+      Use Random.secure() for tokens, nonces, salts, OTPs, and keys.
+    metadata:
+      masvs: MASVS-CRYPTO-2
+      maswe: MASWE-0015
+      cwe: CWE-338
+      fixability: tier-1-auto
+    pattern-regex: '(?i)(?:token|key|nonce|salt|otp|secret|iv|seed)[A-Za-z0-9_]*\s*=[^\n]*\bRandom\s*\(\s*\)'
+
+  - id: bullet-flutter-weak-hash
+    severity: WARNING
+    languages:
+      - dart
+    message: >-
+      Weak hash function (md5 or sha1) detected in Dart code. Use sha256 or
+      sha512 from package:crypto instead.
+    metadata:
+      masvs: MASVS-CRYPTO-1
+      maswe: MASWE-0014
+      cwe: CWE-328
+      fixability: tier-2-guided
+    pattern-regex: '\b(?:md5|sha1)\.convert\s*\('
+
+  - id: bullet-flutter-clipboard-sensitive
+    severity: WARNING
+    languages:
+      - dart
+    message: >-
+      Clipboard.setData copies a value matching a token, password, OTP, secret,
+      or seed phrase. Avoid copying sensitive credentials to the shared
+      clipboard when possible.
+    metadata:
+      masvs: MASVS-STORAGE-2
+      maswe: MASWE-0030
+      cwe: CWE-200
+      fixability: tier-2-guided
+    pattern-regex: '(?i)Clipboard\.setData\s*\([^\n]*(?:token|password|passwd|otp|secret|seed|mnemonic|apiKey)'
+
+  - id: bullet-flutter-sensitive-print-log
+    severity: WARNING
+    languages:
+      - dart
+    message: >-
+      print() or debugPrint() logs a value matching a token, password, secret,
+      or API key. Remove sensitive logs or guard them behind kDebugMode with
+      redaction.
+    metadata:
+      masvs: MASVS-STORAGE-2
+      maswe: MASWE-0007
+      cwe: CWE-532
+      fixability: tier-2-guided
+    pattern-regex: '(?i)\b(?:print|debugPrint)\s*\([^;\n]*(?:token|password|passwd|secret|api_?key|jwt|bearer)[^;\n]*\)'

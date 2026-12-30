@@ -3,7 +3,7 @@
 </p>
 
 <p align="center">
-  Defensive mobile security skills for AI coding agents across Android, iOS, Flutter, React Native, and Capacitor source code or APK, AAB, XAPK, APKS, and IPA builds. Mapped to OWASP MASVS v2.1.0, MASWE v1.0.0, and MASTG v2.0.0.
+  Open-source mobile security skills for AI coding agents across Android, iOS, Flutter, React Native, and Capacitor source code or APK, AAB, XAPK, APKS, and IPA builds. Mapped to OWASP MASVS v2.1.0, MASWE v1.0.0, and MASTG v2.0.0.
 </p>
 
 ## Install
@@ -29,10 +29,10 @@ Bullet follows `agentskills.io` (Antigravity, Claude Code, OpenAI Codex, Gemini 
 
 | Skill | What it does |
 | --- | --- |
-| [`bullet-setup`](skills/bullet-setup/SKILL.md) | Checks your machine, installs approved tools (`--dry-run` first), recommends Kiri on macOS if Docker is missing, and starts local MobSF on `127.0.0.1:8000`. |
-| [`bullet-audit`](skills/bullet-audit/SKILL.md) | Audits source, binaries, and authorized runtime targets with MobSF or local CLI fallback, triages findings in two passes, and writes `.bullet/bullet-findings.json`, SARIF 2.1.0, and Markdown. |
+| [`bullet-setup`](skills/bullet-setup/SKILL.md) | Checks your machine, installs approved open-source tools (`--dry-run` first), recommends Kiri on macOS if Docker is missing, and starts local MobSF on `127.0.0.1:8000`. |
+| [`bullet-audit`](skills/bullet-audit/SKILL.md) | Runs MobSF, binary inspection, CycloneDX SBOM + CVE scans (Syft, Grype, Trivy, OSV, `cve-bin-tool`), 69 Semgrep and taint rules, `jadx`+Semgrep, Meta Mariana Trench, Quark-Engine, optional Ostorlab OXO, and attack-chain correlation. |
 | [`bullet-resolve`](skills/bullet-resolve/SKILL.md) | Patches confirmed source issues through a 3-tier safety gate with file snapshots, build and rescan checks, and auto-revert on failure. Never repacks binaries or auto-commits. |
-| [`bullet-report`](skills/bullet-report/SKILL.md) | Turns `.bullet/bullet-findings.json` into a PDF report (`full`, `executive`, or `compliance`) with deterministic risk scoring, plain-English dual-voice copy, and `--strict-copy` antislop checks. |
+| [`bullet-report`](skills/bullet-report/SKILL.md) | Turns `.bullet/bullet-findings.json` into a PDF report (`full`, `executive`, or `compliance`) with attack chains, CVE tables, deterministic risk scoring, plain-English dual-voice copy, and `--strict-copy` antislop checks. |
 
 ## Scan levels
 
@@ -40,9 +40,9 @@ Bullet follows `agentskills.io` (Antigravity, Claude Code, OpenAI Codex, Gemini 
 
 | Level | Typical time | Summary |
 | --- | --- | --- |
-| `quick` | 15 to 30 sec | Local only (no MobSF). Fast pre-PR check on source, manifests, plists, entitlements, and Flutter secret files. |
-| `standard` (recommended) | 1 to 2 min | MobSF static scan plus Semgrep, gitleaks, Trivy or OSV, Flutter asset URLs, top `.so` libs, main Mach-O, top frameworks, and `apksigner`. |
-| `deep` | 3 to 10 min | Wider MobSF and binary limits, `apktool` decode, `trufflehog --no-verification`, and optional `--authorized` runtime probes. |
+| `quick` | 15 to 30 sec | Local only (no MobSF). Expanded Semgrep (`mode: taint`), `gitleaks`, manifests (StrandHogg, deep links, custom permissions), `file_paths.xml`, plists, `PrivacyInfo.xcprivacy`, and Flutter secret files. |
+| `standard` (recommended) | 1 to 3 min | MobSF static scan plus CycloneDX 1.5 SBOM extraction, Grype/Trivy/OSV CVE scans, Flutter asset URLs, top `.so` libs, main Mach-O, top frameworks, and `apksigner`. |
+| `deep` | 4 to 15 min | Wider MobSF and binary limits, `jadx`+Semgrep decompiled SAST, `cve-bin-tool` native CVEs, Meta Mariana Trench, Quark-Engine, optional Ostorlab OXO (`--enable-oxo`), `apktool`, `trufflehog --no-verification`, and optional `--authorized` runtime probes. |
 
 See [scan-levels.md](skills/bullet-audit/references/scan-levels.md) for exact limits and commands.
 

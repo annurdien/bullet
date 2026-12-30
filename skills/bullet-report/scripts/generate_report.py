@@ -1613,7 +1613,7 @@ def _render_compliance_matrix_html(
         summary_rows.append(
             "<tr>"
             f'<td><code>{_esc(code)}</code></td>'
-            f'<td>{_esc(label)}</td>'
+            f'<td class="nowrap">{_esc(label)}</td>'
             f'<td>{_esc(status_label)}</td>'
             f'<td>{entry["open"]}</td>'
             f'<td>{entry["verified_fixed"]}</td>'
@@ -1657,6 +1657,8 @@ def _render_compliance_matrix_html(
         '<h2>OWASP MASVS v2.1.0 Compliance Matrix</h2>'
         f"{chart_html}"
         '<table class="data-table">'
+        '<colgroup><col style="width:18%"><col style="width:16%"><col style="width:15%">'
+        '<col style="width:7%"><col style="width:7%"><col style="width:10%"><col style="width:27%"></colgroup>'
         '<thead><tr><th>Category</th><th>Domain</th><th>Posture</th><th>Open</th><th>Fixed</th><th>Dismissed</th><th>Mapped Controls</th></tr></thead>'
         f'<tbody>{"".join(summary_rows)}</tbody></table>'
         '<h3>Control-Level Finding Mapping</h3>'
@@ -1838,6 +1840,68 @@ def _render_appendices_html(doc: dict[str, Any]) -> str:
     )
 
 
+def _render_attack_chains_html(doc: dict[str, Any]) -> str:
+    chains = [
+        f
+        for f in _sorted_active_findings(doc)
+        if str(f.get("rule_id") or "").startswith("attack_chain_")
+        or "bullet_correlator" in [str(t).lower() for t in (f.get("source_tools") or [])]
+    ]
+    if not chains:
+        return ""
+    items = []
+    for f in chains:
+        items.append(
+            "<li>"
+            f'<strong>{_esc(f.get("id"))} ({_esc(str(f.get("severity") or "").upper())}):</strong> '
+            f'{_esc(f.get("title"))}. '
+            f'{_esc(" ".join(str(f.get("evidence") or "").split())[:260])}'
+            "</li>"
+        )
+    return (
+        '<section class="section-block">'
+        '<h2>Correlated Attack Chains</h2>'
+        '<p>These issues combine two separate weaknesses (such as an exported entry point and an unsafe data flow) into a realistic attack path. Fix them first.</p>'
+        f'<ul>{"".join(items)}</ul>'
+        '</section>'
+    )
+
+
+def _render_cve_summary_html(doc: dict[str, Any]) -> str:
+    cves = [
+        f
+        for f in _sorted_active_findings(doc)
+        if str(f.get("rule_id") or "").lower().startswith(("cve:", "cve-", "ghsa-"))
+        or str(f.get("layer") or "").lower() == "dependency"
+    ]
+    if not cves:
+        return ""
+    rows = []
+    for f in cves[:40]:
+        loc = f.get("location") or {}
+        comp = str(loc.get("component") or loc.get("symbol") or "-")
+        rem = (f.get("remediation") or {}).get("summary") or "Upgrade to a patched version."
+        rows.append(
+            "<tr>"
+            f'<td class="nowrap"><code>{_esc(f.get("id"))}</code></td>'
+            f'<td class="nowrap">{_severity_badge_html(str(f.get("severity") or "medium"))}</td>'
+            f'<td>{_esc(f.get("title"))}</td>'
+            f'<td class="loc-cell">{_esc(comp)}</td>'
+            f'<td>{_esc(" ".join(str(rem or "").split())[:180])}</td>'
+            "</tr>"
+        )
+    return (
+        '<section class="section-block">'
+        '<h2>Known CVEs and Vulnerable Libraries</h2>'
+        '<table class="data-table data-table-compact data-table-fixed">'
+        '<colgroup><col style="width:13%"><col style="width:10%"><col style="width:28%">'
+        '<col style="width:19%"><col style="width:30%"></colgroup>'
+        '<thead><tr><th>ID</th><th>Severity</th><th>Vulnerability</th><th>Library</th><th>Recommended Fix</th></tr></thead>'
+        f'<tbody>{"".join(rows)}</tbody></table>'
+        '</section>'
+    )
+
+
 def render_html_report(
     document: dict[str, Any],
     profile: str = "full",
@@ -1858,20 +1922,32 @@ def render_html_report(
     sections: list[str] = [_render_cover_html(safe_doc, profile, safe_branding, logo_uri)]
     if profile == "executive":
         sections.append(_render_executive_section_html(safe_doc, posture, safe_branding, safe_narrative))
+        chains_html = _render_attack_chains_html(safe_doc)
+        if chains_html:
+            sections.append(chains_html)
         sections.append(_render_roadmap_section_html(safe_doc, safe_narrative))
         sections.append(_render_remediation_section_html(safe_doc, posture))
         sections.append(_render_executive_highlights_html(safe_doc))
     elif profile == "compliance":
         sections.append(_render_compliance_matrix_html(safe_doc, posture, include_chart=True))
+        cve_html = _render_cve_summary_html(safe_doc)
+        if cve_html:
+            sections.append(cve_html)
         sections.append(_render_remediation_section_html(safe_doc, posture))
         sections.append(_render_coverage_section_html(safe_doc, safe_narrative))
         sections.append(_render_appendices_html(safe_doc))
     else:
         sections.append(_render_executive_section_html(safe_doc, posture, safe_branding, safe_narrative))
+        chains_html = _render_attack_chains_html(safe_doc)
+        if chains_html:
+            sections.append(chains_html)
         sections.append(_render_roadmap_section_html(safe_doc, safe_narrative))
         sections.append(_render_remediation_section_html(safe_doc, posture))
         sections.append(_render_coverage_section_html(safe_doc, safe_narrative))
         sections.append(_render_compliance_matrix_html(safe_doc, posture, include_chart=False))
+        cve_html = _render_cve_summary_html(safe_doc)
+        if cve_html:
+            sections.append(cve_html)
         sections.append(_render_findings_section_html(safe_doc, safe_narrative))
         sections.append(_render_appendices_html(safe_doc))
 

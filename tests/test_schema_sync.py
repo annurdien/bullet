@@ -10,7 +10,7 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 
 SKILLS = ("bullet-audit", "bullet-resolve", "bullet-report")
 SEMGREP_SKILLS = ("bullet-audit", "bullet-resolve")
-SEMGREP_FILES = ("android.yaml", "ios.yaml", "flutter.yaml")
+SEMGREP_FILES = ("android.yaml", "ios.yaml", "flutter.yaml", "react-native-capacitor.yaml")
 
 EXPECTED_ENUMS = {
     "input_mode": ["source", "binary", "hybrid"],

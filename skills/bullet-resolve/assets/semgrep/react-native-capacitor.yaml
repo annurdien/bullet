@@ -1,0 +1,168 @@
+rules:
+  - id: bullet-rn-async-storage-sensitive
+    severity: WARNING
+    languages:
+      - javascript
+      - typescript
+    message: >-
+      AsyncStorage or localStorage stores a key matching credentials or tokens
+      in unencrypted storage. Use expo-secure-store, react-native-keychain, or
+      native Keystore/Keychain storage instead.
+    metadata:
+      masvs: MASVS-STORAGE-1
+      maswe: MASWE-0001
+      cwe: CWE-312
+      fixability: tier-2-guided
+    pattern-regex: '(?i)\b(?:AsyncStorage|localStorage)\.(?:setItem|multiSet)\s*\(\s*[''"`][^''"`]*(?:token|password|passwd|secret|api_?key|jwt|session|bearer|credential)[^''"`]*[''"`]'
+
+  - id: bullet-rn-webview-file-access
+    severity: ERROR
+    languages:
+      - javascript
+      - typescript
+    message: >-
+      react-native-webview enables file system or universal file URL access.
+      Disable allowFileAccess, allowFileAccessFromFileURLs, and
+      allowUniversalAccessFromFileURLs unless strictly scoped to bundled assets.
+    metadata:
+      masvs: MASVS-PLATFORM-2
+      maswe: MASWE-0034
+      cwe: CWE-200
+      fixability: tier-1-auto
+    pattern-regex: '(?:allowFileAccess|allowFileAccessFromFileURLs|allowUniversalAccessFromFileURLs)\s*=\s*\{\s*true\s*\}'
+
+  - id: bullet-rn-webview-wildcard-origin
+    severity: WARNING
+    languages:
+      - javascript
+      - typescript
+    message: >-
+      WebView originWhitelist includes wildcard "*" or mixedContentMode allows
+      all HTTP loads. Restrict originWhitelist to explicit HTTPS domains and
+      set mixedContentMode="never".
+    metadata:
+      masvs: MASVS-PLATFORM-2
+      maswe: MASWE-0033
+      cwe: CWE-749
+      fixability: tier-1-auto
+    pattern-regex: '(?:originWhitelist\s*=\s*\{\s*\[\s*[''"]\*[''"]\s*\]\s*\}|mixedContentMode\s*=\s*[''"]always[''"])'
+
+  - id: bullet-rn-deeplink-unvalidated-taint
+    severity: ERROR
+    languages:
+      - javascript
+      - typescript
+    mode: taint
+    message: >-
+      Incoming deep link URL from Linking or Capacitor App.addListener flows
+      into eval, WebView source, or navigation without origin validation. Check
+      the scheme (https only) and host allowlist before use.
+    metadata:
+      masvs: MASVS-PLATFORM-2
+      maswe: MASWE-0031
+      cwe: CWE-79
+      fixability: tier-2-guided
+    pattern-sources:
+      - pattern: Linking.getInitialURL()
+      - pattern: 'Linking.addEventListener("url", $CB)'
+      - pattern: 'App.addListener("appUrlOpen", $CB)'
+    pattern-sinks:
+      - pattern: eval($X)
+      - pattern: Linking.openURL($X)
+
+  - id: bullet-rn-tls-reject-unauthorized-disabled
+    severity: ERROR
+    languages:
+      - javascript
+      - typescript
+    message: >-
+      NODE_TLS_REJECT_UNAUTHORIZED is set to "0", disabling TLS certificate
+      verification. Remove this setting and use valid TLS certificates.
+    metadata:
+      masvs: MASVS-NETWORK-1
+      maswe: MASWE-0027
+      cwe: CWE-295
+      fixability: tier-1-auto
+    pattern-regex: 'NODE_TLS_REJECT_UNAUTHORIZED["'']?\s*[:=]\s*[''"]?0[''"]?'
+
+  - id: bullet-rn-cleartext-http-url
+    severity: WARNING
+    languages:
+      - javascript
+      - typescript
+    message: >-
+      Hardcoded non-local http:// URL found in app code. Switch to https:// so
+      traffic and tokens stay encrypted in transit.
+    metadata:
+      masvs: MASVS-NETWORK-1
+      maswe: MASWE-0026
+      cwe: CWE-319
+      fixability: tier-2-guided
+    pattern-regex: '[''"`]http://(?!localhost|127\.0\.0\.1|10\.0\.2\.2)[^''"`]+[''"`]'
+
+  - id: bullet-rn-eval-or-dangerous-html
+    severity: ERROR
+    languages:
+      - javascript
+      - typescript
+    message: >-
+      eval, new Function, or dangerouslySetInnerHTML executes or injects
+      untrusted code/HTML, risking XSS and WebView compromise. Replace with safe
+      rendering and strict sanitization.
+    metadata:
+      masvs: MASVS-PLATFORM-2
+      maswe: MASWE-0033
+      cwe: CWE-95
+      fixability: tier-2-guided
+    pattern-either:
+      - pattern: eval($X)
+      - pattern: new Function(...)
+      - pattern: dangerouslySetInnerHTML
+
+  - id: bullet-rn-hardcoded-secret
+    severity: ERROR
+    languages:
+      - javascript
+      - typescript
+    message: >-
+      Potential hardcoded cloud key or token detected in JavaScript or
+      TypeScript source. Bundled JS and Hermes bytecode can be extracted from
+      APKs and IPAs. Rotate the key and move privileged calls to a backend.
+    metadata:
+      masvs: MASVS-STORAGE-1
+      maswe: MASWE-0004
+      cwe: CWE-798
+      fixability: tier-3-human
+    pattern-regex: '(?:AKIA[0-9A-Z]{16}|AIza[0-9A-Za-z_-]{35}|sk_live_[0-9A-Za-z]{16,}|gh[po]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,})'
+
+  - id: bullet-rn-sensitive-console-log
+    severity: WARNING
+    languages:
+      - javascript
+      - typescript
+    message: >-
+      console.log prints a label or variable matching a token, password, or
+      secret. Strip sensitive logs before release builds.
+    metadata:
+      masvs: MASVS-STORAGE-2
+      maswe: MASWE-0007
+      cwe: CWE-532
+      fixability: tier-2-guided
+    pattern-regex: '(?i)\bconsole\.(?:log|debug|info|warn|error)\s*\([^;\n]*(?:token|password|passwd|secret|api_?key|jwt|bearer)[^;\n]*\)'
+
+  - id: bullet-capacitor-cleartext-or-wildcard-nav
+    severity: ERROR
+    languages:
+      - json
+      - javascript
+      - typescript
+    message: >-
+      Capacitor config enables cleartext traffic or wildcard allowNavigation.
+      Set server.cleartext to false and restrict allowNavigation to explicit
+      HTTPS hostnames you own.
+    metadata:
+      masvs: MASVS-NETWORK-1
+      maswe: MASWE-0026
+      cwe: CWE-319
+      fixability: tier-1-auto
+    pattern-regex: '(?:"cleartext"\s*:\s*true|cleartext\s*:\s*true|"allowNavigation"\s*:\s*\[\s*"\*"|allowNavigation\s*:\s*\[\s*[''"]\*[''"])'

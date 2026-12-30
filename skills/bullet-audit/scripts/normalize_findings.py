@@ -526,15 +526,79 @@ def map_to_masvs_maswe(
             _ANDROID_REF,
         )
 
+    if norm_rule == "android_manifest_strandhogg_task_hijacking":
+        return _entry(
+            "MASVS-PLATFORM-1",
+            "MASWE-0039",
+            ["MASTG-TEST-0228"],
+            "CWE-1021",
+            "binary-only-advisory" if norm_layer == "binary" else "tier-1-auto",
+            _ANDROID_REF,
+        )
+    if norm_rule == "android_manifest_unverified_deeplink":
+        return _entry(
+            "MASVS-PLATFORM-1",
+            "MASWE-0031",
+            ["MASTG-TEST-0231"],
+            "CWE-939",
+            "binary-only-advisory" if norm_layer == "binary" else "tier-2-guided",
+            _ANDROID_REF,
+        )
+    if norm_rule == "android_manifest_weak_custom_permission":
+        return _entry(
+            "MASVS-PLATFORM-1",
+            "MASWE-0032",
+            ["MASTG-TEST-0228"],
+            "CWE-732",
+            "binary-only-advisory" if norm_layer == "binary" else "tier-1-auto",
+            _ANDROID_REF,
+        )
+    if norm_rule == "android_fileprovider_broad_path":
+        return _entry(
+            "MASVS-STORAGE-1",
+            "MASWE-0001",
+            ["MASTG-TEST-0200"],
+            "CWE-22",
+            "binary-only-advisory" if norm_layer == "binary" else "tier-2-guided",
+            _ANDROID_REF,
+        )
+    if norm_rule == "ios_privacy_manifest_empty":
+        return _entry(
+            "MASVS-PRIVACY-1",
+            "MASWE-0070",
+            ["MASTG-TEST-0260"],
+            "CWE-359",
+            "binary-only-advisory" if norm_layer == "binary" else "tier-2-guided",
+            _IOS_REF,
+        )
+    if norm_rule == "ios_url_scheme_without_universal_links":
+        return _entry(
+            "MASVS-PLATFORM-1",
+            "MASWE-0031",
+            ["MASTG-TEST-0231"],
+            "CWE-939",
+            "binary-only-advisory" if norm_layer == "binary" else "tier-2-guided",
+            _IOS_REF,
+        )
+    if norm_rule.startswith("attack_chain_"):
+        return _entry(
+            "MASVS-PLATFORM-1",
+            "MASWE-0031" if "deeplink" in norm_rule or "url_scheme" in norm_rule else "MASWE-0032",
+            ["MASTG-TEST-0228", "MASTG-TEST-0231"],
+            "CWE-926",
+            "tier-2-guided",
+            ref,
+        )
+
     haystack = f"{norm_rule} {(title or '').lower()}"
 
-    if norm_layer == "dependency" or norm_rule.startswith(("cve-", "ghsa-", "osv-")):
+    if norm_layer == "dependency" or norm_rule.startswith(("cve:", "cve-", "ghsa-", "osv-")):
         mapped = _entry(
             "MASVS-CODE-3",
             "MASWE-0046",
             ["MASTG-TEST-0245"],
             "CWE-1104",
-            "tier-2-guided",
+            "tier-3-human",
             ref,
         )
     elif any(k in haystack for k in ("debuggable", "get-task-allow", "get_task_allow", "debug mode")):
@@ -937,16 +1001,30 @@ def _detect_format(data: Any, tool_hint: Optional[str]) -> str:
     if isinstance(data, list):
         if not data:
             return "gitleaks"
-        if isinstance(data[0], dict) and (
-            "RuleID" in data[0] or "Fingerprint" in data[0] or "Secret" in data[0]
-        ):
-            return "gitleaks"
+        if isinstance(data[0], dict):
+            if "RuleID" in data[0] or "Fingerprint" in data[0] or "Secret" in data[0]:
+                return "gitleaks"
+            if "cve_number" in data[0] and "product" in data[0]:
+                return "cve_bin_tool"
+            if "issue" in data[0] and isinstance(data[0].get("issue"), dict):
+                return "mariana_trench"
         return "generic_list"
     if not isinstance(data, dict):
         raise ValueError("Unsupported findings file payload: expected JSON object or array.")
     tool = data.get("tool")
-    if tool in ("mobsf", "binary_inspect", "dynamic_probe"):
+    if tool in ("mobsf", "binary_inspect", "dynamic_probe", "cve_scanner", "deep_engines"):
         return str(tool)
+    if isinstance(data.get("matches"), list) and "descriptor" in data:
+        return "grype"
+    if isinstance(data.get("crimes"), list):
+        return "quark"
+    if isinstance(data.get("vulnerabilities"), list) and any(
+        isinstance(v, dict) and ("risk_rating" in v or "technical_detail" in v)
+        for v in data["vulnerabilities"]
+    ):
+        return "oxo"
+    if "issue" in data and isinstance(data.get("issue"), dict):
+        return "mariana_trench"
     if data.get("schema_version") == SCHEMA_VERSION and isinstance(data.get("findings"), list):
         return "bullet"
     if data.get("version") == "2.1.0" and isinstance(data.get("runs"), list):
@@ -1426,6 +1504,357 @@ def _ingest_bullet(data: dict[str, Any]) -> list[dict[str, Any]]:
     return items
 
 
+def _ingest_grype(data: dict[str, Any]) -> list[dict[str, Any]]:
+    items: list[dict[str, Any]] = []
+    for match in data.get("matches") or []:
+        if not isinstance(match, dict):
+            continue
+        vuln = match.get("vulnerability") if isinstance(match.get("vulnerability"), dict) else {}
+        art = match.get("artifact") if isinstance(match.get("artifact"), dict) else {}
+        cve_id = str(vuln.get("id") or "").strip().upper()
+        if not cve_id:
+            continue
+        pkg = str(art.get("name") or "unknown").strip()
+        ver = str(art.get("version") or "unknown").strip()
+        fix = vuln.get("fix") if isinstance(vuln.get("fix"), dict) else {}
+        fix_vers = fix.get("versions") if isinstance(fix.get("versions"), list) else []
+        fixed = str(fix_vers[0]).strip() if fix_vers else ""
+        locs = art.get("locations") if isinstance(art.get("locations"), list) else []
+        loc_path = str(locs[0].get("path") or "").strip() if locs and isinstance(locs[0], dict) else None
+        items.append(
+            _build_finding(
+                rule_id=f"cve:{cve_id}",
+                title=f"{cve_id} in {pkg} {ver}",
+                severity=_normalize_severity(vuln.get("severity") or "medium"),
+                confidence="high",
+                platform="cross-platform",
+                layer="dependency",
+                source_tools=["grype"],
+                location={"file": loc_path, "symbol": f"{pkg}@{ver}", "component": pkg},
+                evidence=f"{cve_id}: {pkg}@{ver}" + (f" (fixed in {fixed})" if fixed else ""),
+                description=str(vuln.get("description") or ""),
+                remediation_override={
+                    "summary": (
+                        f"Upgrade {pkg} from {ver} to {fixed} or newer."
+                        if fixed
+                        else f"Upgrade {pkg} ({ver}) to a patched release."
+                    )
+                },
+            )
+        )
+    return items
+
+
+def _ingest_cve_bin_tool(data: Any) -> list[dict[str, Any]]:
+    items: list[dict[str, Any]] = []
+    if not isinstance(data, list):
+        return items
+    for entry in data:
+        if not isinstance(entry, dict):
+            continue
+        cve_id = str(entry.get("cve_number") or "").strip().upper()
+        if not cve_id:
+            continue
+        pkg = str(entry.get("product") or "unknown").strip()
+        ver = str(entry.get("version") or "unknown").strip()
+        path_val = str(entry.get("paths") or "").strip() or None
+        items.append(
+            _build_finding(
+                rule_id=f"cve:{cve_id}",
+                title=f"{cve_id} in native library {pkg} {ver}",
+                severity=_normalize_severity(entry.get("severity") or "medium"),
+                confidence="high",
+                platform="cross-platform",
+                layer="binary",
+                source_tools=["cve-bin-tool"],
+                location={"file": path_val, "symbol": f"{pkg}@{ver}", "component": pkg},
+                evidence=f"{cve_id}: compiled {pkg}@{ver} matched by cve-bin-tool",
+                description=f"Compiled native library {pkg} {ver} matched {cve_id}.",
+                remediation_override={"summary": f"Rebuild with a patched {pkg} release beyond {ver}."},
+            )
+        )
+    return items
+
+
+def _ingest_quark(data: dict[str, Any]) -> list[dict[str, Any]]:
+    items: list[dict[str, Any]] = []
+    for crime in data.get("crimes") or []:
+        if not isinstance(crime, dict):
+            continue
+        raw_conf = str(crime.get("confidence") or "0").strip().rstrip("%")
+        try:
+            conf_pct = int(float(raw_conf))
+        except ValueError:
+            conf_pct = 0
+        if conf_pct < 60:
+            continue
+        desc = str(crime.get("crime") or "Suspicious Dalvik behavior").strip()
+        rule_name = str(crime.get("rule") or "behavior").strip()
+        safe_rule = re.sub(r"[^a-z0-9_]+", "_", rule_name.lower()).strip("_")[:48] or "behavior"
+        items.append(
+            _build_finding(
+                rule_id=f"quark_{safe_rule}",
+                title=desc[:140],
+                severity="high" if conf_pct >= 80 else "medium",
+                confidence="high" if conf_pct >= 80 else "medium",
+                platform="android",
+                layer="binary",
+                source_tools=["quark"],
+                location={},
+                evidence=f"Quark ({conf_pct}% confidence): {desc}",
+                description=desc,
+            )
+        )
+    return items
+
+
+def _ingest_mariana_trench(data: Any) -> list[dict[str, Any]]:
+    records = data if isinstance(data, list) else [data]
+    items: list[dict[str, Any]] = []
+    for rec in records:
+        if not isinstance(rec, dict):
+            continue
+        issue = rec.get("issue") if isinstance(rec.get("issue"), dict) else rec
+        code = issue.get("code") or "taint"
+        name = str(issue.get("name") or f"Mariana Trench issue {code}").strip()
+        callable_name = str(issue.get("callable") or "").strip()
+        pos = issue.get("position") if isinstance(issue.get("position"), dict) else {}
+        comp = callable_name.split(";->")[0].lstrip("L").replace("/", ".") if ";->" in callable_name else None
+        items.append(
+            _build_finding(
+                rule_id=f"mariana_trench_{code}",
+                title=name,
+                severity="high",
+                confidence="high",
+                platform="android",
+                layer="binary",
+                source_tools=["mariana-trench"],
+                location={
+                    "file": pos.get("path"),
+                    "start_line": pos.get("line") if isinstance(pos.get("line"), int) and pos.get("line") >= 1 else None,
+                    "symbol": callable_name or None,
+                    "component": comp,
+                },
+                evidence=f"{callable_name}: {issue.get('message') or name}"[:400],
+                description=str(issue.get("message") or name),
+            )
+        )
+    return items
+
+
+def _ingest_oxo(data: dict[str, Any]) -> list[dict[str, Any]]:
+    items: list[dict[str, Any]] = []
+    for entry in data.get("vulnerabilities") or []:
+        if not isinstance(entry, dict):
+            continue
+        title = str(entry.get("title") or "OXO vulnerability").strip()
+        safe_id = re.sub(r"[^a-z0-9_]+", "_", title.lower()).strip("_")[:48] or "finding"
+        desc = str(entry.get("technical_detail") or entry.get("description") or title).strip()
+        items.append(
+            _build_finding(
+                rule_id=f"oxo_{safe_id}",
+                title=title[:160],
+                severity=_normalize_severity(entry.get("risk_rating") or "medium"),
+                confidence="medium",
+                platform="cross-platform",
+                layer="binary",
+                source_tools=["oxo"],
+                location={},
+                evidence=desc[:400],
+                description=desc[:400],
+                remediation_override=(
+                    {"summary": str(entry["recommendation"])}
+                    if entry.get("recommendation")
+                    else None
+                ),
+            )
+        )
+    return items
+
+
+_TEST_OR_DEBUG_PATH_RE = re.compile(
+    r"(?i)(?:^|/)(?:test|tests|androidTest|__tests__|spec|fixtures|mock|debug)(?:/|$)|"
+    r"_test\.dart$|\.(?:spec|test)\.[jt]sx?$"
+)
+
+
+def annotate_test_and_debug_context(findings: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Lower confidence on findings inside test or debug-only paths."""
+    for item in findings:
+        file_path = str((item.get("location") or {}).get("file") or "")
+        if file_path and _TEST_OR_DEBUG_PATH_RE.search(file_path.replace("\\", "/")):
+            item["confidence"] = "low"
+            triage = item.get("triage")
+            if isinstance(triage, dict) and not str(triage.get("rationale") or "").strip():
+                triage["rationale"] = "Test or debug path; confirm production impact before prioritizing."
+    return findings
+
+
+def _component_tokens(finding: dict[str, Any]) -> set[str]:
+    loc = finding.get("location") or {}
+    tokens: set[str] = set()
+    for val in (loc.get("component"), loc.get("symbol")):
+        if val:
+            raw = str(val).strip()
+            short = raw.rsplit(".", 1)[-1].rsplit("/", 1)[-1]
+            if len(short) >= 4:
+                tokens.add(short.lower())
+    f_path = loc.get("file")
+    if f_path:
+        stem = Path(str(f_path)).stem
+        if len(stem) >= 4 and stem.lower() not in ("androidmanifest", "info", "file_paths"):
+            tokens.add(stem.lower())
+    return tokens
+
+
+def correlate_attack_chains(findings: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Synthesize high-confidence attack-chain findings from related config and code hits."""
+    if not findings:
+        return []
+    chains: list[dict[str, Any]] = []
+    existing_rules = {str(f.get("rule_id") or "") for f in findings}
+
+    exported_android = [
+        f for f in findings if str(f.get("rule_id") or "").startswith("android_manifest_exported_")
+    ]
+    unverified_dl = [
+        f for f in findings if str(f.get("rule_id") or "") == "android_manifest_unverified_deeplink"
+    ]
+    intent_taint = [
+        f for f in findings
+        if any(k in str(f.get("rule_id") or "").lower() for k in ("intent-redirection", "mariana_trench_1001"))
+    ]
+    webview_issues = [
+        f for f in findings
+        if any(
+            k in str(f.get("rule_id") or "").lower()
+            for k in (
+                "deeplink-to-webview",
+                "webview-file-access",
+                "webview-add-javascript-interface",
+                "webview-ssl-error-proceed",
+                "mariana_trench_1002",
+            )
+        )
+    ]
+    file_provider_broad = [
+        f for f in findings if str(f.get("rule_id") or "") == "android_fileprovider_broad_path"
+    ]
+    sqli_issues = [
+        f for f in findings
+        if any(k in str(f.get("rule_id") or "").lower() for k in ("content-provider-sqli", "mariana_trench_1003"))
+    ]
+    ios_custom_no_ul = [
+        f for f in findings if str(f.get("rule_id") or "") == "ios_url_scheme_without_universal_links"
+    ]
+    ios_url_webview = [
+        f for f in findings if "url-scheme-to-webview" in str(f.get("rule_id") or "").lower()
+    ]
+
+    def _add_chain(
+        *,
+        rule_id: str,
+        title: str,
+        severity: str,
+        platform: str,
+        left: dict[str, Any],
+        right: dict[str, Any],
+        evidence_note: str,
+        remediation: str,
+    ) -> None:
+        if rule_id in existing_rules:
+            return
+        existing_rules.add(rule_id)
+        tools = sorted(set(["bullet_correlator"] + list(left.get("source_tools") or []) + list(right.get("source_tools") or [])))
+        chains.append(
+            _build_finding(
+                rule_id=rule_id,
+                title=title,
+                severity=severity,
+                confidence="high",
+                platform=platform,
+                layer="source" if right.get("layer") == "source" else "binary",
+                source_tools=tools,
+                location=right.get("location") or left.get("location") or {},
+                evidence=f"Correlated {left.get('id')} ({left.get('rule_id')}) + {right.get('id')} ({right.get('rule_id')}): {evidence_note}",
+                description=evidence_note,
+                fixability_override="tier-2-guided",
+                remediation_override={"summary": remediation},
+            )
+        )
+
+    # Chain 1: Exported Android component + Intent redirection taint on same component (or global high-risk pair).
+    for exp in exported_android:
+        exp_toks = _component_tokens(exp)
+        match = next((t for t in intent_taint if exp_toks & _component_tokens(t)), None)
+        if match:
+            _add_chain(
+                rule_id="attack_chain_exported_intent_hijack",
+                title="Attack chain: Exported component enables Intent redirection",
+                severity="critical",
+                platform="android",
+                left=exp,
+                right=match,
+                evidence_note="An exported Android component without a protecting permission also passes incoming Intent extras into an outgoing component launch.",
+                remediation='Restrict android:exported="false" (or add a signature permission) and allowlist target component classes before launching nested Intents.',
+            )
+            break
+
+    # Chain 2: Unverified browsable deep link + WebView load/bridge/SSL issue.
+    if unverified_dl and webview_issues:
+        dl_match = next(
+            (
+                (dl, wv)
+                for dl in unverified_dl
+                for wv in webview_issues
+                if _component_tokens(dl) & _component_tokens(wv)
+            ),
+            (unverified_dl[0], webview_issues[0]),
+        )
+        _add_chain(
+            rule_id="attack_chain_deeplink_webview_takeover",
+            title="Attack chain: Unverified deep link reaches risky WebView",
+            severity="high",
+            platform="android",
+            left=dl_match[0],
+            right=dl_match[1],
+            evidence_note="A browsable deep link without verified App Links coexists with a risky WebView URL load, JS bridge, file access, or SSL error bypass.",
+            remediation='Enable HTTPS App Links (android:autoVerify="true"), allowlist navigation hosts, disable file access, and call handler.cancel() on SSL errors.',
+        )
+
+    # Chain 3: Exported ContentProvider + broad FileProvider or SQLi taint.
+    exported_providers = [
+        f for f in exported_android if str(f.get("rule_id") or "") == "android_manifest_exported_provider"
+    ]
+    if exported_providers and (file_provider_broad or sqli_issues):
+        partner = sqli_issues[0] if sqli_issues else file_provider_broad[0]
+        _add_chain(
+            rule_id="attack_chain_provider_data_exposure",
+            title="Attack chain: Exported provider paired with broad file or SQL exposure",
+            severity="high",
+            platform="android",
+            left=exported_providers[0],
+            right=partner,
+            evidence_note="An exported ContentProvider without permission guards is paired with overly broad FileProvider paths or unsafe SQL query handling.",
+            remediation='Restrict provider exports with signature permissions, narrow FileProvider paths, and use parameterized SQL selectionArgs.',
+        )
+
+    # Chain 4: iOS custom URL scheme without Universal Links + WKWebView URL taint.
+    if ios_custom_no_ul and ios_url_webview:
+        _add_chain(
+            rule_id="attack_chain_ios_url_scheme_hijack",
+            title="Attack chain: iOS custom URL scheme reaches WKWebView load",
+            severity="high",
+            platform="ios",
+            left=ios_custom_no_ul[0],
+            right=ios_url_webview[0],
+            evidence_note="Custom URL schemes lack Universal Links domain verification and flow into WKWebView loading or JavaScript execution.",
+            remediation="Migrate sensitive callbacks to Universal Links (applinks:) and validate URL scheme and host before passing values to WKWebView.",
+        )
+
+    return chains
+
+
 def _ingest_with_metadata(path: Path, tool_hint: Optional[str] = None) -> tuple[list[dict[str, Any]], dict[str, Any]]:
     raw_text = path.read_text(encoding="utf-8")
     data = json.loads(raw_text)
@@ -1474,6 +1903,31 @@ def _ingest_with_metadata(path: Path, tool_hint: Optional[str] = None) -> tuple[
     elif fmt == "gitleaks":
         meta["local_static_tools"].append("gitleaks")
         findings = _ingest_gitleaks(data)
+    elif fmt == "cve_scanner":
+        for used_tool in data.get("tools_run") or ["cve_scanner"]:
+            meta["local_static_tools"].append(str(used_tool))
+        meta["gaps"] = [_clean_text(g, limit=400) for g in (data.get("gaps") or []) if g]
+        findings = _ingest_envelope_findings(data, "cve_scanner")
+    elif fmt == "deep_engines":
+        for used_tool in data.get("engines_run") or ["deep_engines"]:
+            meta["local_static_tools"].append(str(used_tool))
+        meta["gaps"] = [_clean_text(g, limit=400) for g in (data.get("gaps") or []) if g]
+        findings = _ingest_envelope_findings(data, "deep_engines")
+    elif fmt == "grype":
+        meta["local_static_tools"].append("grype")
+        findings = _ingest_grype(data)
+    elif fmt == "cve_bin_tool":
+        meta["local_static_tools"].append("cve-bin-tool")
+        findings = _ingest_cve_bin_tool(data)
+    elif fmt == "quark":
+        meta["local_static_tools"].append("quark")
+        findings = _ingest_quark(data)
+    elif fmt == "mariana_trench":
+        meta["local_static_tools"].append("mariana-trench")
+        findings = _ingest_mariana_trench(data)
+    elif fmt == "oxo":
+        meta["local_static_tools"].append("oxo")
+        findings = _ingest_oxo(data)
     elif fmt == "trivy":
         meta["local_static_tools"].append("trivy")
         findings = _ingest_trivy(data)
@@ -2280,6 +2734,10 @@ def build_draft(
                 platforms_set.add(p)
 
     deduped = deduplicate_findings(all_findings)
+    deduped = annotate_test_and_debug_context(deduped)
+    chain_findings = correlate_attack_chains(deduped)
+    if chain_findings:
+        deduped = deduplicate_findings(deduped + chain_findings)
     for item in deduped:
         if item["platform"] in VALID_PLATFORM_SET:
             platforms_set.add(item["platform"])

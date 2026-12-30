@@ -87,3 +87,11 @@ readelf -l -d -s /path/to/extracted/lib/arm64-v8a/libnative.so
 ```
 
 Note on standalone installs: if invoked from inside `skills/bullet-audit`, pass `--config assets/semgrep/android.yaml`.
+
+
+## Multi-Framework CVE, Taint, and Attack-Class Checks
+
+- **Binary SBOM and CVEs (`scripts/cve_scanner.py`):** Extracts Maven/Gradle versions (`META-INF/*.version`, `pom.properties`, AAB `dependencies.pb`) and native `.so` version strings into CycloneDX 1.5 (`.bullet/sbom.cdx.json`), then runs `syft`, `grype`, `trivy`, `osv-scanner`, and `cve-bin-tool` (`deep` mode on `.so` binaries).
+- **Decompiled APK SAST and taint (`scripts/deep_engines.py`):** On `deep` scans without source code, runs `jadx` (skipping noisy AndroidX/Kotlin/Google libraries) plus Bullet's 28 Android Semgrep and `mode: taint` rules, Meta Mariana Trench (when installed or configured via `BULLET_MARIANA_TRENCH_IMAGE`), Quark-Engine behavior scoring, and optional Ostorlab OXO (`--enable-oxo`).
+- **Additional attack classes checked:** Intent redirection/hijacking, implicit sensitive intents, sticky broadcasts, dynamic `registerReceiver` missing `RECEIVER_NOT_EXPORTED`, StrandHogg task affinity (`singleTask`/`singleInstance` including AXML integer `launchMode` `2`/`3`/`4`), unverified browsable deep links missing `autoVerify="true"`, broad `FileProvider` paths (`<root-path>` or `path="."`), weak custom permissions (`protectionLevel="normal"`), ContentProvider SQLi, Zip Slip, WebView `handler.proceed()`, dynamic DEX loading, weak ciphers/hashes, static IVs, world-readable files, sensitive logs, and `isValidFragment` returning `true`.
+- **Attack-chain correlation:** `normalize_findings.py` automatically links exported components, unverified deep links, and broad `FileProvider` entries with matching taint/WebView/SQLi hits on the same component.

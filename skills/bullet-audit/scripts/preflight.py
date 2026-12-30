@@ -64,6 +64,12 @@ CLI_TOOLS = (
     "plutil",
     "rabin2",
     "readelf",
+    "syft",
+    "grype",
+    "cve-bin-tool",
+    "mariana-trench",
+    "quark",
+    "oxo",
     "blutter",
     "hermes-dec",
     "adb",
@@ -656,6 +662,14 @@ def check_mobsf_health(
 def detect_cli_tools() -> dict[str, bool]:
     """Return presence map for local security CLI tools and Python module lief."""
     tools = {name: shutil.which(name) is not None for name in CLI_TOOLS}
+    if not tools.get("readelf"):
+        for cand in (
+            "/opt/homebrew/opt/binutils/bin/readelf",
+            "/usr/local/opt/binutils/bin/readelf",
+        ):
+            if Path(cand).is_file():
+                tools["readelf"] = True
+                break
     tools["lief"] = importlib.util.find_spec("lief") is not None
     return tools
 
@@ -728,19 +742,19 @@ def _build_depth_profiles(
         ),
         "standard": _profile(
             label="Standard Audit (Recommended)",
-            summary="Balanced release check using MobSF static analysis plus local binary and source scans.",
-            estimated_time="1-2 minutes",
+            summary="Balanced release check using MobSF static analysis, binary SBOM/CVE checks, and local binary and source scans.",
+            estimated_time="1-3 minutes",
             uses_mobsf=True,
             needed=std_tools,
-            extra_note="Uses MobSF (max 200 findings), Flutter assets, top 5 native .so libs and iOS frameworks, apksigner, and dependency scans when source is present.",
+            extra_note="Uses MobSF (max 200 findings), CycloneDX SBOM + Grype/Trivy/OSV CVE scans, Flutter assets, top 5 native .so libs and iOS frameworks, and apksigner.",
         ),
         "deep": _profile(
             label="Deep Audit",
-            summary="Full pre-launch audit with wider binary limits, extra source checks, and optional authorized dynamic probes.",
-            estimated_time="3-10 minutes",
+            summary="Full pre-launch audit with decompiled SAST, native binary CVEs, taint/behavior engines, and optional authorized dynamic probes.",
+            estimated_time="4-15 minutes",
             uses_mobsf=True,
             needed=deep_tools,
-            extra_note="Uses MobSF (max 500 findings), apktool decoding, up to 20 .so libs and 25 iOS frameworks, 1 MB Flutter asset scanning, trufflehog, and optional authorized runtime checks.",
+            extra_note="Adds jadx+Semgrep, cve-bin-tool on native .so/Mach-O, Meta Mariana Trench, Quark-Engine, optional Ostorlab OXO, apktool, trufflehog, and optional authorized runtime checks.",
         ),
     }
 

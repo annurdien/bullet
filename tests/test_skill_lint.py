@@ -19,7 +19,7 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 SKILLS_DIR = REPO_ROOT / "skills"
 SKILLS = ("bullet-setup", "bullet-audit", "bullet-resolve", "bullet-report")
 SEMGREP_SKILLS = ("bullet-audit", "bullet-resolve")
-SEMGREP_FILES = ("android.yaml", "ios.yaml", "flutter.yaml")
+SEMGREP_FILES = ("android.yaml", "ios.yaml", "flutter.yaml", "react-native-capacitor.yaml")
 SCAN_SUFFIXES = frozenset({".md", ".py", ".json", ".yaml", ".yml", ".svg"})
 
 _SKILL_NAME_RE = re.compile(r"^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?$")
@@ -322,8 +322,8 @@ class TestSkillLint(unittest.TestCase):
         scripts = sorted(SKILLS_DIR.glob("*/scripts/*.py"))
         self.assertEqual(
             len(scripts),
-            8,
-            f"Expected 8 skill scripts, found {len(scripts)}: {[str(p) for p in scripts]}",
+            10,
+            f"Expected 10 skill scripts, found {len(scripts)}: {[str(p) for p in scripts]}",
         )
         match_node_type = getattr(ast, "Match", None)
         python_bin = _python3_cmd()
@@ -488,7 +488,7 @@ class TestSkillLint(unittest.TestCase):
         ref_mds = sorted(SKILLS_DIR.glob("*/references/*.md"))
         readme_path = REPO_ROOT / "README.md"
         self.assertEqual(len(skill_mds), 4, f"Expected 4 SKILL.md files, found {len(skill_mds)}")
-        self.assertEqual(len(ref_mds), 14, f"Expected 14 reference docs, found {len(ref_mds)}")
+        self.assertEqual(len(ref_mds), 15, f"Expected 15 reference docs, found {len(ref_mds)}")
         self.assertTrue(readme_path.is_file(), f"Missing {readme_path}")
 
         targets = skill_mds + ref_mds + [readme_path]

@@ -46,6 +46,8 @@ PROFILE_TOOLS: dict[str, tuple[str, ...]] = {
         "gitleaks",
         "apktool",
         "jadx",
+        "syft",
+        "grype",
         "trivy",
         "osv-scanner",
         "bundletool",
@@ -60,8 +62,13 @@ PROFILE_TOOLS: dict[str, tuple[str, ...]] = {
         "gitleaks",
         "apktool",
         "jadx",
+        "syft",
+        "grype",
         "trivy",
         "osv-scanner",
+        "cve-bin-tool",
+        "quark",
+        "oxo",
         "bundletool",
         "rabin2",
         "readelf",
@@ -80,6 +87,9 @@ BREW_SPECS: dict[str, tuple[list[str], str]] = {
     "gitleaks": (["brew", "install", "gitleaks"], "Offline secret scanning across source code and git history"),
     "apktool": (["brew", "install", "apktool"], "Decode Android binary manifests and resource XML"),
     "jadx": (["brew", "install", "jadx"], "Decompile Android APK/DEX bytecode for deeper review"),
+    "syft": (["brew", "install", "syft"], "Generate CycloneDX SBOMs from mobile binaries and folders"),
+    "grype": (["brew", "install", "grype"], "Scan SBOMs and projects for known CVEs"),
+    "cve-bin-tool": (["brew", "install", "cve-bin-tool"], "Detect CVEs inside compiled .so and Mach-O native binaries"),
     "trivy": (["brew", "install", "trivy"], "Scan lockfiles and dependencies for known CVEs"),
     "osv-scanner": (["brew", "install", "osv-scanner"], "Match dependencies against the OSV vulnerability database"),
     "bundletool": (["brew", "install", "bundletool"], "Inspect Android App Bundles (.aab)"),
@@ -97,6 +107,11 @@ LINUX_HINTS: dict[str, list[str]] = {
     "gitleaks": ["Download gitleaks release binary from https://github.com/gitleaks/gitleaks/releases"],
     "apktool": ["sudo apt-get install -y apktool"],
     "jadx": ["Download jadx release zip from https://github.com/skylot/jadx/releases"],
+    "syft": ["curl -sSfL https://raw.githubusercontent.com/anchore/syft/main/install.sh | sh -s -- -b /usr/local/bin"],
+    "grype": ["curl -sSfL https://raw.githubusercontent.com/anchore/grype/main/install.sh | sh -s -- -b /usr/local/bin"],
+    "cve-bin-tool": ["pip3 install --user cve-bin-tool"],
+    "quark": ["pip3 install --user quark-engine"],
+    "oxo": ["pip3 install --user ostorlab"],
     "trivy": ["Follow https://aquasecurity.github.io/trivy/ for apt/rpm install"],
     "osv-scanner": ["Download osv-scanner binary from https://github.com/google/osv-scanner/releases"],
     "bundletool": ["Download bundletool.jar from https://github.com/google/bundletool/releases"],
@@ -259,6 +274,12 @@ def _detect_tools() -> dict[str, bool]:
         "trufflehog",
         "trivy",
         "osv-scanner",
+        "syft",
+        "grype",
+        "cve-bin-tool",
+        "quark",
+        "oxo",
+        "mariana-trench",
         "apktool",
         "jadx",
         "bundletool",
@@ -274,6 +295,14 @@ def _detect_tools() -> dict[str, bool]:
     )
     found: dict[str, bool] = {name: shutil.which(name) is not None for name in bin_names}
     found["readelf"] = shutil.which("readelf") is not None or shutil.which("llvm-readelf") is not None
+    if not found["readelf"]:
+        for cand in (
+            "/opt/homebrew/opt/binutils/bin/readelf",
+            "/usr/local/opt/binutils/bin/readelf",
+        ):
+            if Path(cand).is_file():
+                found["readelf"] = True
+                break
     found["lief"] = _has_python_module("lief")
     found["weasyprint"] = _has_python_module("weasyprint")
     found["chromium"] = _find_chromium() is not None
@@ -366,6 +395,22 @@ def _plan_tool_install(tool: str, os_name: str, tools: dict[str, bool]) -> dict[
             "status": "install",
             "command": [sys.executable, "-m", "pip", "install", "--user", "lief"],
             "reason": "Cross-platform ELF and Mach-O hardening parser",
+            "manual": None,
+        }
+    if tool == "quark":
+        return {
+            "tool": "quark",
+            "status": "install",
+            "command": [sys.executable, "-m", "pip", "install", "--user", "quark-engine"],
+            "reason": "Android Dalvik behavior-graph analysis engine",
+            "manual": None,
+        }
+    if tool == "oxo":
+        return {
+            "tool": "oxo",
+            "status": "install",
+            "command": [sys.executable, "-m", "pip", "install", "--user", "ostorlab"],
+            "reason": "Ostorlab OXO open-source multi-agent container scanner",
             "manual": None,
         }
 

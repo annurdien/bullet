@@ -819,7 +819,9 @@ _PASSING_HARDENING_PHRASES = (
 def _clean_mobsf_title(title: str) -> str:
     text = _clean_text(title, limit=240)
     # MobSF sometimes joins text directly to '[' such as "found[android:name=...".
-    return re.sub(r"([A-Za-z0-9])\[", r"\1 [", text)
+    text = re.sub(r"([A-Za-z0-9])\[", r"\1 [", text)
+    # Collapse duplicate leading words emitted by MobSF (e.g. "Binary Binary uses...").
+    return re.sub(r"(?i)^([A-Za-z]{3,})\s+\1\b", r"\1", text)
 
 
 def _is_passing_hardening_note(check_name: str, check_val: dict[str, Any], severity: str) -> bool:

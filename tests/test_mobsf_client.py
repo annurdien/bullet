@@ -984,6 +984,10 @@ class TestSecretRedactionAndDistillers(unittest.TestCase):
         self.assertTrue(any("Filtered 2 trivial" in g for g in distilled["gaps"]))
         self.assertTrue(any("capped at 20 of 120" in g for g in distilled["gaps"]))
 
+    def test_clean_mobsf_title_deduplicates_leading_word(self) -> None:
+        self.assertEqual(mobsf_client._clean_mobsf_title("Binary Binary uses malloc"), "Binary uses malloc")
+        self.assertEqual(mobsf_client._clean_mobsf_title("found[android:name=foo]"), "found [android:name=foo]")
+
     def test_distill_static_report_extracts_v4_macho_analysis_and_nested_binary_findings(self) -> None:
         ios_raw = {
             "app_name": "MachOV4Demo",

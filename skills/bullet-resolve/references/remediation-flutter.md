@@ -164,3 +164,13 @@ python3 scripts/verify_fix.py verify \
 ```
 
 `verify_fix.py` runs `flutter analyze` and `flutter test` plus the matching Semgrep/config verifier when available.
+
+## 7. WebView, Local Database, Randomness, Clipboard, and CVEs
+
+- **InAppWebView TLS bypass (`bullet-flutter-inappwebview-ssl-proceed`):** Return `ServerTrustAuthResponseAction.CANCEL` instead of `PROCEED` in production builds.
+- **Unrestricted WebView JavaScript (`bullet-flutter-webview-unrestricted-js`):** When `JavaScriptMode.unrestricted` is needed, add a navigation delegate that allows only `https` hosts you own.
+- **Raw SQL interpolation (`bullet-flutter-sqflite-raw-query-interpolation`):** Replace `$variable` inside `rawQuery`, `rawInsert`, `rawUpdate`, `rawDelete`, or `execute` with `?` placeholders and pass values in the parameter list.
+- **Unencrypted Hive boxes (`bullet-flutter-hive-unencrypted-sensitive-box`):** Pass `encryptionCipher: HiveAesCipher(key)` using a 32-byte key stored in `flutter_secure_storage`.
+- **Weak randomness and hashes (`bullet-flutter-insecure-random`, `bullet-flutter-weak-hash`):** Use `Random.secure()` for tokens, nonces, salts, or OTPs, and switch from `md5`/`sha1` to `sha256` or `sha512`.
+- **Clipboard exposure (`bullet-flutter-clipboard-sensitive`):** Avoid copying secrets, OTPs, or recovery phrases to `Clipboard.setData` when users can keep them inside the app.
+- **CVEs (`cve:*`):** Run `flutter pub upgrade` for packages flagged by Grype, Trivy, or OSV-Scanner from `pubspec.lock` or `NOTICES.Z`, and update native Android/iOS plugins whose bundled `.so` or `.framework` files report CVEs.

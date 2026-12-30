@@ -79,3 +79,10 @@ otool -I -v /path/to/Payload/App.app/App | grep -E "stack_chk|objc_release"
   - **NX / non-executable stack/heap:** Absence of writable+executable segments (`ALLOW_STACK_EXECUTION` unset).
   - **FairPlay `cryptid`:** In `LC_ENCRYPTION_INFO_64` (or `LC_ENCRYPTION_INFO`), `cryptid == 1` indicates App Store FairPlay DRM encryption (standard for App Store downloads; expected `0` on ad-hoc, enterprise, simulator, or developer-signed QA builds). Note this context during triage so test-flight/QA IPAs are not falsely escalated as critical vulnerabilities.
 - **Logging and build flags:** Verify `print`, `NSLog`, and `os_log` do not log secrets with `.public` privacy interpolation in release builds, and confirm `SWIFT_ACTIVE_COMPILATION_CONDITIONS` does not leak `DEBUG` into Release schemes.
+
+
+## Multi-Framework CVE, Taint, and Attack-Class Checks
+
+- **Binary SBOM and CVEs (`scripts/cve_scanner.py`):** Extracts embedded `Frameworks/*.framework/Info.plist` identifiers and versions plus native Mach-O version markers into CycloneDX 1.5 (`.bullet/sbom.cdx.json`), then runs `syft`, `grype`, `trivy`, `osv-scanner`, and `cve-bin-tool` (`deep` mode).
+- **Additional attack classes checked:** Custom URL schemes without matching `applinks:` in `com.apple.developer.associated-domains`, empty `PrivacyInfo.xcprivacy` stubs (all declaration arrays absent or empty), `URLComponents` query item taint into `WKWebView.load`/`evaluateJavaScript`, KVC `allowFileAccessFromFileURLs`/`allowUniversalAccessFromFileURLs`, `WKUserContentController` bridges, `kSecAttrSynchronizable` iCloud Keychain sync, `FileProtectionType.none`, weak crypto (`MD5`, `SHA1`, `DES`, `ECB`), sensitive `UIPasteboard` writes, and optional Ostorlab OXO (`--enable-oxo`).
+- **Attack-chain correlation:** `normalize_findings.py` links custom URL schemes without Universal Links directly to URL-to-`WKWebView` taint hits.

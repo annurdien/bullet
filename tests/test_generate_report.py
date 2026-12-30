@@ -965,6 +965,36 @@ class TestGenerateReport(unittest.TestCase):
         self.assertIn("&lt;base-config cleartextTrafficPermitted=&quot;false&quot; /&gt;", html_out)
         self.assertIn("Detected by:", html_out)
 
+    def test_cve_table_attack_chains_and_nowrap_masvs_domain(self) -> None:
+        doc = _make_document(
+            [
+                _make_finding(
+                    "BLT-CHAIN1",
+                    title="Attack chain: Exported component enables Intent redirection",
+                    severity="critical",
+                    rule_id="attack_chain_exported_intent_hijack",
+                    source_tools=["bullet_correlator", "binary_inspect"],
+                    evidence="Correlated BLT-0001 + BLT-0002",
+                ),
+                _make_finding(
+                    "BLT-CVE1",
+                    title="CVE-2023-4863 in libwebp 1.3.1",
+                    severity="high",
+                    layer="dependency",
+                    rule_id="cve:CVE-2023-4863",
+                    source_tools=["grype"],
+                    component="libwebp",
+                    remediation_summary="Upgrade libwebp to 1.3.2 or newer.",
+                ),
+            ]
+        )
+        html_out = self.mod.render_html_report(doc, profile="full")
+        self.assertIn("Correlated Attack Chains", html_out)
+        self.assertIn("Known CVEs and Vulnerable Libraries", html_out)
+        self.assertIn("CVE-2023-4863", html_out)
+        self.assertIn('<td class="nowrap">Authentication</td>', html_out)
+        self.assertEqual(self.mod.lint_antislop_text("These issues combine two separate weaknesses (such as an exported entry point and an unsafe data flow) into a realistic attack path. Fix them first."), [])
+
 
 if __name__ == "__main__":
     unittest.main()

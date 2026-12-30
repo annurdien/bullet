@@ -294,3 +294,14 @@ python3 scripts/verify_fix.py verify \
   --files app/src/main/AndroidManifest.xml app/src/main/res/xml/data_extraction_rules.xml \
   --snapshot-dir /path/to/target/.bullet/snapshots/BLT-0001
 ```
+
+## 8. Intent Hijacking, StrandHogg, App Links, FileProvider, Zip Slip, and CVEs
+
+- **Intent redirection / hijacking (`bullet-android-intent-redirection-taint`, `bullet-android-implicit-intent-sensitive`):** Do not forward an incoming `Parcelable` `Intent` directly into `startActivity`, `startService`, or `sendBroadcast`. Check `getCallingPackage()` or verify the target component class against an explicit allowlist before launching. For internal calls, set `setPackage(context.packageName)` or use an explicit `ComponentName`.
+- **Dynamic broadcast receivers (`bullet-android-dynamic-receiver-missing-export-flag`):** On Android 13+, pass `Context.RECEIVER_NOT_EXPORTED` when registering internal receivers so other apps cannot inject broadcasts.
+- **Task hijacking / StrandHogg (`android_manifest_strandhogg_task_hijacking`):** Set `android:taskAffinity=""` on sensitive activities and on `singleTask`/`singleInstance` activities, and remove `android:allowTaskReparenting="true"`.
+- **Deep links (`android_manifest_unverified_deeplink`, `bullet-android-deeplink-to-webview-taint`):** Switch sensitive links to HTTPS Android App Links with `android:autoVerify="true"` and host `/.well-known/assetlinks.json`. Always check scheme (`https`) and host before calling `WebView.loadUrl()`.
+- **FileProvider paths (`android_fileprovider_broad_path`):** Replace `<root-path>` and `path="."` in `res/xml/file_paths.xml` with a narrow subfolder such as `<cache-path name="shared" path="shared/" />`.
+- **Zip Slip (`bullet-android-zip-slip-taint`):** Compare `targetFile.canonicalPath` against `destDir.canonicalPath + File.separator` before writing each extracted ZIP entry.
+- **WebView SSL errors (`bullet-android-webview-ssl-error-proceed`):** Call `handler.cancel()` in `onReceivedSslError` for production builds.
+- **CVEs in libraries and native `.so` files (`cve:*`):** Upgrade Maven/Gradle packages flagged by Grype, Trivy, or OSV-Scanner, and rebuild bundled native SDKs when `cve-bin-tool` flags vulnerable `.so` libraries (for example, `openssl` or `libwebp`).

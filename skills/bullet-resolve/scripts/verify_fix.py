@@ -98,6 +98,10 @@ RULE_ALIASES: dict[str, str] = {
     "keychain_accessible_always": "bullet-ios-keychain-accessible-always",
     "ksecattraccessiblealways": "bullet-ios-keychain-accessible-always",
     "ios_uiwebview": "bullet-ios-deprecated-uiwebview",
+    "android_manifest_strandhogg_task_hijacking": "android_manifest_strandhogg_task_hijacking",
+    "android_manifest_unverified_deeplink": "android_manifest_unverified_deeplink",
+    "android_fileprovider_broad_path": "bullet-android-fileprovider-broad-path",
+    "webview_ssl_error_proceed": "bullet-android-webview-ssl-error-proceed",
     "deprecated_uiwebview": "bullet-ios-deprecated-uiwebview",
     "bad_certificate_callback": "bullet-flutter-bad-certificate-callback-true",
     "encrypted_shared_preferences": "bullet-flutter-deprecated-encrypted-shared-preferences",
@@ -1813,6 +1817,52 @@ def run_security_verifier(
         verifiers_run.append("builtin:ios-privacy-info")
         targeted_verifier_ran = True
         findings_remaining.extend(_check_ios_privacy_info(target_paths))
+    if "strandhogg" in rule_lower or "task_hijacking" in rule_lower or "task-reparenting" in rule_lower:
+        verifiers_run.append("builtin:android-strandhogg")
+        targeted_verifier_ran = True
+        for path in target_paths:
+            txt = _read_text_safe(path)
+            if not txt:
+                continue
+            if re.search(r'android:allowTaskReparenting\s*=\s*"true"', txt):
+                findings_remaining.append(f"{path.name}: android:allowTaskReparenting=\"true\" still present.")
+            for m in re.finditer(r"<activity\b[^>]*>", txt, re.DOTALL):
+                tag = m.group(0)
+                if re.search(r'android:launchMode\s*=\s*"(?:singleTask|singleInstance)"', tag) and 'android:taskAffinity=""' not in tag:
+                    findings_remaining.append(f"{path.name}: singleTask/singleInstance activity missing android:taskAffinity=\"\".")
+    if "unverified_deeplink" in rule_lower or "unverified-deeplink" in rule_lower:
+        verifiers_run.append("builtin:android-deeplink")
+        targeted_verifier_ran = True
+        for path in target_paths:
+            txt = _read_text_safe(path)
+            if not txt:
+                continue
+            for m in re.finditer(r"<intent-filter\b[^>]*>.*?</intent-filter>", txt, re.DOTALL):
+                block = m.group(0)
+                if "android.intent.category.BROWSABLE" in block and "android.intent.action.VIEW" in block:
+                    if re.search(r'android:scheme\s*=\s*"https?"', block) and 'android:autoVerify="true"' not in block:
+                        findings_remaining.append(f"{path.name}: http/https BROWSABLE intent-filter missing android:autoVerify=\"true\".")
+    if "fileprovider" in rule_lower and "broad" in rule_lower:
+        verifiers_run.append("builtin:android-fileprovider")
+        targeted_verifier_ran = True
+        for path in target_paths:
+            txt = _read_text_safe(path)
+            if txt and re.search(
+                r'(?:<root-path\b[^>]*>|<(?:files|cache|external|external-files|external-cache)-path\b[^>]*path\s*=\s*"(?:\.|/|\./|)")',
+                txt,
+            ):
+                findings_remaining.append(f"{path.name}: overly broad FileProvider path remains.")
+    if "ssl-error-proceed" in rule_lower or "ssl_error_proceed" in rule_lower:
+        verifiers_run.append("builtin:android-webview-ssl-proceed")
+        targeted_verifier_ran = True
+        for path in target_paths:
+            txt = _strip_code_comments(_read_text_safe(path))
+            if (
+                txt
+                and ("SslErrorHandler" in txt or "onReceivedSslError" in txt)
+                and re.search(r"\bhandler\.proceed\s*\(\s*\)|\b[A-Za-z_][A-Za-z0-9_]*\.proceed\s*\(\s*\)", txt)
+            ):
+                findings_remaining.append(f"{path.name}: handler.proceed() still present.")
     if "obfuscate" in rule_lower:
         verifiers_run.append("builtin:flutter-obfuscate")
         targeted_verifier_ran = True
