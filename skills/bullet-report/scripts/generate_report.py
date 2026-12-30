@@ -331,6 +331,27 @@ def _redact_document(document: dict[str, Any]) -> dict[str, Any]:
     return doc
 
 
+_LOCAL_HOME_RE = re.compile(
+    r"^(?:/Users/[^/\s]+|/home/[^/\s]+|[A-Za-z]:\\Users\\[^\\\s]+)[/\\]+(.+)$"
+)
+_ARCHIVE_SUFFIXES = (".apk", ".ipa", ".aab", ".xapk", ".apks", ".zip")
+
+
+def _display_target(target: str) -> str:
+    raw = str(target or "").strip()
+    if not raw:
+        return "Not specified"
+    if "<" in raw or ">" in raw:
+        return raw
+    match = _LOCAL_HOME_RE.match(raw)
+    if match:
+        rel = match.group(1)
+        if rel.lower().endswith(_ARCHIVE_SUFFIXES):
+            return Path(rel.replace("\\", "/")).name
+        return f"~/{rel}"
+    return raw
+
+
 def _redact_branding(branding: Optional[dict[str, Any]], doc: dict[str, Any]) -> dict[str, str]:
     raw = branding or {}
     target_name = Path(str(doc.get("target") or "Mobile Application")).name or "Mobile Application"
@@ -338,9 +359,18 @@ def _redact_branding(branding: Optional[dict[str, Any]], doc: dict[str, Any]) ->
         "client": redact_secrets(str(raw.get("client") or "").strip()) or "Unspecified Client",
         "app_name": redact_secrets(str(raw.get("app_name") or "").strip()) or target_name,
         "app_version": redact_secrets(str(raw.get("app_version") or "").strip()) or "Not specified",
+        "report_version": redact_secrets(str(raw.get("report_version") or "").strip()) or "1.0",
         "assessor": redact_secrets(str(raw.get("assessor") or "").strip()) or "Bullet Security Assessment",
         "classification": redact_secrets(str(raw.get("classification") or "").strip()) or "Confidential",
     }
+
+
+def _redact_string_list(value: Any) -> list[str]:
+    if isinstance(value, list):
+        return [redact_secrets(str(item).strip()) for item in value if str(item).strip()]
+    if isinstance(value, str) and value.strip():
+        return [redact_secrets(line.strip()) for line in value.splitlines() if line.strip()]
+    return []
 
 
 def _redact_narrative(narrative: Optional[dict[str, Any]]) -> dict[str, Any]:
@@ -350,6 +380,7 @@ def _redact_narrative(narrative: Optional[dict[str, Any]]) -> dict[str, Any]:
             "key_decisions": [],
             "positive_controls": [],
             "roadmap": [],
+            "revision_history": [],
             "finding_notes": {},
         }
     raw_exec = narrative.get("executive_summary")
@@ -389,8 +420,23 @@ def _redact_narrative(narrative: Optional[dict[str, Any]]) -> dict[str, Any]:
                 }
             )
 
+    raw_revisions = narrative.get("revision_history") or []
+    revision_history: list[dict[str, str]] = []
+    if isinstance(raw_revisions, list):
+        for entry in raw_revisions:
+            if not isinstance(entry, dict):
+                continue
+            revision_history.append(
+                {
+                    "version": redact_secrets(str(entry.get("version") or "").strip()),
+                    "date": redact_secrets(str(entry.get("date") or "").strip()),
+                    "author": redact_secrets(str(entry.get("author") or "").strip()),
+                    "summary": redact_secrets(str(entry.get("summary") or "").strip()),
+                }
+            )
+
     raw_notes = narrative.get("finding_notes") or {}
-    finding_notes: dict[str, dict[str, str]] = {}
+    finding_notes: dict[str, dict[str, Any]] = {}
     if isinstance(raw_notes, dict):
         for fid, note in raw_notes.items():
             if isinstance(note, dict):
@@ -401,6 +447,12 @@ def _redact_narrative(narrative: Optional[dict[str, Any]]) -> dict[str, Any]:
                     "how_to_verify": redact_secrets(str(note.get("how_to_verify") or "").strip()),
                     "business_impact": redact_secrets(str(note.get("business_impact") or "").strip()),
                     "code_example": redact_secrets(str(note.get("code_example") or "").strip()),
+                    "difficulty": redact_secrets(str(note.get("difficulty") or "").strip()),
+                    "likelihood": redact_secrets(str(note.get("likelihood") or "").strip()),
+                    "cvss_score": redact_secrets(str(note.get("cvss_score") or "").strip()),
+                    "cvss_vector": redact_secrets(str(note.get("cvss_vector") or "").strip()),
+                    "reproduction_steps": _redact_string_list(note.get("reproduction_steps")),
+                    "references": _redact_string_list(note.get("references")),
                 }
             elif isinstance(note, str) and note.strip():
                 finding_notes[str(fid)] = {
@@ -410,12 +462,19 @@ def _redact_narrative(narrative: Optional[dict[str, Any]]) -> dict[str, Any]:
                     "how_to_verify": "",
                     "business_impact": "",
                     "code_example": "",
+                    "difficulty": "",
+                    "likelihood": "",
+                    "cvss_score": "",
+                    "cvss_vector": "",
+                    "reproduction_steps": [],
+                    "references": [],
                 }
     return {
         "executive_summary": exec_paragraphs,
         "key_decisions": key_decisions,
         "positive_controls": positive_controls,
         "roadmap": roadmap,
+        "revision_history": revision_history,
         "finding_notes": finding_notes,
     }
 
@@ -531,11 +590,20 @@ def _lint_report_copy(
                 val = row.get(field)
                 if val:
                     chunks.append((f"roadmap[{idx}].{field}", str(val)))
+    for idx, rev in enumerate(narrative.get("revision_history") or []):
+        if isinstance(rev, dict) and rev.get("summary"):
+            chunks.append((f"revision_history[{idx}].summary", str(rev["summary"])))
     for fid, note in (narrative.get("finding_notes") or {}).items():
         for field, val in note.items():
-            # Skip code_example so code identifiers are not treated as prose.
-            if val and field != "code_example":
-                chunks.append((f"finding_notes.{fid}.{field}", val))
+            # Skip non-prose fields so code identifiers, CVSS vectors, and citations are preserved verbatim.
+            if field in ("code_example", "cvss_score", "cvss_vector", "references"):
+                continue
+            if field == "reproduction_steps" and isinstance(val, list):
+                for step_idx, step_val in enumerate(val):
+                    if step_val:
+                        chunks.append((f"finding_notes.{fid}.reproduction_steps[{step_idx}]", str(step_val)))
+            elif val:
+                chunks.append((f"finding_notes.{fid}.{field}", str(val)))
     for field, val in branding.items():
         if val:
             chunks.append((f"branding.{field}", val))
@@ -758,7 +826,18 @@ def _default_executive_summary(
     return paragraphs, decisions
 
 
-def _default_finding_notes(finding: dict[str, Any]) -> dict[str, str]:
+def _release_verdict(posture: dict[str, Any]) -> tuple[str, str]:
+    oc = posture["open_counts"]
+    if oc.get("critical", 0) > 0:
+        return ("Hold Release", "#991B1B")
+    if oc.get("high", 0) > 0:
+        return ("Conditional Release", "#C2410C")
+    if oc.get("medium", 0) > 0:
+        return ("Review Before Release", "#92400E")
+    return ("Ready for Release", "#166534")
+
+
+def _default_finding_notes(finding: dict[str, Any]) -> dict[str, Any]:
     triage = finding.get("triage") or {}
     rem = finding.get("remediation") or {}
     res = finding.get("resolution") or {}
@@ -781,6 +860,12 @@ def _default_finding_notes(finding: dict[str, Any]) -> dict[str, str]:
         ),
         "business_impact": "",
         "code_example": "",
+        "difficulty": "",
+        "likelihood": "",
+        "cvss_score": "",
+        "cvss_vector": "",
+        "reproduction_steps": [],
+        "references": [],
     }
 
 
@@ -1013,6 +1098,9 @@ li { margin-bottom: 3px; }
   font-size: 9.2pt;
   vertical-align: top;
 }
+.meta-grid td {
+  overflow-wrap: break-word;
+}
 .meta-grid th {
   width: 24%;
   background: #F8FAFC;
@@ -1026,6 +1114,81 @@ li { margin-bottom: 3px; }
   font-size: 8.5pt;
   display: flex;
   justify-content: space-between;
+}
+.doc-control-page {
+  page-break-after: always;
+  break-after: page;
+}
+.toc-box {
+  border: 1px solid #CBD5E1;
+  background: #F8FAFC;
+  border-radius: 6px;
+  padding: 12px 18px;
+  margin-top: 14px;
+}
+.toc-list {
+  margin: 6px 0 0 4px;
+  padding: 0;
+  list-style: none;
+  font-size: 9.2pt;
+  line-height: 1.72;
+}
+.toc-list li {
+  margin-bottom: 2px;
+}
+.toc-list li.toc-appendix {
+  margin-top: 2px;
+  color: #334155;
+}
+.toc-num {
+  display: inline-block;
+  min-width: 18px;
+  font-weight: 700;
+  color: #475569;
+}
+.page-break-before {
+  page-break-before: always;
+  break-before: page;
+}
+.section-lead {
+  break-after: avoid;
+  page-break-after: avoid;
+}
+a.toc-link, a.id-link {
+  color: #0F172A;
+  text-decoration: none;
+  cursor: pointer;
+}
+a.toc-link:hover, a.id-link:hover {
+  color: #C2410C;
+  text-decoration: underline;
+}
+.verdict-badge {
+  display: inline-block;
+  color: #FFFFFF;
+  font-size: 7.4pt;
+  font-weight: 700;
+  padding: 2px 7px;
+  border-radius: 3px;
+  margin-top: 6px;
+  letter-spacing: 0.03em;
+  text-transform: uppercase;
+}
+.positive-box {
+  background: #F0FDF4;
+  border: 1px solid #BBF7D0;
+  border-left: 4px solid #166534;
+  border-radius: 4px;
+  padding: 9px 12px;
+  margin: 10px 0;
+  color: #14532D;
+}
+.positive-box h3 {
+  color: #14532D;
+  margin: 0 0 5px 0;
+}
+.positive-box ul {
+  margin: 0 0 0 18px;
 }
 .score-strip {
   display: table;
@@ -1169,24 +1332,71 @@ li { margin-bottom: 3px; }
 .finding-card {
   border: 1px solid #CBD5E1;
   border-radius: 6px;
-  margin: 7px 0 9px 0;
+  margin: 9px 0 11px 0;
   overflow: hidden;
   break-inside: avoid;
   page-break-inside: avoid;
 }
+.finding-top {
+  break-inside: avoid;
+  page-break-inside: avoid;
+  break-after: avoid;
+  page-break-after: avoid;
+}
 .finding-head {
-  padding: 6px 10px;
+  padding: 7px 10px;
   background: #F8FAFC;
   border-bottom: 1px solid #CBD5E1;
 }
 .finding-title-line { font-size: 10pt; font-weight: 700; color: #0F172A; margin-top: 4px; }
 .finding-body { padding: 7px 10px; }
 .finding-meta { font-size: 8pt; color: #334155; margin-bottom: 6px; }
+.finding-spec {
+  width: 100%;
+  border-collapse: collapse;
+  margin: 0;
+  font-size: 7.9pt;
+  background: #FFFFFF;
+}
+.finding-spec th, .finding-spec td {
+  padding: 4px 8px;
+  border: 1px solid #E2E8F0;
+  vertical-align: top;
+  text-align: left;
+  overflow-wrap: break-word;
+}
+.finding-spec th {
+  width: 18%;
+  background: #F8FAFC;
+  color: #334155;
+  font-weight: 700;
+}
+.finding-spec td {
+  width: 32%;
+  color: #0F172A;
+}
+.finding-spec td.loc-cell,
+.finding-spec td.loc-cell code {
+  font-size: 7.2pt;
+  overflow-wrap: anywhere;
+  word-break: normal;
+}
+.poc-steps {
+  margin: 2px 0 2px 16px;
+  padding: 0;
+}
+.poc-steps li {
+  margin-bottom: 2px;
+}
 .notes-grid {
   width: 100%;
   border-collapse: collapse;
   margin: 6px 0 8px 0;
   font-size: 8.5pt;
+}
+.notes-grid tr {
+  break-inside: avoid;
+  page-break-inside: avoid;
 }
 .notes-grid th {
   width: 19%;
@@ -1202,6 +1412,7 @@ li { margin-bottom: 3px; }
   padding: 4px 8px;
   vertical-align: top;
   border: 1px solid #E2E8F0;
+  overflow-wrap: break-word;
 }
 pre.evidence {
   font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
@@ -1214,7 +1425,9 @@ pre.evidence {
   white-space: pre-wrap;
   word-break: normal;
   overflow-wrap: break-word;
-  margin: 6px 0 0 0;
+  margin: 2px 0 0 0;
+  break-inside: avoid;
+  page-break-inside: avoid;
 }
 pre.code-box {
   font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
@@ -1227,13 +1440,17 @@ pre.code-box {
   border-radius: 4px;
   white-space: pre-wrap;
   overflow-wrap: break-word;
-  margin: 6px 0 0 0;
+  margin: 2px 0 0 0;
+  break-inside: avoid;
+  page-break-inside: avoid;
 }
 .code-label {
   font-size: 7.6pt;
   font-weight: 700;
   color: #334155;
   margin: 6px 0 2px 0;
+  break-after: avoid;
+  page-break-after: avoid;
 }
 .proof-box {
   background: #F0FDF4;
@@ -1243,6 +1460,8 @@ pre.code-box {
   border-radius: 4px;
   font-size: 8.1pt;
   margin-top: 6px;
+  break-inside: avoid;
+  page-break-inside: avoid;
 }
 .note-box {
   background: #F8FAFC;
@@ -1320,14 +1539,103 @@ def _render_cover_html(
         f'<tr><th>App Version</th><td>{_esc(branding["app_version"])}</td><th>Assessor</th><td>{_esc(branding["assessor"])}</td></tr>'
         f'<tr><th>Assessment Date</th><td>{_esc(generated_at)}</td><th>Profile</th><td>{_esc(profile.title())}</td></tr>'
         f'<tr><th>Platforms</th><td>{_esc(platforms)}</td><th>Input Mode</th><td>{_esc(doc.get("input_mode") or "source")}</td></tr>'
-        f'<tr><th>Target</th><td colspan="3"><code>{_esc(doc.get("target") or "Not specified")}</code></td></tr>'
+        f'<tr><th>Target</th><td colspan="3"><code>{_esc(_display_target(doc.get("target") or ""))}</code></td></tr>'
         '</table>'
         '</div>'
         '<div class="cover-footer">'
         '<span>Aligned with OWASP MASVS v2.1.0, MASWE v1.0.0, and MASTG v2.0.0</span>'
-        f'<span>{_esc(branding["classification"])} | Schema v{_esc(doc.get("schema_version") or "1.0.0")}</span>'
+        f'<span>{_esc(branding["classification"])} | Report v{_esc(branding["report_version"])} | Schema v{_esc(doc.get("schema_version") or "1.0.0")}</span>'
         '</div>'
         '</section>'
+    )
+
+
+def _render_document_control_and_toc_html(
+    doc: dict[str, Any],
+    posture: dict[str, Any],
+    branding: dict[str, str],
+    narrative: dict[str, Any],
+    toc_entries: list[tuple[str, str]],
+) -> str:
+    stage = "Retest Verification" if _has_remediation_activity(posture) else "Initial Assessment"
+    generated_at = str(doc.get("generated_at") or "Not specified")
+    gen_date = generated_at[:10] if len(generated_at) >= 10 else generated_at
+    platforms = ", ".join(doc.get("platforms_detected") or []) or "Not detected"
+    mode = str(doc.get("input_mode") or "source")
+
+    revisions = narrative.get("revision_history") or []
+    if not revisions:
+        revisions = [
+            {
+                "version": branding["report_version"],
+                "date": gen_date,
+                "author": branding["assessor"],
+                "summary": f"{stage} report generated from verified findings data.",
+            }
+        ]
+    rev_rows = "".join(
+        "<tr>"
+        f'<td class="nowrap"><code>v{_esc(r.get("version") or branding["report_version"]).lstrip("v")}</code></td>'
+        f'<td class="nowrap">{_esc(r.get("date") or gen_date)}</td>'
+        f'<td>{_esc(r.get("author") or branding["assessor"])}</td>'
+        f'<td>{_esc(r.get("summary") or "")}</td>'
+        "</tr>"
+        for r in revisions
+    )
+    toc_parts: list[str] = []
+    section_num = 0
+    for sec_id, label in toc_entries:
+        if label.startswith("Appendix "):
+            toc_parts.append(
+                f'<li class="toc-appendix"><a class="toc-link" href="#{_esc(sec_id)}">{_esc(label)}</a></li>'
+            )
+        else:
+            section_num += 1
+            toc_parts.append(
+                f'<li><span class="toc-num">{section_num}.</span>'
+                f'<a class="toc-link" href="#{_esc(sec_id)}">{_esc(label)}</a></li>'
+            )
+    toc_items = "".join(toc_parts)
+    toc_html = (
+        '<div class="toc-box no-break">'
+        '<h3>Table of Contents</h3>'
+        f'<ul class="toc-list">{toc_items}</ul>'
+        '</div>'
+        if toc_entries
+        else ""
+    )
+    return (
+        '<section class="section-block doc-control-page">'
+        '<h2>Document Control</h2>'
+        '<table class="meta-grid" style="margin-top:8px">'
+        f'<tr><th>Document Version</th><td>v{_esc(branding["report_version"].lstrip("v"))}</td>'
+        f'<th>Assessment Stage</th><td>{_esc(stage)}</td></tr>'
+        f'<tr><th>Assessment Date</th><td>{_esc(generated_at)}</td>'
+        f'<th>Classification</th><td>{_esc(branding["classification"])}</td></tr>'
+        f'<tr><th>Client</th><td>{_esc(branding["client"])}</td>'
+        f'<th>Assessor</th><td>{_esc(branding["assessor"])}</td></tr>'
+        f'<tr><th>Platforms / Mode</th><td colspan="3">{_esc(platforms)} / {_esc(mode)}</td></tr>'
+        f'<tr><th>Target Scope</th><td colspan="3"><code>{_esc(_display_target(doc.get("target") or ""))}</code></td></tr>'
+        '</table>'
+        '<h3>Revision History</h3>'
+        '<table class="data-table data-table-compact">'
+        '<thead><tr><th class="nowrap">Version</th><th class="nowrap">Date</th><th>Author</th><th>Summary</th></tr></thead>'
+        f'<tbody>{rev_rows}</tbody></table>'
+        f'{toc_html}'
+        '</section>'
+    )
+
+
+def _render_positive_controls_html(narrative: Optional[dict[str, Any]]) -> str:
+    positive = (narrative or {}).get("positive_controls") or []
+    if not positive:
+        return ""
+    return (
+        '<div class="positive-box no-break">'
+        '<h3>Positive Controls Checked</h3>'
+        '<ul>'
+        + "".join(f"<li>{_esc(p)}</li>" for p in positive)
+        + '</ul></div>'
     )
 
 
@@ -1339,6 +1647,7 @@ def _render_executive_section_html(
 ) -> str:
     oc = posture["open_counts"]
     rc = posture["resolved_counts"]
+    verdict_label, verdict_bg = _release_verdict(posture)
     exec_paras = narrative.get("executive_summary") or []
     decisions = narrative.get("key_decisions") or []
     if not exec_paras:
@@ -1360,13 +1669,14 @@ def _render_executive_section_html(
     )
     para_html = "".join(f"<p>{_esc(p)}</p>" for p in exec_paras)
     return (
-        '<section class="section-block">'
+        '<section class="section-block" id="sec-executive">'
         '<h2>Executive Summary and Risk Scorecard</h2>'
         '<div class="score-strip">'
         '<div class="score-card score-card-primary">'
         '<div class="score-label">Security Posture</div>'
         f'<div class="score-value">{posture["score"]}/100</div>'
         f'<div class="score-sub">Grade {_esc(posture["grade"])} (measured open findings)</div>'
+        f'<div class="verdict-badge" style="background:{verdict_bg}">{_esc(verdict_label)}</div>'
         '</div>'
         '<div class="score-card">'
         '<div class="score-label">Open Findings</div>'
@@ -1435,7 +1745,7 @@ def _render_remediation_section_html(
         else ""
     )
     return (
-        '<section class="section-block">'
+        '<section class="section-block" id="sec-remediation">'
         '<h2>Remediation Progress Summary</h2>'
         f'<p>Before-and-after remediation delta: {initial_triaged} active triaged finding(s) tracked, '
         f'{rc["verified_fixed"]} verified fixed, {rc["escalated"]} escalated, '
@@ -1455,6 +1765,18 @@ def _format_coverage_status(value: Any) -> str:
     return str(value)
 
 
+def _format_id_list_html(raw_ids: str) -> str:
+    tokens = [tok.strip() for tok in str(raw_ids or "").split(",") if tok.strip()]
+    if not tokens:
+        return ""
+    return ", ".join(f'<code class="nowrap">{_esc(tok)}</code>' for tok in tokens)
+
+
+def _soft_wrap_title_html(text: str) -> str:
+    escaped = _esc(text)
+    return escaped.replace(".", ".<wbr>").replace("_", "_<wbr>").replace("/", "/<wbr>")
+
+
 def _render_roadmap_section_html(
     doc: dict[str, Any],
     narrative: dict[str, Any],
@@ -1467,7 +1789,7 @@ def _render_roadmap_section_html(
                 "<tr>"
                 f'<td class="nowrap"><strong>{_esc(row.get("window"))}</strong></td>'
                 f'<td>{_esc(row.get("owner"))}</td>'
-                f'<td><code>{_esc(row.get("finding_ids"))}</code></td>'
+                f'<td>{_format_id_list_html(str(row.get("finding_ids") or ""))}</td>'
                 f'<td>{_esc(row.get("next_step"))}</td>'
                 "</tr>"
             )
@@ -1500,7 +1822,7 @@ def _render_roadmap_section_html(
     if not rows_html:
         return ""
     return (
-        '<section class="section-block no-break">'
+        '<section class="section-block no-break" id="sec-roadmap">'
         '<h2>Prioritized Fix Plan</h2>'
         '<p>Use this order to fix open issues based on risk and release timing.</p>'
         '<table class="data-table">'
@@ -1508,6 +1830,40 @@ def _render_roadmap_section_html(
         f'<tbody>{"".join(rows_html)}</tbody></table>'
         '</section>'
     )
+
+
+def _work_package_rows(cov: dict[str, Any]) -> list[tuple[str, str, str]]:
+    static_tools = [str(t) for t in (cov.get("local_static_tools") or [])]
+    dynamic_tools = [str(t) for t in (cov.get("local_dynamic_tools") or [])]
+    mobsf_static = _format_coverage_status(cov.get("mobsf_static"))
+    mobsf_dynamic = _format_coverage_status(cov.get("mobsf_dynamic"))
+
+    def _match(pool: list[str], keywords: tuple[str, ...]) -> list[str]:
+        return [t for t in pool if any(k in t.lower() for k in keywords)]
+
+    wp1_tools = (["MobSF static"] if mobsf_static != "Not run" else []) + _match(
+        static_tools, ("semgrep", "gitleaks", "trufflehog", "mobsf")
+    )
+    wp2_tools = _match(static_tools, ("binary_inspect", "apktool", "jadx", "readelf", "lief", "rabin2", "bundletool"))
+    wp3_tools = _match(static_tools, ("cve_scanner", "syft", "grype", "trivy", "osv", "cve-bin-tool", "sbom"))
+    wp4_tools = _match(static_tools, ("deep_engines", "mariana", "quark", "oxo"))
+    wp5_tools = (["MobSF dynamic"] if mobsf_dynamic != "Not run" else []) + dynamic_tools
+
+    packages = (
+        ("WP1: Static Code and Config Analysis", wp1_tools),
+        ("WP2: Binary and Manifest Hardening", wp2_tools),
+        ("WP3: Dependency and CVE / SBOM Audit", wp3_tools),
+        ("WP4: Deep Flow and Taint Engines", wp4_tools),
+        ("WP5: Dynamic Runtime Analysis", wp5_tools),
+    )
+    rows: list[tuple[str, str, str]] = []
+    for label, matched in packages:
+        deduped = list(dict.fromkeys(matched))
+        if deduped:
+            rows.append((label, "Completed", ", ".join(deduped)))
+        else:
+            rows.append((label, "Not run", "No matching tool executed in this run"))
+    return rows
 
 
 def _render_coverage_section_html(
@@ -1525,16 +1881,17 @@ def _render_coverage_section_html(
         if gaps
         else "None recorded."
     )
-    positive = (narrative or {}).get("positive_controls") or []
-    positive_html = (
-        '<h3>Positive Controls Checked</h3><ul>'
-        + "".join(f"<li>{_esc(p)}</li>" for p in positive)
-        + "</ul>"
-        if positive
-        else ""
+    wp_rows = "".join(
+        "<tr>"
+        f'<td><strong>{_esc(name)}</strong></td>'
+        f'<td class="nowrap">{_esc(status)}</td>'
+        f'<td>{_esc(tools)}</td>'
+        "</tr>"
+        for name, status, tools in _work_package_rows(cov)
     )
+    positive_html = _render_positive_controls_html(narrative)
     return (
-        '<section class="section-block no-break">'
+        '<section class="section-block" id="sec-scope">'
         '<h2>Assessment Scope and Coverage Gaps</h2>'
         '<table class="data-table">'
         '<thead><tr><th>Capability</th><th>Status or Tools Used</th></tr></thead>'
@@ -1545,7 +1902,57 @@ def _render_coverage_section_html(
         f'<tr><td>Local Dynamic Tools</td><td>{_esc(local_dynamic)}</td></tr>'
         f'<tr><td>Recorded Coverage Gaps</td><td>{gaps_html}</td></tr>'
         '</tbody></table>'
+        '<div class="no-break">'
+        '<h3>Analysis Work Packages</h3>'
+        '<table class="data-table data-table-compact">'
+        '<thead><tr><th>Work Package</th><th class="nowrap">Status</th><th>Tools Executed</th></tr></thead>'
+        f'<tbody>{wp_rows}</tbody></table>'
+        '</div>'
         f"{positive_html}"
+        '</section>'
+    )
+
+
+def _render_findings_index_html(doc: dict[str, Any]) -> str:
+    active = _sorted_active_findings(doc)
+    if not active:
+        return ""
+    rows = []
+    for f in active:
+        fid = str(f.get("id") or "")
+        sev = str(f.get("severity") or "info").lower()
+        triage_raw = str((f.get("triage") or {}).get("status") or "untriaged")
+        triage_label = triage_raw.replace("_", " ")
+        res_status = str((f.get("resolution") or {}).get("status") or "open")
+        rows.append(
+            "<tr>"
+            f'<td class="nowrap"><a class="id-link" href="#finding-{_esc(fid)}"><code>{_esc(fid)}</code></a></td>'
+            f'<td>{_soft_wrap_title_html(str(f.get("title") or ""))}</td>'
+            f'<td class="nowrap">{_severity_badge_html(sev)}</td>'
+            f'<td class="nowrap">{_esc(f.get("platform") or "-")}</td>'
+            f'<td class="nowrap"><code>{_esc(f.get("masvs") or "-")}</code></td>'
+            f'<td>{_esc(triage_label)}</td>'
+            f'<td class="nowrap">{_status_badge_html(res_status)}</td>'
+            "</tr>"
+        )
+    return (
+        '<section class="section-block page-break-before" id="sec-findings-index">'
+        '<h2>Summary of Findings</h2>'
+        '<p class="section-lead">Master index of active findings sorted by severity. Select a finding ID to jump to its technical card.</p>'
+        '<table class="data-table data-table-compact data-table-fixed">'
+        '<colgroup>'
+        '<col style="width:13.5%">'
+        '<col style="width:28.5%">'
+        '<col style="width:9.5%">'
+        '<col style="width:9%">'
+        '<col style="width:14.5%">'
+        '<col style="width:14%">'
+        '<col style="width:11%">'
+        '</colgroup>'
+        '<thead><tr><th class="nowrap">ID</th><th>Title</th><th class="nowrap">Severity</th>'
+        '<th class="nowrap">Platform</th><th class="nowrap">MASVS</th>'
+        '<th class="nowrap">Triage</th><th class="nowrap">Status</th></tr></thead>'
+        f'<tbody>{"".join(rows)}</tbody></table>'
         '</section>'
     )
 
@@ -1581,7 +1988,7 @@ def _render_executive_highlights_html(doc: dict[str, Any]) -> str:
             "</tr>"
         )
     return (
-        '<section class="section-block">'
+        '<section class="section-block" id="sec-highlights">'
         '<h2>Priority Risk Highlights</h2>'
         '<table class="data-table">'
         '<thead><tr><th>ID</th><th>Severity</th><th>Issue</th><th>MASVS</th><th>Remediation Tier</th><th>Status</th></tr></thead>'
@@ -1653,13 +2060,13 @@ def _render_compliance_matrix_html(
         else '<div class="note-box">No active findings mapped to OWASP MASVS controls.</div>'
     )
     return (
-        '<section class="section-block">'
+        '<section class="section-block" id="sec-compliance">'
         '<h2>OWASP MASVS v2.1.0 Compliance Matrix</h2>'
         f"{chart_html}"
         '<table class="data-table">'
         '<colgroup><col style="width:18%"><col style="width:16%"><col style="width:15%">'
         '<col style="width:7%"><col style="width:7%"><col style="width:10%"><col style="width:27%"></colgroup>'
-        '<thead><tr><th>Category</th><th>Domain</th><th>Posture</th><th>Open</th><th>Fixed</th><th>Dismissed</th><th>Mapped Controls</th></tr></thead>'
+        '<thead><tr><th>Category</th><th class="nowrap">Domain</th><th>Posture</th><th>Open</th><th>Fixed</th><th>Dismissed</th><th>Mapped Controls</th></tr></thead>'
         f'<tbody>{"".join(summary_rows)}</tbody></table>'
         '<h3>Control-Level Finding Mapping</h3>'
         f"{detail_table}"
@@ -1674,27 +2081,25 @@ def _render_findings_section_html(
     active = _sorted_active_findings(doc)
     if not active:
         return (
-            '<section class="section-block">'
+            '<section class="section-block" id="sec-findings">'
             '<h2>Detailed Technical Findings</h2>'
             '<div class="note-box">Zero active findings remained after triage.</div>'
             '</section>'
         )
 
     notes_map = narrative.get("finding_notes") or {}
-    blocks: list[str] = ['<section class="section-block">']
-    section_heading_pending = True
+    blocks: list[str] = ['<section class="section-block" id="sec-findings"><h2>Detailed Technical Findings</h2>']
     for sev in SEVERITY_ORDER:
         group = [f for f in active if str(f.get("severity") or "info").lower() == sev]
         if not group:
             continue
-        group_heading = f'<h3>{_esc(sev.title())} Severity ({len(group)})</h3>'
-        for idx, f in enumerate(group):
+        blocks.append(f'<h3>{_esc(sev.title())} Severity ({len(group)})</h3>')
+        for f in group:
             fid = str(f.get("id") or "")
             border_color = SEVERITY_COLORS[sev][2]
             res = f.get("resolution") or {}
             res_status = str(res.get("status") or "open")
             triage = f.get("triage") or {}
-            loc_text = _format_location(f.get("location") or {})
             fix_label = FIXABILITY_LABELS.get(str(f.get("fixability") or ""), str(f.get("fixability") or ""))
             pills = [f'<span class="pill">{_esc(f.get("masvs"))}</span>']
             if f.get("maswe"):
@@ -1707,14 +2112,70 @@ def _render_findings_section_html(
             note = dict(_default_finding_notes(f))
             custom = notes_map.get(fid)
             if isinstance(custom, dict):
-                for key in ("what_is_wrong", "how_it_fails", "how_to_fix", "how_to_verify", "business_impact", "code_example"):
+                for key in (
+                    "what_is_wrong",
+                    "how_it_fails",
+                    "how_to_fix",
+                    "how_to_verify",
+                    "business_impact",
+                    "code_example",
+                    "difficulty",
+                    "likelihood",
+                    "cvss_score",
+                    "cvss_vector",
+                    "reproduction_steps",
+                    "references",
+                ):
                     if custom.get(key):
                         note[key] = custom[key]
 
             detected_by = ", ".join(str(t) for t in (f.get("source_tools") or [])) or "unknown"
+            rating_row = ""
+            if note.get("difficulty") or note.get("likelihood") or note.get("cvss_score") or note.get("cvss_vector"):
+                left_bits = []
+                if note.get("difficulty"):
+                    left_bits.append(f"Difficulty: {note['difficulty']}")
+                if note.get("likelihood"):
+                    left_bits.append(f"Likelihood: {note['likelihood']}")
+                cvss_bits = []
+                if note.get("cvss_score"):
+                    cvss_bits.append(str(note["cvss_score"]))
+                if note.get("cvss_vector"):
+                    cvss_bits.append(f'<code>{_esc(note["cvss_vector"])}</code>')
+                left_html = _esc(" | ".join(left_bits)) if left_bits else "Not rated"
+                right_html = " ".join(cvss_bits) if cvss_bits else "Not scored"
+                rating_row = f'<tr><th>Exploit Rating</th><td>{left_html}</td><th>CVSS</th><td>{right_html}</td></tr>'
+
             impact_row = (
                 f'<tr><th>Why it matters</th><td>{_esc(note["business_impact"])}</td></tr>'
                 if note.get("business_impact")
+                else ""
+            )
+            steps = note.get("reproduction_steps") or []
+            steps_row = (
+                '<tr><th>Reproduction Steps</th><td><ol class="poc-steps">'
+                + "".join(f"<li>{_esc(s)}</li>" for s in steps)
+                + "</ol></td></tr>"
+                if steps
+                else ""
+            )
+            ref_items: list[str] = []
+            for label in (f.get("masvs"), f.get("maswe"), f.get("cwe")):
+                if label:
+                    ref_items.append(str(label))
+            for mastg_id in f.get("mastg") or []:
+                if mastg_id:
+                    ref_items.append(str(mastg_id))
+            ref_doc = str((f.get("remediation") or {}).get("reference_doc") or "").strip()
+            if ref_doc:
+                ref_items.append(ref_doc)
+            for custom_ref in note.get("references") or []:
+                if custom_ref:
+                    ref_items.append(str(custom_ref))
+            dedup_refs = list(dict.fromkeys(ref_items))
+            refs_row = (
+                f'<tr><th>References</th><td>{_esc(", ".join(dedup_refs))}</td></tr>'
+                if dedup_refs
                 else ""
             )
             code_html = (
@@ -1725,6 +2186,7 @@ def _render_findings_section_html(
             )
             evidence = str(f.get("evidence") or "").strip()
             evidence_html = (
+                f'<div class="code-label">Technical Evidence</div>'
                 f'<pre class="evidence">{_esc(evidence)}</pre>'
                 if evidence
                 else ""
@@ -1742,7 +2204,8 @@ def _render_findings_section_html(
                 else ""
             )
             card_html = (
-                f'<article class="finding-card" style="border-color:{border_color}">'
+                f'<article class="finding-card" id="finding-{_esc(fid)}" style="border-color:{border_color}">'
+                '<div class="finding-top">'
                 '<div class="finding-head">'
                 f'{_severity_badge_html(sev)} '
                 f'<span class="pill">{_esc(fid)}</span> '
@@ -1750,32 +2213,32 @@ def _render_findings_section_html(
                 f'<span class="pill">{_esc(fix_label)}</span>'
                 f'<div class="finding-title-line">{_esc(f.get("title"))}</div>'
                 '</div>'
+                '<table class="finding-spec">'
+                f'<tr><th>Platform / Layer</th><td>{_esc(f.get("platform"))} / {_esc(f.get("layer"))}</td>'
+                f'<th>Confidence / Triage</th><td>{_esc(f.get("confidence"))} / {_esc(triage.get("status") or "untriaged")}</td></tr>'
+                f'<tr><th>Remediation Tier</th><td>{_esc(fix_label)}</td>'
+                f'<th>Detected by:</th><td>{_esc(detected_by)}</td></tr>'
+                f'{rating_row}'
+                f'<tr><th>Affected Location</th><td colspan="3" class="loc-cell"><code>{_format_location_html(f.get("location") or {})}</code></td></tr>'
+                f'<tr><th>Mapped Standards</th><td colspan="3">{"".join(pills)}</td></tr>'
+                '</table>'
+                '</div>'
                 '<div class="finding-body">'
-                f'<div class="finding-meta">Platform: <strong>{_esc(f.get("platform"))}</strong> | '
-                f'Layer: <strong>{_esc(f.get("layer"))}</strong> | '
-                f'Confidence: <strong>{_esc(f.get("confidence"))}</strong> | '
-                f'Triage: <strong>{_esc(triage.get("status") or "untriaged")}</strong> | '
-                f'Detected by: <strong>{_esc(detected_by)}</strong></div>'
-                f'<div class="finding-meta">Location: <code>{_esc(loc_text)}</code></div>'
-                f'<div class="finding-meta">{"".join(pills)}</div>'
                 '<table class="notes-grid">'
                 f'<tr><th>What is wrong</th><td>{_esc(note["what_is_wrong"])}</td></tr>'
                 f"{impact_row}"
                 f'<tr><th>How it fails</th><td>{_esc(note["how_it_fails"])}</td></tr>'
+                f"{steps_row}"
                 f'<tr><th>How to fix</th><td>{_esc(note["how_to_fix"])}</td></tr>'
                 f'<tr><th>How to verify</th><td>{_esc(note["how_to_verify"])}</td></tr>'
+                f"{refs_row}"
                 '</table>'
                 f"{code_html}"
                 f"{evidence_html}"
                 f"{proof_html}"
                 '</div></article>'
             )
-            if idx == 0:
-                lead = "<h2>Detailed Technical Findings</h2>" if section_heading_pending else ""
-                section_heading_pending = False
-                blocks.append(f'<div class="no-break">{lead}{group_heading}{card_html}</div>')
-            else:
-                blocks.append(card_html)
+            blocks.append(card_html)
     blocks.append("</section>")
     return "".join(blocks)
 
@@ -1818,12 +2281,12 @@ def _render_appendices_html(doc: dict[str, Any]) -> str:
         app_a_body = '<div class="note-box">No findings were dismissed as false positives during triage.</div>'
 
     return (
-        '<section class="section-block">'
+        '<section class="section-block" id="sec-appendix-a">'
         '<h2>Appendix A: Dismissed and False Positives Audit Trail</h2>'
         f"{app_a_body}"
         '</section>'
-        '<section class="section-block no-break">'
-        '<h2>Appendix B: Methodology and Standards</h2>'
+        '<div id="sec-appendix-b"></div>'
+        '<section class="section-block no-break"><h2>Appendix B: Methodology and Standards</h2>'
         '<p>This assessment maps findings against OWASP MASVS v2.1.0, MASWE v1.0.0, and MASTG v2.0.0. '
         'Secret values are redacted to prefix, suffix, and a 12-character SHA-256 fingerprint prior to report generation. '
         'All counts and posture scores are calculated directly from the findings JSON without synthetic metrics.</p>'
@@ -1836,6 +2299,33 @@ def _render_appendices_html(doc: dict[str, Any]) -> str:
         '<tr><td>Tier 2 (Guided)</td><td>Code refactors requiring migration review and explicit developer confirmation before editing.</td></tr>'
         '<tr><td>Tier 3 (Human)</td><td>Credential rotation, backend architecture, certificate pinning, or attestation work requiring human ownership.</td></tr>'
         '</tbody></table>'
+        '</section>'
+        '<section class="section-block no-break" id="sec-appendix-c">'
+        '<h2>Appendix C: Severity and Exploit Difficulty Definitions</h2>'
+        '<table class="data-table data-table-compact">'
+        '<thead><tr><th class="nowrap">Severity</th><th>Mobile Security Impact Criteria</th></tr></thead>'
+        '<tbody>'
+        f'<tr><td class="nowrap">{_severity_badge_html("critical")}</td><td>Immediate risk of account takeover, exposed production secrets, remote code execution, or full bypass of authentication or TLS on default devices.</td></tr>'
+        f'<tr><td class="nowrap">{_severity_badge_html("high")}</td><td>Serious risk to user data, session tokens, or backend APIs, such as broken certificate checks, unencrypted sensitive storage, or exploitable exported components.</td></tr>'
+        f'<tr><td class="nowrap">{_severity_badge_html("medium")}</td><td>Meaningful weakness that requires specific conditions, user action, or a nearby attacker, such as leftover dev URLs, broad permissions, or weak crypto defaults.</td></tr>'
+        f'<tr><td class="nowrap">{_severity_badge_html("low")}</td><td>Limited direct impact or defense-in-depth gap, such as missing binary flags or minor configuration hardening items.</td></tr>'
+        f'<tr><td class="nowrap">{_severity_badge_html("info")}</td><td>Observation, inventory note, or manual follow-up item with no confirmed direct vulnerability.</td></tr>'
+        '</tbody></table>'
+        '<h3>Exploit Difficulty Definitions</h3>'
+        '<table class="data-table data-table-compact">'
+        '<thead><tr><th class="nowrap">Difficulty</th><th>Required Attacker Effort</th></tr></thead>'
+        '<tbody>'
+        '<tr><td class="nowrap"><strong>Low</strong></td><td>Trivial to trigger with standard tools, a malicious link, or unprivileged network access.</td></tr>'
+        '<tr><td class="nowrap"><strong>Medium</strong></td><td>Needs moderate skill, specific app state, local access, or chained conditions to trigger.</td></tr>'
+        '<tr><td class="nowrap"><strong>High</strong></td><td>Needs advanced skills, root or jailbreak access, custom tooling, or rare timing conditions.</td></tr>'
+        '</tbody></table>'
+        '<div class="note-box">'
+        '<strong>Triage and Resolution Status:</strong> '
+        'Confirmed items were verified directly in the build or source. '
+        'Needs manual check items need source code, server access, or authorized runtime testing to confirm. '
+        'Verified fixed items passed post-fix build and rescan checks. '
+        'Escalated items require owner action such as key rotation or backend changes.'
+        '</div>'
         '</section>'
     )
 
@@ -1859,7 +2349,7 @@ def _render_attack_chains_html(doc: dict[str, Any]) -> str:
             "</li>"
         )
     return (
-        '<section class="section-block">'
+        '<section class="section-block" id="sec-attack-chains">'
         '<h2>Correlated Attack Chains</h2>'
         '<p>These issues combine two separate weaknesses (such as an exported entry point and an unsafe data flow) into a realistic attack path. Fix them first.</p>'
         f'<ul>{"".join(items)}</ul>'
@@ -1891,7 +2381,7 @@ def _render_cve_summary_html(doc: dict[str, Any]) -> str:
             "</tr>"
         )
     return (
-        '<section class="section-block">'
+        '<section class="section-block" id="sec-cves">'
         '<h2>Known CVEs and Vulnerable Libraries</h2>'
         '<table class="data-table data-table-compact data-table-fixed">'
         '<colgroup><col style="width:13%"><col style="width:10%"><col style="width:28%">'
@@ -1919,37 +2409,85 @@ def render_html_report(
     posture = compute_risk_posture(safe_doc)
     logo_uri = _encode_logo_data_uri(logo_svg)
 
-    sections: list[str] = [_render_cover_html(safe_doc, profile, safe_branding, logo_uri)]
+    body_sections: list[str] = []
+    toc_entries: list[tuple[str, str]] = []
+
     if profile == "executive":
-        sections.append(_render_executive_section_html(safe_doc, posture, safe_branding, safe_narrative))
+        body_sections.append(_render_executive_section_html(safe_doc, posture, safe_branding, safe_narrative))
+        toc_entries.append(("sec-executive", "Executive Summary and Risk Scorecard"))
+        pos_html = _render_positive_controls_html(safe_narrative)
+        if pos_html:
+            body_sections.append(f'<section class="section-block">{pos_html}</section>')
         chains_html = _render_attack_chains_html(safe_doc)
         if chains_html:
-            sections.append(chains_html)
-        sections.append(_render_roadmap_section_html(safe_doc, safe_narrative))
-        sections.append(_render_remediation_section_html(safe_doc, posture))
-        sections.append(_render_executive_highlights_html(safe_doc))
+            body_sections.append(chains_html)
+            toc_entries.append(("sec-attack-chains", "Correlated Attack Chains"))
+        roadmap_html = _render_roadmap_section_html(safe_doc, safe_narrative)
+        if roadmap_html:
+            body_sections.append(roadmap_html)
+            toc_entries.append(("sec-roadmap", "Prioritized Fix Plan"))
+        rem_html = _render_remediation_section_html(safe_doc, posture)
+        if rem_html:
+            body_sections.append(rem_html)
+            toc_entries.append(("sec-remediation", "Remediation Progress Summary"))
+        body_sections.append(_render_executive_highlights_html(safe_doc))
+        toc_entries.append(("sec-highlights", "Priority Risk Highlights"))
     elif profile == "compliance":
-        sections.append(_render_compliance_matrix_html(safe_doc, posture, include_chart=True))
+        body_sections.append(_render_compliance_matrix_html(safe_doc, posture, include_chart=True))
+        toc_entries.append(("sec-compliance", "OWASP MASVS v2.1.0 Compliance Matrix"))
         cve_html = _render_cve_summary_html(safe_doc)
         if cve_html:
-            sections.append(cve_html)
-        sections.append(_render_remediation_section_html(safe_doc, posture))
-        sections.append(_render_coverage_section_html(safe_doc, safe_narrative))
-        sections.append(_render_appendices_html(safe_doc))
+            body_sections.append(cve_html)
+            toc_entries.append(("sec-cves", "Known CVEs and Vulnerable Libraries"))
+        rem_html = _render_remediation_section_html(safe_doc, posture)
+        if rem_html:
+            body_sections.append(rem_html)
+            toc_entries.append(("sec-remediation", "Remediation Progress Summary"))
+        body_sections.append(_render_coverage_section_html(safe_doc, safe_narrative))
+        toc_entries.append(("sec-scope", "Assessment Scope and Coverage Gaps"))
+        body_sections.append(_render_appendices_html(safe_doc))
+        toc_entries.append(("sec-appendix-a", "Appendix A: Dismissed and False Positives Audit Trail"))
+        toc_entries.append(("sec-appendix-b", "Appendix B: Methodology and Standards"))
+        toc_entries.append(("sec-appendix-c", "Appendix C: Severity and Exploit Difficulty Definitions"))
     else:
-        sections.append(_render_executive_section_html(safe_doc, posture, safe_branding, safe_narrative))
+        body_sections.append(_render_executive_section_html(safe_doc, posture, safe_branding, safe_narrative))
+        toc_entries.append(("sec-executive", "Executive Summary and Risk Scorecard"))
         chains_html = _render_attack_chains_html(safe_doc)
         if chains_html:
-            sections.append(chains_html)
-        sections.append(_render_roadmap_section_html(safe_doc, safe_narrative))
-        sections.append(_render_remediation_section_html(safe_doc, posture))
-        sections.append(_render_coverage_section_html(safe_doc, safe_narrative))
-        sections.append(_render_compliance_matrix_html(safe_doc, posture, include_chart=False))
+            body_sections.append(chains_html)
+            toc_entries.append(("sec-attack-chains", "Correlated Attack Chains"))
+        roadmap_html = _render_roadmap_section_html(safe_doc, safe_narrative)
+        if roadmap_html:
+            body_sections.append(roadmap_html)
+            toc_entries.append(("sec-roadmap", "Prioritized Fix Plan"))
+        rem_html = _render_remediation_section_html(safe_doc, posture)
+        if rem_html:
+            body_sections.append(rem_html)
+            toc_entries.append(("sec-remediation", "Remediation Progress Summary"))
+        body_sections.append(_render_coverage_section_html(safe_doc, safe_narrative))
+        toc_entries.append(("sec-scope", "Assessment Scope and Coverage Gaps"))
+        body_sections.append(_render_compliance_matrix_html(safe_doc, posture, include_chart=False))
+        toc_entries.append(("sec-compliance", "OWASP MASVS v2.1.0 Compliance Matrix"))
         cve_html = _render_cve_summary_html(safe_doc)
         if cve_html:
-            sections.append(cve_html)
-        sections.append(_render_findings_section_html(safe_doc, safe_narrative))
-        sections.append(_render_appendices_html(safe_doc))
+            body_sections.append(cve_html)
+            toc_entries.append(("sec-cves", "Known CVEs and Vulnerable Libraries"))
+        index_html = _render_findings_index_html(safe_doc)
+        if index_html:
+            body_sections.append(index_html)
+            toc_entries.append(("sec-findings-index", "Summary of Findings"))
+        body_sections.append(_render_findings_section_html(safe_doc, safe_narrative))
+        toc_entries.append(("sec-findings", "Detailed Technical Findings"))
+        body_sections.append(_render_appendices_html(safe_doc))
+        toc_entries.append(("sec-appendix-a", "Appendix A: Dismissed and False Positives Audit Trail"))
+        toc_entries.append(("sec-appendix-b", "Appendix B: Methodology and Standards"))
+        toc_entries.append(("sec-appendix-c", "Appendix C: Severity and Exploit Difficulty Definitions"))
+
+    sections: list[str] = [
+        _render_cover_html(safe_doc, profile, safe_branding, logo_uri),
+        _render_document_control_and_toc_html(safe_doc, posture, safe_branding, safe_narrative, toc_entries),
+        *body_sections,
+    ]
 
     page_title = f"Bullet Security Report: {safe_branding['app_name']}"
     return (
@@ -2359,8 +2897,22 @@ def _draw_stdlib_scorecard(
     canvas.fill_rect(canvas.margin_x, meta_y, canvas.content_w, meta_h, SEVERITY_RGB["tint"])
     canvas.stroke_rect(canvas.margin_x, meta_y, canvas.content_w, meta_h, SEVERITY_RGB["border"])
     platforms = ", ".join(doc.get("platforms_detected") or []) or "Not detected"
-    canvas.text(canvas.margin_x + 8, meta_y + 20, f"Assessor: {branding['assessor']}  |  Date: {doc.get('generated_at', '')}", font="F1", size=8.0)
-    canvas.text(canvas.margin_x + 8, meta_y + 8, f"Platforms: {platforms}  |  Mode: {doc.get('input_mode', 'source')}  |  Target: {str(doc.get('target', ''))[:64]}", font="F3", size=7.2, rgb=SEVERITY_RGB["muted"])
+    verdict_label, _verdict_hex = _release_verdict(posture)
+    canvas.text(
+        canvas.margin_x + 8,
+        meta_y + 20,
+        f"Assessor: {branding['assessor']}  |  Report v{branding['report_version'].lstrip('v')}  |  Date: {doc.get('generated_at', '')}",
+        font="F1",
+        size=8.0,
+    )
+    canvas.text(
+        canvas.margin_x + 8,
+        meta_y + 8,
+        f"Platforms: {platforms}  |  Mode: {doc.get('input_mode', 'source')}  |  Target: {_display_target(doc.get('target') or '')[:64]}",
+        font="F3",
+        size=7.2,
+        rgb=SEVERITY_RGB["muted"],
+    )
     canvas.y = meta_y - 12.0
 
     # Risk score box + severity pills
@@ -2370,7 +2922,7 @@ def _draw_stdlib_scorecard(
     canvas.fill_rect(canvas.margin_x, box_y, score_w, box_h, SEVERITY_RGB["slate"])
     canvas.text(canvas.margin_x + 10, box_y + 39, "SECURITY POSTURE", font="F2", size=7.2, rgb=(0.886, 0.910, 0.941))
     canvas.text(canvas.margin_x + 10, box_y + 17, f"{posture['score']}/100  ({posture['grade']})", font="F2", size=16.0, rgb=SEVERITY_RGB["white"])
-    canvas.text(canvas.margin_x + 10, box_y + 6, f"Open: {posture['open_counts']['total']} finding(s)", font="F1", size=7.6, rgb=(0.996, 0.843, 0.667))
+    canvas.text(canvas.margin_x + 10, box_y + 6, f"{verdict_label} | Open: {posture['open_counts']['total']}", font="F1", size=7.1, rgb=(0.996, 0.843, 0.667))
 
     rx = canvas.margin_x + score_w + 10.0
     rw = canvas.content_w - score_w - 10.0
@@ -2697,6 +3249,11 @@ def write_stdlib_pdf(
             f"Coverage gaps: {'; '.join(gaps) if gaps else 'None recorded.'}",
             size=8.4,
         )
+        positive_controls = safe_narrative.get("positive_controls") or []
+        if positive_controls:
+            canvas.section_heading("Positive Controls Checked")
+            for item in positive_controls:
+                canvas.paragraph(f"* {item}", size=8.3)
 
     if profile == "executive":
         canvas.section_heading("Priority Risk Highlights")
@@ -2977,6 +3534,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--client", default="", help="Client or organization name for cover metadata.")
     parser.add_argument("--app-name", default="", help="Application display name.")
     parser.add_argument("--app-version", default="", help="Application version string.")
+    parser.add_argument("--report-version", default="1.0", help="Report document version (default: 1.0).")
     parser.add_argument("--assessor", default="Bullet Security Assessment", help="Assessor name or team.")
     parser.add_argument("--classification", default="Confidential", help="Report classification banner label.")
     parser.add_argument("--html", action="store_true", help="Also write standalone print-ready HTML beside the PDF.")
@@ -3006,6 +3564,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         "client": args.client,
         "app_name": args.app_name,
         "app_version": args.app_version,
+        "report_version": args.report_version,
         "assessor": args.assessor,
         "classification": args.classification,
     }

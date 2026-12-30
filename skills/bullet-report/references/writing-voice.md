@@ -83,6 +83,14 @@ Short sentences win. Explain any security acronym in one plain phrase the first 
     "iOS Runner enables PIE, stack canaries, and ARC.",
     "Android APK is signed with a valid release certificate."
   ],
+  "revision_history": [
+    {
+      "version": "1.0",
+      "date": "2026-12-30",
+      "author": "AppSec Team",
+      "summary": "Initial assessment report."
+    }
+  ],
   "roadmap": [
     {
       "window": "Fix Before Release",
@@ -96,13 +104,26 @@ Short sentences win. Explain any security acronym in one plain phrase the first 
       "what_is_wrong": "Plain summary of the bug and exact file path.",
       "business_impact": "One short line explaining what this means for users or the business.",
       "how_it_fails": "Real attack or failure path in one or two sentences.",
+      "difficulty": "Low",
+      "likelihood": "High",
+      "cvss_score": "7.5",
+      "cvss_vector": "CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:N/A:N",
+      "reproduction_steps": [
+        "Open the target artifact and locate the affected config file.",
+        "Confirm the secret appears in plaintext inside the packaged build."
+      ],
       "how_to_fix": "Exact change needed and who owns it.",
       "how_to_verify": "Exact command or test that proves the bug is fixed.",
+      "references": [
+        "OWASP MASTG-TEST-0209"
+      ],
       "code_example": "// Before: ...\n// After: ..."
     }
   }
 }
 ```
+
+Optional finding metadata (`difficulty`, `likelihood`, `cvss_score`, `cvss_vector`, `reproduction_steps`, `references`) is shown only when supplied. Leave CVSS fields empty unless you actually calculated the score and vector from verified facts. Never invent ratings, scores, or citations.
 
 ## 3. Corporate Executive Voice (`executive_summary`, `key_decisions`)
 

@@ -995,6 +995,105 @@ class TestGenerateReport(unittest.TestCase):
         self.assertIn('<td class="nowrap">Authentication</td>', html_out)
         self.assertEqual(self.mod.lint_antislop_text("These issues combine two separate weaknesses (such as an exported entry point and an unsafe data flow) into a realistic attack path. Fix them first."), [])
 
+    def test_consulting_report_structure_and_internal_links(self) -> None:
+        doc = _make_document(target="/Users/alice/dev/ezurance-sandbox-2.1.19-201029.apk")
+        narrative = {
+            "executive_summary": ["The release scored 70/100. Fix one critical item before launch."],
+            "key_decisions": ["Block release until cleartext HTTP is disabled."],
+            "positive_controls": ["Android release build disables automatic backups."],
+            "revision_history": [
+                {
+                    "version": "1.2",
+                    "date": "2026-12-30",
+                    "author": "Bullet AppSec",
+                    "summary": "Initial deep assessment delivery.",
+                }
+            ],
+            "finding_notes": {
+                "BLT-0001": {
+                    "what_is_wrong": "Cleartext HTTP traffic is allowed.",
+                    "business_impact": "Attackers on public Wi-Fi could read login traffic.",
+                    "how_it_fails": "Requests leave the phone without TLS encryption.",
+                    "how_to_fix": "Disable cleartext traffic in network security config.",
+                    "how_to_verify": "Confirm plain HTTP calls fail and HTTPS succeeds.",
+                    "difficulty": "Low",
+                    "likelihood": "High",
+                    "cvss_score": "7.4",
+                    "cvss_vector": "CVSS:3.1/AV:A/AC:L/PR:N/UI:N/S:U/C:H/I:L/A:N",
+                    "reproduction_steps": [
+                        "Inspect AndroidManifest.xml in the decoded APK.",
+                        "Confirm usesCleartextTraffic is set to true.",
+                    ],
+                    "references": ["OWASP MASTG-TEST-0235"],
+                }
+            },
+        }
+        html_out = self.mod.render_html_report(
+            doc,
+            profile="full",
+            branding={"client": "Acme", "app_name": "Demo", "report_version": "1.2"},
+            narrative=narrative,
+        )
+        # Target home path sanitized to basename on archive files.
+        self.assertNotIn("/Users/alice/dev/", html_out)
+        self.assertIn("ezurance-sandbox-2.1.19-201029.apk", html_out)
+        self.assertEqual(self.mod._display_target("/home/bob/projects/mobile-app"), "~/projects/mobile-app")
+        self.assertEqual(
+            self.mod._display_target("/Users/alice/<script>x</script>"),
+            "/Users/alice/<script>x</script>",
+        )
+
+        # Consulting sections & polish checks.
+        for marker in (
+            "Document Control",
+            "Revision History",
+            "Initial deep assessment delivery.",
+            "Table of Contents",
+            "Hold Release",
+            "Analysis Work Packages",
+            "WP1: Static Code and Config Analysis",
+            "WP5: Dynamic Runtime Analysis",
+            "Summary of Findings",
+            '<th class="nowrap">Domain</th>',
+            "Reproduction Steps",
+            "CVSS:3.1/AV:A/AC:L/PR:N/UI:N/S:U/C:H/I:L/A:N",
+            "Difficulty: Low | Likelihood: High",
+            "Technical Evidence",
+            "Appendix C: Severity and Exploit Difficulty Definitions",
+            "Exploit Difficulty Definitions",
+            "positive-box",
+        ):
+            self.assertIn(marker, html_out)
+
+        # No external http(s) links and every internal href="#..." resolves to a real id="...".
+        self.assertIsNone(re.search(r'\bhref\s*=\s*["\']https?://', html_out, re.I))
+        ids = set(re.findall(r'\bid="([^"]+)"', html_out))
+        hrefs = re.findall(r'\bhref="#([^"]+)"', html_out)
+        self.assertTrue(hrefs)
+        for target_id in hrefs:
+            self.assertIn(target_id, ids, f"Broken internal anchor href='#{target_id}'")
+
+        # Ensure consulting prose fields are linted while cvss_vector/references are skipped.
+        bad_nar = self.mod._redact_narrative(
+            {
+                "revision_history": [
+                    {"version": "1.0", "date": "2026-12-30", "author": "Team", "summary": "A seamless update."}
+                ],
+                "finding_notes": {
+                    "BLT-0001": {
+                        "reproduction_steps": ["Use a robust proxy check."],
+                        "cvss_vector": "CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:N/A:N",
+                        "references": ["TBD internal ref"],
+                    }
+                },
+            }
+        )
+        violations = self.mod._lint_report_copy(bad_nar, {"client": "Acme"})
+        sources = {v["source"] for v in violations}
+        self.assertIn("revision_history[0].summary", sources)
+        self.assertIn("finding_notes.BLT-0001.reproduction_steps[0]", sources)
+        self.assertFalse(any("cvss_vector" in s or "references" in s for s in sources))
+
 
 if __name__ == "__main__":
     unittest.main()

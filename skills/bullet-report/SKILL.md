@@ -14,7 +14,7 @@ Generate hardened, dual-voice PDF security deliverables from verified `.bullet/b
    - `full` (default): complete engineering and sponsor deliverable.
    - `executive`: concise leadership and release-readiness brief.
    - `compliance`: OWASP MASVS v2.1.0 + MASWE v1.0.0 matrix, scope, and appendices.
-3. Gather optional flags: `--client`, `--app-name`, `--app-version`, `--assessor`, `--classification`, `--html`, and `--engine`.
+3. Gather optional flags: `--client`, `--app-name`, `--app-version`, `--report-version`, `--assessor`, `--classification`, `--html`, and `--engine`.
 
 ## Load References First
 
@@ -25,7 +25,7 @@ Read [report-structure.md](references/report-structure.md) and [writing-voice.md
 Run **Draft -> Antislop Audit -> Final** before generating the PDF. Use short sentences, active voice, and everyday words everyone can read on the first try:
 
 - **`executive_summary`, `key_decisions`, `roadmap`, and `positive_controls` (Plain Business Voice):** Lead with the score, what could go wrong for users or the business, what must wait before launch, what already passed, and who owns each next step. Leave out raw code, stack traces, and unmeasured claims.
-- **`finding_notes` keyed by finding ID (Plain Engineering Voice):** Fill `what_is_wrong`, `business_impact`, `how_it_fails`, `how_to_fix`, `how_to_verify`, and optional `code_example` with exact paths, concrete failure steps, real fixes, and test commands.
+- **`finding_notes` keyed by finding ID (Plain Engineering Voice):** Fill `what_is_wrong`, `business_impact`, `how_it_fails`, `how_to_fix`, `how_to_verify`, and optional `code_example`, `difficulty`, `likelihood`, `cvss_score`, `cvss_vector`, `reproduction_steps`, and `references` with verified details only. Never invent CVSS scores.
 - **Deterministic fallback:** Omit `--narrative` only when measured-only fallback text is intended.
 
 During the audit pass, cut em dashes, spaced double hyphens, AI buzzwords, stiff jargon (see [writing-voice.md](references/writing-voice.md)), emoji headings, chatbot phrasing, and placeholders.

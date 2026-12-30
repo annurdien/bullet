@@ -321,7 +321,7 @@ def _make_finding(
     )
     return {
         "rule_id": str(rule_id),
-        "title": _clean_text(title, limit=200, extra_secrets=extra_secrets) or str(rule_id),
+        "title": _clean_mobsf_title(title, limit=200, extra_secrets=extra_secrets) or str(rule_id),
         "severity": severity,
         "confidence": confidence if confidence in ("high", "medium", "low") else "medium",
         "platform": platform,
@@ -816,8 +816,12 @@ _PASSING_HARDENING_PHRASES = (
 )
 
 
-def _clean_mobsf_title(title: str) -> str:
-    text = _clean_text(title, limit=240)
+def _clean_mobsf_title(
+    title: str,
+    limit: int = 200,
+    extra_secrets: Sequence[str] = (),
+) -> str:
+    text = _clean_text(title, limit=limit, extra_secrets=extra_secrets)
     # MobSF sometimes joins text directly to '[' such as "found[android:name=...".
     text = re.sub(r"([A-Za-z0-9])\[", r"\1 [", text)
     # Collapse duplicate leading words emitted by MobSF (e.g. "Binary Binary uses...").
@@ -1045,10 +1049,17 @@ def _extract_binary_analysis_findings(
                 _record_pass(f"{title_prefix} {check_name.replace('_', ' ')} enabled ({Path(target_file).name})")
                 continue
             desc = check_val.get("description") or f"Binary hardening issue: {check_name}"
+            clean_check = check_name.replace("_", " ").strip()
+            if clean_check.lower() == title_prefix.lower() or clean_check.lower().startswith(title_prefix.lower() + " "):
+                item_title = clean_check
+            elif " " in clean_check and len(clean_check) > 18:
+                item_title = clean_check
+            else:
+                item_title = f"{title_prefix} {clean_check} check"
             findings.append(
                 _make_finding(
                     rule_id=f"{rule_prefix}_{check_name}",
-                    title=f"{title_prefix} {check_name.replace('_', ' ')} check",
+                    title=item_title,
                     severity=severity,
                     confidence="high",
                     platform=platform,

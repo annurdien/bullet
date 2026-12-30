@@ -6,9 +6,9 @@ Use this reference when running `skills/bullet-report/scripts/generate_report.py
 
 | Profile | Best Audience | Sections Included |
 | :--- | :--- | :--- |
-| `full` *(default)* | Engineering leads, AppSec teams, and executive sponsors needing one complete artifact | Cover page, Executive Summary & Risk Scorecard (with inline SVG Severity Distribution chart), Prioritized Fix Plan, Remediation Progress Summary (when fixes exist), Assessment Scope & Coverage/Gaps table (plus Positive Controls Checked when provided), OWASP MASVS v2.1.0 8-Category Compliance Matrix, Detailed Technical Findings grouped by severity (with business impact, optional fix code example, redacted evidence, and verification proof), Appendix A (Dismissed / False Positives Audit Trail), Appendix B (Methodology & Standards). |
-| `executive` | Leadership, founders, product owners, and board briefings | Cover page, Executive Summary & Risk Scorecard, Prioritized Fix Plan, Remediation Progress Summary (when fixes exist), and Critical/High Executive Highlights. Omits low-level code excerpts and full compliance appendices. |
-| `compliance` | Auditors, GRC teams, and third-party vendor security reviews | Cover page, OWASP MASVS v2.1.0 + MASWE v1.0.0 Compliance Matrix (with chart), Remediation Progress Summary, Assessment Scope & Coverage/Gaps table, and Appendices A & B. |
+| `full` *(default)* | Engineering leads, AppSec teams, and executive sponsors needing one complete artifact | Cover page (sanitized target path), Document Control, Revision History, clickable Table of Contents, Executive Summary and Risk Scorecard (with Release Readiness verdict and inline SVG charts), Correlated Attack Chains, Prioritized Fix Plan, Remediation Progress Summary (when fixes exist), Assessment Scope, Analysis Work Packages, Coverage Gaps, Positive Controls Checked, OWASP MASVS v2.1.0 8-Category Compliance Matrix, Known CVEs table, Master Summary of Findings Index, Detailed Technical Findings cards (specification grid, optional exploit rating/CVSS, reproduction steps, references, fix example, redacted evidence, verification proof), Appendix A (Dismissed / False Positives Audit Trail), Appendix B (Methodology and Standards), Appendix C (Severity and Exploit Difficulty Definitions). |
+| `executive` | Leadership, founders, product owners, and board briefings | Cover page, Document Control, Revision History, clickable Table of Contents, Executive Summary and Risk Scorecard (with Release Readiness verdict), Positive Controls Checked (when provided), Correlated Attack Chains, Prioritized Fix Plan, Remediation Progress Summary (when fixes exist), and Priority Risk Highlights. Omits low-level code excerpts and full compliance appendices. |
+| `compliance` | Auditors, GRC teams, and third-party vendor security reviews | Cover page, Document Control, Revision History, clickable Table of Contents, OWASP MASVS v2.1.0 + MASWE v1.0.0 Compliance Matrix (with chart), Known CVEs table, Remediation Progress Summary, Assessment Scope, Analysis Work Packages, Coverage Gaps, Positive Controls Checked, and Appendices A, B, and C. |
 
 ## 2. Exact CLI Invocation and Branding Flags
 
@@ -23,6 +23,7 @@ python3 scripts/generate_report.py \
   --client "Acme Health" \
   --app-name "Acme Mobile" \
   --app-version "4.2.1 (4210)" \
+  --report-version "1.0" \
   --assessor "AppSec Team" \
   --classification "Confidential" \
   --html \
@@ -38,6 +39,7 @@ Flag reference:
 - `--client`: client or organization name displayed on the cover (default when omitted: `Unspecified Client`).
 - `--app-name`: application display name (default: target directory/artifact basename).
 - `--app-version`: version string such as `4.2.1 (4210)` (default: `Not specified`).
+- `--report-version`: report document version shown on the cover and Document Control page (default: `1.0`).
 - `--assessor`: assessor name or team (default: `Bullet Security Assessment`).
 - `--classification`: cover banner classification label (default: `Confidential`).
 - `--html`: also save the standalone, CSP-hardened HTML alongside the PDF.

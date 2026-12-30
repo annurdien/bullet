@@ -1256,6 +1256,28 @@ class TestMobSFDepthLevels(unittest.TestCase):
         depth, mf, mgs, timeout = mobsf_client._resolve_depth_params(args)
         self.assertEqual((depth, mf, mgs, timeout), ("deep", 77, 50, 300.0))
 
+    def test_binary_analysis_avoids_duplicate_prefix_and_check_suffix(self) -> None:
+        raw_report = {
+            "app_name": "TitleDemo",
+            "file_name": "titledemo.ipa",
+            "binary_analysis": {
+                "findings": {
+                    "Binary uses weak encryption": {
+                        "severity": "high",
+                        "description": "Weak cipher usage detected.",
+                    },
+                    "nx": {
+                        "severity": "high",
+                        "description": "NX bit missing.",
+                    },
+                }
+            },
+        }
+        findings = mobsf_client._extract_binary_analysis_findings(raw_report, "ios", ())
+        titles = {f["rule_id"]: f["title"] for f in findings}
+        self.assertEqual(titles["mobsf_binary_Binary uses weak encryption"], "Binary uses weak encryption")
+        self.assertEqual(titles["mobsf_binary_nx"], "Binary nx check")
+
 
 if __name__ == "__main__":
     unittest.main()
