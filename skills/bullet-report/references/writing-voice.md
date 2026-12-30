@@ -1,6 +1,6 @@
 # Writing Voice and Antislop Copy Guide
 
-Every Bullet narrative, executive summary, triage rationale, remediation note, and report paragraph follows strict anti-AI-slop rules and separates **Corporate Executive Voice** from **Plain-Spoken Engineering Voice**. Pass `--strict-copy` to `generate_report.py` to enforce the automated linter before producing a deliverable.
+Every Bullet narrative, assessment overview, triage rationale, remediation note, and report paragraph follows strict anti-AI-slop rules and separates **Leadership and Business Voice** from **Plain-Spoken Engineering Voice**. Pass `--strict-copy` to `generate_report.py` to enforce the automated linter before producing a deliverable.
 
 ## 1. Automated Antislop Rules
 
@@ -71,7 +71,7 @@ Short sentences win. Explain any security acronym in one plain phrase the first 
 
 ```json
 {
-  "executive_summary": [
+  "assessment_overview": [
     "First plain business paragraph covering the score, what could go wrong, and whether launch should wait.",
     "Second paragraph covering fix progress, timing, and what was not tested."
   ],
@@ -125,7 +125,9 @@ Short sentences win. Explain any security acronym in one plain phrase the first 
 
 Optional finding metadata (`difficulty`, `likelihood`, `cvss_score`, `cvss_vector`, `reproduction_steps`, `references`) is shown only when supplied. Leave CVSS fields empty unless you actually calculated the score and vector from verified facts. Never invent ratings, scores, or citations.
 
-## 3. Corporate Executive Voice (`executive_summary`, `key_decisions`)
+## 3. Leadership and Business Voice (`assessment_overview`, `key_decisions`)
+
+Legacy note: `generate_report.py` also accepts `executive_summary` as a fallback alias for `assessment_overview`.
 
 **Audience:** Founders, VPs, product owners, CISOs, legal/compliance stakeholders.
 
@@ -139,7 +141,7 @@ Optional finding metadata (`difficulty`, `likelihood`, `cvss_score`, `cvss_vecto
 - Disclose audit coverage limits plainly (for example, "Dynamic testing was skipped because no staging account was supplied; runtime network behavior remains unverified").
 - Keep raw API names, regexes, and stack traces out of executive paragraphs.
 
-### Before and After (Executive Summary)
+### Before and After (Assessment Overview)
 
 Before (AI slop and wrong register, using a banned U+2014 em dash):
 
@@ -150,7 +152,7 @@ badCertificateCallback that undermine peace of mind. Moving to a next-generation
 robust security posture is a game-changer!
 ```
 
-After (Corporate Executive Voice):
+After (Leadership and Business Voice):
 
 ```text
 The release candidate scored 46/100 (Grade D) with one Critical, two High, and
@@ -219,7 +221,7 @@ After (Plain-Spoken Engineering Voice):
 
 Run this three-step pass before invoking `generate_report.py`:
 
-1. **Draft:** Write `executive_summary`, `key_decisions`, and `finding_notes` strictly from verified entries in `.bullet/bullet-findings.json` and real triage notes.
+1. **Draft:** Write `assessment_overview`, `key_decisions`, and `finding_notes` strictly from verified entries in `.bullet/bullet-findings.json` and real triage notes.
 2. **Audit:** Ask three checks:
    - Are there any em dashes (`U+2014`), spaced double hyphens, buzzwords, emoji headings, chatbot phrases, or placeholders?
    - Does any sentence state a number, date, certification, or impact claim not backed by `bullet-findings.json` or actual source inspection?

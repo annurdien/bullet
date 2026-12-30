@@ -685,12 +685,14 @@ class TestGenerateReport(unittest.TestCase):
                     # Remediation delta shown because verified_fixed == 1
                     self.assertIn("Remediation Progress", html_out)
                     self.assertIn("Verified Fixed", html_out)
+                    self.assertNotIn("Executive Summary", html_out)
                     if profile == "full":
                         self.assertIn("Detailed Technical Findings", html_out)
                         self.assertIn("Appendix A: Dismissed", html_out)
                         self.assertIn("Appendix B: Methodology", html_out)
                     elif profile == "executive":
-                        self.assertIn("Executive", html_out)
+                        self.assertIn("Security Assessment Brief", html_out)
+                        self.assertIn("Assessment Overview", html_out)
                     elif profile == "compliance":
                         self.assertIn("Compliance Matrix", html_out)
                         self.assertIn("MASWE-0026", html_out)
@@ -1093,6 +1095,56 @@ class TestGenerateReport(unittest.TestCase):
         self.assertIn("revision_history[0].summary", sources)
         self.assertIn("finding_notes.BLT-0001.reproduction_steps[0]", sources)
         self.assertFalse(any("cvss_vector" in s or "references" in s for s in sources))
+
+    def test_pentest_style_typography_and_assessment_overview(self) -> None:
+        doc = _make_document(input_mode="binary")
+        narrative = {
+            "assessment_overview": ["The compiled app scored 70/100. Fix one critical issue before launch."],
+            "key_decisions": ["Disable cleartext HTTP before shipping."],
+        }
+        html_out = self.mod.render_html_report(
+            doc,
+            profile="full",
+            branding={"client": "Acme", "app_name": "Wallet"},
+            narrative=narrative,
+        )
+        self.assertNotIn("Executive Summary", html_out)
+        self.assertNotIn("Executive Security Brief", html_out)
+        self.assertNotIn("-apple-system", html_out)
+        for marker in (
+            "Mobile Penetration Testing Report",
+            "Assessment Overview",
+            "The compiled app scored 70/100. Fix one critical issue before launch.",
+            "Black-Box (Compiled Binary)",
+            "Findings by Security Domain and Severity",
+            "Qualitative Risk Matrix (Likelihood vs. Impact)",
+            "finding-section",
+            "background: #F4F6F8;",
+            'Avenir Next',
+            'Helvetica Neue',
+            'Menlo',
+            'font-family="Avenir Next, Helvetica Neue, Liberation Sans, Arial, sans-serif"',
+        ):
+            self.assertIn(marker, html_out)
+
+        # CamelCase soft-wrap preserves HTML entities.
+        wrapped = self.mod._soft_wrap_title_html("ChromeCustomTabsActivitySingleInstance & aB")
+        self.assertIn("Chrome<wbr>Custom<wbr>Tabs<wbr>Activity<wbr>Single<wbr>Instance", wrapped)
+        self.assertIn("&amp;", wrapped)
+
+        # Strict copy linter checks assessment_overview key cleanly.
+        bad_ov = self.mod._redact_narrative({"assessment_overview": ["A seamless build check."]})
+        ov_viols = self.mod._lint_report_copy(bad_ov, {"client": "Acme"})
+        self.assertEqual({v["source"] for v in ov_viols}, {"assessment_overview[0]"})
+
+        # Stdlib PDF also replaces Executive Summary with Assessment Overview.
+        with tempfile.TemporaryDirectory() as tmp:
+            out_pdf = Path(tmp) / "overview.pdf"
+            self.mod.write_stdlib_pdf(doc, out_pdf, profile="executive", narrative=narrative)
+            pdf_bytes = out_pdf.read_bytes()
+            self.assertIn(b"Assessment Overview", pdf_bytes)
+            self.assertIn(b"Security Assessment Brief", pdf_bytes)
+            self.assertNotIn(b"Executive Summary", pdf_bytes)
 
 
 if __name__ == "__main__":

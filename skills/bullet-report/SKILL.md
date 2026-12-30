@@ -1,6 +1,6 @@
 ---
 name: bullet-report
-description: Use when generating a mobile security PDF report, executive summary, OWASP MASVS compliance report, mobile security deliverable, or remediation verification report from .bullet/bullet-findings.json.
+description: Use when generating a mobile security PDF report, assessment overview, OWASP MASVS compliance report, mobile security deliverable, or remediation verification report from .bullet/bullet-findings.json.
 ---
 
 # bullet-report
@@ -24,7 +24,7 @@ Read [report-structure.md](references/report-structure.md) and [writing-voice.md
 
 Run **Draft -> Antislop Audit -> Final** before generating the PDF. Use short sentences, active voice, and everyday words everyone can read on the first try:
 
-- **`executive_summary`, `key_decisions`, `roadmap`, and `positive_controls` (Plain Business Voice):** Lead with the score, what could go wrong for users or the business, what must wait before launch, what already passed, and who owns each next step. Leave out raw code, stack traces, and unmeasured claims.
+- **`assessment_overview`, `key_decisions`, `roadmap`, and `positive_controls` (Plain Business Voice):** Lead with the score, what could go wrong for users or the business, what must wait before launch, what already passed, and who owns each next step. Leave out raw code, stack traces, and unmeasured claims. (`executive_summary` is still accepted as a legacy alias.)
 - **`finding_notes` keyed by finding ID (Plain Engineering Voice):** Fill `what_is_wrong`, `business_impact`, `how_it_fails`, `how_to_fix`, `how_to_verify`, and optional `code_example`, `difficulty`, `likelihood`, `cvss_score`, `cvss_vector`, `reproduction_steps`, and `references` with verified details only. Never invent CVSS scores.
 - **Deterministic fallback:** Omit `--narrative` only when measured-only fallback text is intended.
 
@@ -58,7 +58,7 @@ Before delivering, verify:
 | --- | --- |
 | "Add em dashes or buzzwords for executive polish." | Fails antislop rules. Use plain punctuation and concrete facts. |
 | "Claim SOC 2 ready or 300% improved to reassure leadership." | Unmeasured claims break evidence rules. Report only verified data. |
-| "Paste Kotlin or Swift traces into `executive_summary`." | Executives decide release risk; put code details in `finding_notes`. |
+| "Paste Kotlin or Swift traces into `assessment_overview`." | Leadership decides release risk; put code details in `finding_notes`. |
 | "Drop `--strict-copy` to meet the deadline." | Fix flagged lines and rerun `--strict-copy` to exit `0`. |
 | "Skip the `stdlib` note; a PDF exists." | Verify `%PDF-`, `page_count >= 1`, and always report `engine_used`. |
 
