@@ -1062,6 +1062,29 @@ class TestTriageValidationAndOutputs(unittest.TestCase):
         self.assertEqual(len(deduped), 2)
         self.assertEqual({f["rule_id"] for f in deduped}, {"mobsf_binary_encrypted", "mobsf_binary_rpath"})
 
+    def test_draft_depth_quick_records_coverage_gap(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            inp = _write_json(
+                root / "binary.json",
+                {
+                    "tool": "binary_inspect",
+                    "artifact": "demo.apk",
+                    "platforms_detected": ["android"],
+                    "frameworks": [],
+                    "findings": [],
+                    "gaps": [],
+                },
+            )
+            out_draft = root / "draft.json"
+            doc = normalize_findings.build_draft(
+                target=root / "demo.apk",
+                input_paths=[inp],
+                out_path=out_draft,
+                depth="quick",
+            )
+            self.assertTrue(any("depth=quick" in g for g in doc["coverage"]["gaps"]))
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -24,6 +24,13 @@ DEFAULT_MOBSF_URL = "http://127.0.0.1:8000"
 DEFAULT_TIMEOUT = 120.0
 DEFAULT_MAX_FINDINGS = 200
 MAX_GENERIC_SECRET_FINDINGS = 20
+VALID_DEPTHS = ("quick", "standard", "deep")
+# (max_findings, max_generic_secrets, timeout_seconds)
+DEPTH_DEFAULTS: dict[str, tuple[int, int, float]] = {
+    "quick": (80, 5, 120.0),
+    "standard": (200, 20, 180.0),
+    "deep": (500, 50, 300.0),
+}
 MAX_FILES_PER_CODE_FINDING = 10
 MAX_LOG_SECRET_SAMPLE = 3
 MAX_DESCRIPTION_CHARS = 500
@@ -1577,6 +1584,8 @@ def distill_static_report(
     raw_report: dict[str, Any],
     scorecard: Optional[dict[str, Any]] = None,
     max_findings: int = DEFAULT_MAX_FINDINGS,
+    max_generic_secrets: int = MAX_GENERIC_SECRET_FINDINGS,
+    scan_depth: str = "standard",
 ) -> dict[str, Any]:
     """Distill a raw MobSF static JSON report into a compact, redacted envelope."""
     report = raw_report if isinstance(raw_report, dict) else {}
@@ -1619,15 +1628,15 @@ def distill_static_report(
         else:
             generic_secrets.append(dedupe_key)
 
-    capped_generic_count = max(0, len(generic_secrets) - MAX_GENERIC_SECRET_FINDINGS)
-    kept_generic = generic_secrets[:MAX_GENERIC_SECRET_FINDINGS]
+    capped_generic_count = max(0, len(generic_secrets) - max_generic_secrets)
+    kept_generic = generic_secrets[:max_generic_secrets]
     if filtered_lookup_count:
         gaps.append(
             f"Filtered {filtered_lookup_count} trivial hex or alphabet lookup sequence(s) from generic MobSF secret candidates."
         )
     if capped_generic_count:
         gaps.append(
-            f"Generic MobSF secret candidates capped at {MAX_GENERIC_SECRET_FINDINGS} of {len(generic_secrets)} (structured secrets kept)."
+            f"Generic MobSF secret candidates capped at {max_generic_secrets} of {len(generic_secrets)} (structured secrets kept)."
         )
 
     for raw_secret, file_path, rule in structured_secrets + kept_generic:
@@ -1654,6 +1663,7 @@ def distill_static_report(
         gaps=gaps,
         max_findings=max_findings,
         extra={
+            "scan_depth": scan_depth,
             "permissions_summary": _summarize_permissions(report),
             "domains_summary": _summarize_domains(report),
             "trackers_summary": trackers_summary,
@@ -2054,7 +2064,7 @@ def _build_client(args: argparse.Namespace) -> MobSFClient:
     return MobSFClient(
         base_url=args.mobsf_url,
         api_key=args.api_key,
-        timeout=args.timeout,
+        timeout=args.timeout if args.timeout is not None else DEFAULT_TIMEOUT,
     )
 
 
@@ -2071,7 +2081,17 @@ def _cmd_health(args: argparse.Namespace) -> int:
     return 0
 
 
+def _resolve_depth_params(args: argparse.Namespace) -> tuple[str, int, int, float]:
+    depth = getattr(args, "depth", "standard") or "standard"
+    d_max, d_secrets, d_timeout = DEPTH_DEFAULTS[depth]
+    max_findings = args.max_findings if args.max_findings is not None else d_max
+    timeout = args.timeout if args.timeout is not None else d_timeout
+    return depth, max_findings, d_secrets, timeout
+
+
 def _cmd_static_scan(args: argparse.Namespace) -> int:
+    depth, max_findings, max_generic_secrets, timeout = _resolve_depth_params(args)
+    args.timeout = timeout
     client = _build_client(args)
     target = Path(args.file).expanduser().resolve()
     out_dir = Path(args.out).expanduser().resolve()
@@ -2107,7 +2127,9 @@ def _cmd_static_scan(args: argparse.Namespace) -> int:
             distilled = distill_static_report(
                 raw_report,
                 scorecard=scorecard_data,
-                max_findings=args.max_findings,
+                max_findings=max_findings,
+                max_generic_secrets=max_generic_secrets,
+                scan_depth=depth,
             )
             if scorecard_gap:
                 distilled["gaps"].append(scorecard_gap)
@@ -2147,6 +2169,8 @@ def _cmd_dynamic_status(args: argparse.Namespace) -> int:
 
 
 def _cmd_dynamic_run(args: argparse.Namespace) -> int:
+    depth, max_findings, _max_generic_secrets, timeout = _resolve_depth_params(args)
+    args.timeout = timeout
     client = _build_client(args)
     file_hash = _require_hash(args.hash)
     out_arg = Path(args.out).expanduser().resolve()
@@ -2173,8 +2197,9 @@ def _cmd_dynamic_run(args: argparse.Namespace) -> int:
     distilled = distill_dynamic_report(
         raw_dynamic,
         tls_tests=tls_data,
-        max_findings=args.max_findings,
+        max_findings=max_findings,
     )
+    distilled["scan_depth"] = depth
     if tls_gap:
         distilled["gaps"].append(tls_gap)
     if stop_gap:
@@ -2214,8 +2239,8 @@ def _parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
     common.add_argument(
         "--timeout",
         type=float,
-        default=DEFAULT_TIMEOUT,
-        help=f"HTTP timeout in seconds (default: {DEFAULT_TIMEOUT}).",
+        default=None,
+        help=f"HTTP timeout in seconds (overrides --depth default; base default: {DEFAULT_TIMEOUT}).",
     )
 
     parser = argparse.ArgumentParser(
@@ -2234,10 +2259,16 @@ def _parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
     static_p.add_argument("--file", required=True, help="Path to mobile binary or source directory.")
     static_p.add_argument("--out", required=True, help="Directory for mobsf-distilled.json output.")
     static_p.add_argument(
+        "--depth",
+        choices=VALID_DEPTHS,
+        default="standard",
+        help="Scan depth level: quick, standard (default), or deep.",
+    )
+    static_p.add_argument(
         "--max-findings",
         type=int,
-        default=DEFAULT_MAX_FINDINGS,
-        help=f"Maximum distilled findings to retain (default: {DEFAULT_MAX_FINDINGS}).",
+        default=None,
+        help=f"Maximum distilled findings to retain (overrides --depth default; standard: {DEFAULT_MAX_FINDINGS}).",
     )
     static_p.add_argument("--re-scan", action="store_true", help="Force MobSF to re-scan the uploaded hash.")
     static_p.add_argument(
@@ -2267,10 +2298,16 @@ def _parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
     dyn_run_p.add_argument("--hash", required=True, help="MobSF scan hash (MD5).")
     dyn_run_p.add_argument("--out", required=True, help="Output directory or .json file path.")
     dyn_run_p.add_argument(
+        "--depth",
+        choices=VALID_DEPTHS,
+        default="standard",
+        help="Scan depth level: quick, standard (default), or deep.",
+    )
+    dyn_run_p.add_argument(
         "--max-findings",
         type=int,
-        default=DEFAULT_MAX_FINDINGS,
-        help=f"Maximum distilled findings to retain (default: {DEFAULT_MAX_FINDINGS}).",
+        default=None,
+        help=f"Maximum distilled findings to retain (overrides --depth default; standard: {DEFAULT_MAX_FINDINGS}).",
     )
     dyn_run_p.add_argument("--skip-tls-tests", action="store_true", help="Skip /api/v1/android/tls_tests.")
     dyn_run_p.set_defaults(func=_cmd_dynamic_run)

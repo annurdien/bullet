@@ -482,6 +482,20 @@ class TestPreflightMobSFAndTools(unittest.TestCase):
             file_data = json.loads(out_file.read_text(encoding="utf-8"))
             self.assertEqual(file_data["input_mode"], "source")
             self.assertEqual(file_data["platforms_detected"], ["android"])
+            self.assertIsNone(file_data["selected_depth"])
+            self.assertEqual(set(file_data["depth_profiles"].keys()), {"quick", "standard", "deep"})
+            self.assertIn("scan-levels.md", file_data["recommended_references"])
+
+            quick_buf = io.StringIO()
+            with contextlib.redirect_stdout(quick_buf):
+                rc_quick = preflight.main(["--target", str(root), "--mobsf-url", url, "--depth", "quick"])
+            self.assertEqual(rc_quick, 0)
+            quick_data = json.loads(quick_buf.getvalue())
+            self.assertEqual(quick_data["selected_depth"], "quick")
+            self.assertEqual(quick_data["recommended_engine"], "local_cli_fallback")
+            self.assertIn("Quick scan mode", quick_data["mobsf_recommendation"])
+            self.assertFalse(quick_data["depth_profiles"]["quick"]["uses_mobsf"])
+            self.assertTrue(quick_data["depth_profiles"]["deep"]["uses_mobsf"])
 
 
 if __name__ == "__main__":

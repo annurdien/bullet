@@ -488,7 +488,7 @@ class TestSkillLint(unittest.TestCase):
         ref_mds = sorted(SKILLS_DIR.glob("*/references/*.md"))
         readme_path = REPO_ROOT / "README.md"
         self.assertEqual(len(skill_mds), 4, f"Expected 4 SKILL.md files, found {len(skill_mds)}")
-        self.assertEqual(len(ref_mds), 13, f"Expected 13 reference docs, found {len(ref_mds)}")
+        self.assertEqual(len(ref_mds), 14, f"Expected 14 reference docs, found {len(ref_mds)}")
         self.assertTrue(readme_path.is_file(), f"Missing {readme_path}")
 
         targets = skill_mds + ref_mds + [readme_path]

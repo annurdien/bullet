@@ -51,6 +51,33 @@ OPTIONAL_IOS_TOOLS = ("otool", "codesign", "plutil", "rabin2")
 
 MAX_EMBEDDED_FRAMEWORKS = 10
 MAX_FLUTTER_ASSET_SCAN_BYTES = 256 * 1024
+VALID_DEPTHS = ("quick", "standard", "deep")
+DEPTH_CONFIG: dict[str, dict[str, Any]] = {
+    "quick": {
+        "native_so_limit": 0,
+        "embedded_fw_limit": 0,
+        "run_apktool": False,
+        "run_apksigner": False,
+        "flutter_asset_scan_bytes": 64 * 1024,
+        "scan_asset_urls": False,
+    },
+    "standard": {
+        "native_so_limit": MAX_NATIVE_BINARIES_PER_ARTIFACT,
+        "embedded_fw_limit": 5,
+        "run_apktool": False,
+        "run_apksigner": True,
+        "flutter_asset_scan_bytes": MAX_FLUTTER_ASSET_SCAN_BYTES,
+        "scan_asset_urls": True,
+    },
+    "deep": {
+        "native_so_limit": 20,
+        "embedded_fw_limit": 25,
+        "run_apktool": True,
+        "run_apksigner": True,
+        "flutter_asset_scan_bytes": 1024 * 1024,
+        "scan_asset_urls": True,
+    },
+}
 _AXML_HTTP_URL_RE = re.compile(r"http://[A-Za-z0-9._-]+(?::\d+)?(?:/[^\s\"'<>)]*)?", re.IGNORECASE)
 _FIREBASE_URL_RE = re.compile(r"https?://[A-Za-z0-9-]+\.firebaseio\.com\b[^\s\"'<>)]*", re.IGNORECASE)
 _SECRET_EXTS = frozenset({".pem", ".p12", ".pfx", ".jks", ".keystore", ".key"})
@@ -240,6 +267,8 @@ def _inspect_flutter_assets(
     platform: str,
     budget: _ReadBudget,
     gaps: list[str],
+    max_scan_bytes: int = MAX_FLUTTER_ASSET_SCAN_BYTES,
+    scan_urls: bool = True,
 ) -> list[dict[str, Any]]:
     """Scan bundled Flutter assets for secrets, env files, debug snapshots, source maps, and HTTP URLs."""
     findings: list[dict[str, Any]] = []
@@ -270,11 +299,12 @@ def _inspect_flutter_assets(
             map_files.append(key)
 
         if (
-            (name == ".env" or name.startswith(".env.") or Path(name).suffix in (".json", ".yaml", ".yml", ".env", ".txt", ".cfg", ".ini"))
-            and entries[key].file_size <= MAX_FLUTTER_ASSET_SCAN_BYTES
+            scan_urls
+            and (name == ".env" or name.startswith(".env.") or Path(name).suffix in (".json", ".yaml", ".yml", ".env", ".txt", ".cfg", ".ini"))
+            and entries[key].file_size <= max_scan_bytes
         ):
             try:
-                raw_asset = _safe_read_zip_member(zf, entries[key], MAX_FLUTTER_ASSET_SCAN_BYTES, budget)
+                raw_asset = _safe_read_zip_member(zf, entries[key], max_scan_bytes, budget)
             except _ArchiveSafetyError as exc:
                 gaps.append(str(exc))
                 continue
@@ -1421,8 +1451,13 @@ def _check_with_lief(binary_path: Path, kind: str) -> Optional[dict[str, Any]]:
 
     if kind == "macho":
         try:
-            flags = [str(f) for f in binary.header.flags_list]
-            checks["pie"] = any("PIE" in f for f in flags)
+            file_type = str(getattr(binary.header, "file_type", "")).upper()
+            if "DYLIB" in file_type:
+                # Embedded dynamic frameworks are inherently PIC; MH_PIE applies to MH_EXECUTE only.
+                checks["pie"] = None
+            else:
+                flags = [str(f) for f in binary.header.flags_list]
+                checks["pie"] = any("PIE" in f for f in flags)
         except Exception:  # noqa: BLE001
             checks["pie"] = None
         try:
@@ -1476,8 +1511,9 @@ def _check_macho_with_otool(binary_path: Path) -> Optional[dict[str, Any]]:
     hv = _run_tool(["otool", "-hv", str(binary_path)])
     if hv is None or hv.returncode != 0 or not hv.stdout:
         return None
+    is_dylib = re.search(r"\bDYLIB\b", hv.stdout) is not None
     checks: dict[str, Any] = {
-        "pie": "PIE" in hv.stdout,
+        "pie": None if is_dylib else ("PIE" in hv.stdout),
         "stack_canary": None,
         "arc": None,
         "encrypted": None,
@@ -1788,7 +1824,14 @@ def _find_nsc_xml_name(manifest_xml: str) -> Optional[str]:
     return None
 
 
-def _prioritize_native_libs(names: list[str], ext: str) -> list[str]:
+def _prioritize_native_libs(
+    names: list[str],
+    ext: str,
+    limit: int = MAX_NATIVE_BINARIES_PER_ARTIFACT,
+) -> list[str]:
+    if limit <= 0:
+        return []
+
     def _rank(path: str) -> tuple[int, str]:
         lower = path.lower()
         if "libapp.so" in lower or "app.framework/" in lower:
@@ -1802,7 +1845,7 @@ def _prioritize_native_libs(names: list[str], ext: str) -> list[str]:
         return (4, path)
 
     filtered = [n for n in names if n.lower().endswith(ext)]
-    return sorted(filtered, key=_rank)[:MAX_NATIVE_BINARIES_PER_ARTIFACT]
+    return sorted(filtered, key=_rank)[:limit]
 
 
 def _inspect_android_archive(
@@ -1812,7 +1855,9 @@ def _inspect_android_archive(
     artifact_label: str,
     prefix: str = "",
     degraded_reason: Optional[str] = None,
+    depth: str = "standard",
 ) -> dict[str, Any]:
+    cfg = DEPTH_CONFIG[depth]
     platforms: set[str] = {"android"}
     frameworks: list[str] = []
     findings: list[dict[str, Any]] = []
@@ -1959,38 +2004,64 @@ def _inspect_android_archive(
                 f"{', '.join(_dedupe_preserve(binary_nsc_keys))}."
             )
 
+        # In deep mode, run apktool when installed even if AXML decoded the manifest,
+        # so extra res/xml files are decoded locally.
+        apktool_out = work_dir / "apktool"
+        if cfg["run_apktool"] and tools_available["apktool"] and not (apktool_out / "AndroidManifest.xml").is_file():
+            proc = _run_tool(
+                ["apktool", "d", "-f", "-s", "-o", str(apktool_out), str(archive_path)],
+                timeout=60,
+            )
+            if proc is None or proc.returncode != 0:
+                gaps.append("apktool deep resource decode did not complete cleanly.")
+
         # Scan bundled Flutter assets for secrets, .env files, source maps, and debug blobs.
         findings.extend(
-            _inspect_flutter_assets(zf, entries, platform="android", budget=budget, gaps=gaps)
+            _inspect_flutter_assets(
+                zf,
+                entries,
+                platform="android",
+                budget=budget,
+                gaps=gaps,
+                max_scan_bytes=cfg["flutter_asset_scan_bytes"],
+                scan_urls=cfg["scan_asset_urls"],
+            )
         )
 
         # Extract and inspect a bounded set of native .so libraries.
-        native_dir = work_dir / "native"
-        for so_key in _prioritize_native_libs(list(entries.keys()), ".so"):
-            try:
-                extracted = _safe_extract_zip_member(
-                    zf, entries[so_key], native_dir, MAX_NATIVE_EXTRACT_BYTES, budget
-                )
-            except _ArchiveSafetyError as exc:
-                gaps.append(str(exc))
-                continue
-            hardening = check_native_binary_hardening(extracted, "elf")
-            hardening_results.append(hardening)
-            findings.extend(hardening["findings"])
-            gaps.extend(hardening["gaps"])
+        if cfg["native_so_limit"] > 0:
+            native_dir = work_dir / "native"
+            for so_key in _prioritize_native_libs(list(entries.keys()), ".so", limit=cfg["native_so_limit"]):
+                try:
+                    extracted = _safe_extract_zip_member(
+                        zf, entries[so_key], native_dir, MAX_NATIVE_EXTRACT_BYTES, budget
+                    )
+                except _ArchiveSafetyError as exc:
+                    gaps.append(str(exc))
+                    continue
+                hardening = check_native_binary_hardening(extracted, "elf")
+                hardening_results.append(hardening)
+                findings.extend(hardening["findings"])
+                gaps.extend(hardening["gaps"])
 
-    if not tools_available["apktool"]:
-        gaps.append("apktool not installed: resource decoding skipped.")
-    if not tools_available["jadx"]:
-        gaps.append("jadx not installed: Java/Kotlin bytecode decompilation skipped.")
-    if not tools_available["apkid"]:
-        gaps.append("apkid not installed: packer and obfuscator fingerprinting skipped.")
-    if not tools_available["apksigner"]:
-        gaps.append("apksigner not installed: APK signature verification skipped.")
-    elif archive_path.suffix.lower() == ".apk":
-        sig_proc = _run_tool(["apksigner", "verify", "--print-certs", str(archive_path)])
-        if sig_proc is not None and sig_proc.returncode != 0:
-            gaps.append("apksigner verification failed for artifact.")
+    if depth == "quick":
+        gaps.append(
+            "Scan ran at depth=quick: native library hardening, embedded frameworks, and apktool/apksigner checks were skipped."
+        )
+    else:
+        if not tools_available["apktool"]:
+            gaps.append("apktool not installed: resource decoding skipped.")
+        if not tools_available["jadx"]:
+            gaps.append("jadx not installed: Java/Kotlin bytecode decompilation skipped.")
+        if not tools_available["apkid"]:
+            gaps.append("apkid not installed: packer and obfuscator fingerprinting skipped.")
+        if cfg["run_apksigner"]:
+            if not tools_available["apksigner"]:
+                gaps.append("apksigner not installed: APK signature verification skipped.")
+            elif archive_path.suffix.lower() == ".apk":
+                sig_proc = _run_tool(["apksigner", "verify", "--print-certs", str(archive_path)])
+                if sig_proc is not None and sig_proc.returncode != 0:
+                    gaps.append("apksigner verification failed for artifact.")
 
     _attach_artifact(findings, artifact_label)
     return {
@@ -2011,6 +2082,7 @@ def _inspect_bundle_container(
     work_dir: Path,
     *,
     artifact_label: str,
+    depth: str = "standard",
 ) -> dict[str, Any]:
     """Inspect .xapk or .apks archive by safely extracting inner APKs (depth cap 1)."""
     platforms: set[str] = {"android"}
@@ -2075,6 +2147,7 @@ def _inspect_bundle_container(
                 inner_apk,
                 work_dir / f"inner_{idx}",
                 artifact_label=artifact_label,
+                depth=depth,
             )
         except zipfile.BadZipFile:
             gaps.append(f"Inner APK is not a valid ZIP archive: {inner_apk.name}")
@@ -2114,7 +2187,9 @@ def _inspect_ipa_archive(
     work_dir: Path,
     *,
     artifact_label: str,
+    depth: str = "standard",
 ) -> dict[str, Any]:
+    cfg = DEPTH_CONFIG[depth]
     platforms: set[str] = {"ios"}
     frameworks: list[str] = []
     findings: list[dict[str, Any]] = []
@@ -2263,34 +2338,47 @@ def _inspect_ipa_archive(
             findings.extend(hardening["findings"])
             gaps.extend(hardening["gaps"])
 
-        # Inspect up to MAX_EMBEDDED_FRAMEWORKS embedded iOS frameworks.
-        fw_prefix = f"{app_prefix}Frameworks/"
-        fw_binaries: list[str] = []
-        for k in sorted(entries.keys()):
-            if not k.startswith(fw_prefix):
-                continue
-            rel = k[len(fw_prefix) :]
-            parts = rel.split("/")
-            if len(parts) == 2 and parts[0].endswith(".framework"):
-                fw_stem = parts[0][:-10]
-                if parts[1] == fw_stem:
-                    fw_binaries.append(k)
-        for fw_key in fw_binaries[:MAX_EMBEDDED_FRAMEWORKS]:
-            try:
-                fw_path = _safe_extract_zip_member(
-                    zf, entries[fw_key], work_dir / "frameworks", MAX_NATIVE_EXTRACT_BYTES, budget
-                )
-            except _ArchiveSafetyError as exc:
-                gaps.append(str(exc))
-                continue
-            fw_hard = check_native_binary_hardening(fw_path, "macho")
-            hardening_results.append(fw_hard)
-            findings.extend(fw_hard["findings"])
-            gaps.extend(fw_hard["gaps"])
+        # Inspect up to cfg['embedded_fw_limit'] embedded iOS frameworks.
+        if cfg["embedded_fw_limit"] > 0:
+            fw_prefix = f"{app_prefix}Frameworks/"
+            fw_binaries: list[str] = []
+            for k in sorted(entries.keys()):
+                if not k.startswith(fw_prefix):
+                    continue
+                rel = k[len(fw_prefix) :]
+                parts = rel.split("/")
+                if len(parts) == 2 and parts[0].endswith(".framework"):
+                    fw_stem = parts[0][:-10]
+                    if parts[1] == fw_stem:
+                        fw_binaries.append(k)
+            for fw_key in fw_binaries[: cfg["embedded_fw_limit"]]:
+                try:
+                    fw_path = _safe_extract_zip_member(
+                        zf, entries[fw_key], work_dir / "frameworks", MAX_NATIVE_EXTRACT_BYTES, budget
+                    )
+                except _ArchiveSafetyError as exc:
+                    gaps.append(str(exc))
+                    continue
+                fw_hard = check_native_binary_hardening(fw_path, "macho")
+                hardening_results.append(fw_hard)
+                findings.extend(fw_hard["findings"])
+                gaps.extend(fw_hard["gaps"])
+        elif depth == "quick":
+            gaps.append(
+                "Scan ran at depth=quick: native library hardening, embedded frameworks, and apktool/apksigner checks were skipped."
+            )
 
         # Scan bundled Flutter assets inside iOS App.framework/flutter_assets.
         findings.extend(
-            _inspect_flutter_assets(zf, entries, platform="ios", budget=budget, gaps=gaps)
+            _inspect_flutter_assets(
+                zf,
+                entries,
+                platform="ios",
+                budget=budget,
+                gaps=gaps,
+                max_scan_bytes=cfg["flutter_asset_scan_bytes"],
+                scan_urls=cfg["scan_asset_urls"],
+            )
         )
 
     if not tools_available["otool"]:
@@ -2313,8 +2401,14 @@ def _inspect_ipa_archive(
     }
 
 
-def inspect_binary(artifact_path: Path, work_dir: Path) -> dict[str, Any]:
+def inspect_binary(
+    artifact_path: Path,
+    work_dir: Path,
+    depth: str = "standard",
+) -> dict[str, Any]:
     """Inspect a mobile binary (.apk, .aab, .xapk, .apks, .ipa) without modifying it."""
+    if depth not in VALID_DEPTHS:
+        raise ValueError(f"Unsupported depth '{depth}'. Expected one of: {', '.join(VALID_DEPTHS)}")
     artifact = Path(artifact_path).expanduser().resolve()
     if not artifact.exists():
         raise FileNotFoundError(f"Binary artifact does not exist: {artifact}")
@@ -2327,7 +2421,7 @@ def inspect_binary(artifact_path: Path, work_dir: Path) -> dict[str, Any]:
     artifact_label = artifact.name
 
     if ext == "apk":
-        details = _inspect_android_archive(artifact, work, artifact_label=artifact_label)
+        details = _inspect_android_archive(artifact, work, artifact_label=artifact_label, depth=depth)
     elif ext == "aab":
         if shutil.which("bundletool"):
             out_apks = work / f"{artifact.stem}-universal.apks"
@@ -2344,7 +2438,7 @@ def inspect_binary(artifact_path: Path, work_dir: Path) -> dict[str, Any]:
             )
             if proc is not None and proc.returncode == 0 and out_apks.is_file():
                 details = _inspect_bundle_container(
-                    out_apks, work / "aab_apks", artifact_label=artifact_label
+                    out_apks, work / "aab_apks", artifact_label=artifact_label, depth=depth
                 )
             else:
                 details = _inspect_android_archive(
@@ -2355,6 +2449,7 @@ def inspect_binary(artifact_path: Path, work_dir: Path) -> dict[str, Any]:
                     degraded_reason=(
                         "bundletool failed to convert .aab to APK; inspecting archive directly in degraded mode."
                     ),
+                    depth=depth,
                 )
         else:
             details = _inspect_android_archive(
@@ -2365,11 +2460,12 @@ def inspect_binary(artifact_path: Path, work_dir: Path) -> dict[str, Any]:
                 degraded_reason=(
                     "bundletool not installed: inspecting .aab archive directly in degraded mode."
                 ),
+                depth=depth,
             )
     elif ext in ("xapk", "apks"):
-        details = _inspect_bundle_container(artifact, work, artifact_label=artifact_label)
+        details = _inspect_bundle_container(artifact, work, artifact_label=artifact_label, depth=depth)
     elif ext == "ipa":
-        details = _inspect_ipa_archive(artifact, work, artifact_label=artifact_label)
+        details = _inspect_ipa_archive(artifact, work, artifact_label=artifact_label, depth=depth)
     else:
         raise ValueError(
             f"Unsupported artifact format '.{ext}'. Expected one of: .apk, .aab, .xapk, .apks, .ipa."
@@ -2386,6 +2482,7 @@ def inspect_binary(artifact_path: Path, work_dir: Path) -> dict[str, Any]:
         "gaps": _dedupe_preserve(details["gaps"]),
         "metadata": {
             "format": ext,
+            "depth": depth,
             "hermes_bytecode": hermes_bytecode,
             "bundle_id": details.get("bundle_id"),
             "package_name": details.get("package_name"),
@@ -2418,13 +2515,19 @@ def _parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
         default=".bullet/work",
         help="Temporary working directory for safe extraction (default: .bullet/work).",
     )
+    parser.add_argument(
+        "--depth",
+        choices=VALID_DEPTHS,
+        default="standard",
+        help="Scan depth level: quick, standard (default), or deep.",
+    )
     return parser.parse_args(argv)
 
 
 def main(argv: Optional[Sequence[str]] = None) -> int:
     args = _parse_args(argv)
     try:
-        report = inspect_binary(Path(args.file), Path(args.work))
+        report = inspect_binary(Path(args.file), Path(args.work), depth=args.depth)
     except (FileNotFoundError, ValueError, zipfile.BadZipFile) as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 1

@@ -2264,6 +2264,7 @@ def build_draft(
     out_path: Path,
     coverage_override: Optional[dict[str, Any]] = None,
     schema_path: Path = DEFAULT_SCHEMA_PATH,
+    depth: Optional[str] = None,
 ) -> dict[str, Any]:
     """Ingest, deduplicate, redact, map, validate, and write the Pass 1 draft findings JSON."""
     all_findings: list[dict[str, Any]] = []
@@ -2286,6 +2287,15 @@ def build_draft(
         platforms_set.discard("cross-platform")
     ordered_platforms = [p for p in VALID_PLATFORMS if p in platforms_set]
 
+    merged_coverage = _merge_coverage(tool_metas, override=coverage_override)
+    if depth == "quick":
+        quick_gap = (
+            "Scan ran at depth=quick: MobSF static, native binary hardening, "
+            "dependency SCA, and dynamic checks were skipped."
+        )
+        if quick_gap not in merged_coverage["gaps"]:
+            merged_coverage["gaps"].append(quick_gap)
+
     doc = _redact_document(
         {
             "schema_version": SCHEMA_VERSION,
@@ -2293,7 +2303,7 @@ def build_draft(
             "target": str(target),
             "platforms_detected": ordered_platforms,
             "input_mode": _infer_input_mode(deduped, tool_metas),
-            "coverage": _merge_coverage(tool_metas, override=coverage_override),
+            "coverage": merged_coverage,
             "summary": _compute_summary(deduped),
             "findings": deduped,
         }
@@ -2418,6 +2428,12 @@ def _parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
     parser.add_argument("--inputs", nargs="+", help="Input scanner JSON or SARIF files (draft phase).")
     parser.add_argument("--out", help="Output path for bullet-findings.draft.json (draft phase).")
     parser.add_argument("--coverage", help="Optional coverage JSON file or inline JSON object (draft phase).")
+    parser.add_argument(
+        "--depth",
+        choices=("quick", "standard", "deep"),
+        default=None,
+        help="Optional scan depth level (adds a coverage gap note when set to quick).",
+    )
     parser.add_argument("--draft", help="Path to bullet-findings.draft.json (finalize phase).")
     parser.add_argument("--triage", help="Optional triage overlay JSON path (finalize phase).")
     parser.add_argument("--out-dir", help="Output directory such as <target>/.bullet (finalize phase).")
@@ -2453,6 +2469,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 out_path=Path(args.out),
                 coverage_override=coverage,
                 schema_path=schema_path,
+                depth=args.depth,
             )
             print(
                 json.dumps(

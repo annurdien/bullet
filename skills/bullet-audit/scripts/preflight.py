@@ -660,8 +660,93 @@ def detect_cli_tools() -> dict[str, bool]:
     return tools
 
 
+VALID_DEPTHS = ("quick", "standard", "deep")
+
+
+def _build_depth_profiles(
+    input_mode: str,
+    cli_tools: dict[str, bool],
+    mobsf_info: dict,
+) -> dict[str, dict]:
+    """Describe quick, standard, and deep scan levels and current tool readiness."""
+    mobsf_ok = bool(mobsf_info.get("reachable") and mobsf_info.get("authenticated"))
+    has_source = input_mode in ("source", "hybrid")
+    has_binary = input_mode in ("binary", "hybrid")
+
+    def _missing(names: Sequence[str], need_mobsf: bool = False) -> list[str]:
+        out: list[str] = []
+        if need_mobsf and not mobsf_ok:
+            out.append("mobsf")
+        for n in names:
+            if not cli_tools.get(n):
+                out.append(n)
+        return out
+
+    quick_tools: list[str] = []
+    std_tools: list[str] = []
+    deep_tools: list[str] = []
+    if has_source:
+        quick_tools.extend(["semgrep", "gitleaks"])
+        std_tools.extend(["semgrep", "gitleaks"])
+        deep_tools.extend(["semgrep", "gitleaks", "trufflehog"])
+    if has_binary:
+        deep_tools.extend(["apktool", "jadx"])
+
+    def _profile(
+        label: str,
+        summary: str,
+        estimated_time: str,
+        uses_mobsf: bool,
+        needed: Sequence[str],
+        extra_note: str,
+    ) -> dict:
+        missing = _missing(needed, need_mobsf=uses_mobsf)
+        hint = (
+            "Run bullet-setup to install missing tools or start MobSF."
+            if missing
+            else "All required tools are ready."
+        )
+        return {
+            "label": label,
+            "summary": summary,
+            "estimated_time": estimated_time,
+            "uses_mobsf": uses_mobsf,
+            "tools_ready": len(missing) == 0,
+            "tools_missing": missing,
+            "note": extra_note,
+            "setup_hint": hint,
+        }
+
+    return {
+        "quick": _profile(
+            label="Quick Check",
+            summary="Fast local check with no MobSF upload and no dynamic tests.",
+            estimated_time="15-30 seconds",
+            uses_mobsf=False,
+            needed=quick_tools,
+            extra_note="Checks manifest/AXML, plist, entitlements, Flutter env/key files, Semgrep, and gitleaks. Skips native libs, embedded frameworks, and dependency CVE scans.",
+        ),
+        "standard": _profile(
+            label="Standard Audit (Recommended)",
+            summary="Balanced release check using MobSF static analysis plus local binary and source scans.",
+            estimated_time="1-2 minutes",
+            uses_mobsf=True,
+            needed=std_tools,
+            extra_note="Uses MobSF (max 200 findings), Flutter assets, top 5 native .so libs and iOS frameworks, apksigner, and dependency scans when source is present.",
+        ),
+        "deep": _profile(
+            label="Deep Audit",
+            summary="Full pre-launch audit with wider binary limits, extra source checks, and optional authorized dynamic probes.",
+            estimated_time="3-10 minutes",
+            uses_mobsf=True,
+            needed=deep_tools,
+            extra_note="Uses MobSF (max 500 findings), apktool decoding, up to 20 .so libs and 25 iOS frameworks, 1 MB Flutter asset scanning, trufflehog, and optional authorized runtime checks.",
+        ),
+    }
+
+
 def _recommend_references(platforms_detected: Sequence[str], mobsf_ready: bool) -> list[str]:
-    refs: list[str] = ["owasp-masvs-maswe.md"]
+    refs: list[str] = ["scan-levels.md", "owasp-masvs-maswe.md"]
     platform_set = set(platforms_detected)
     if platform_set & set(CROSS_PLATFORMS):
         refs.append("flutter-crossplatform-audit.md")
@@ -721,8 +806,11 @@ def run_preflight(
     binary: Optional[Path] = None,
     mobsf_url: Optional[str] = None,
     api_key: Optional[str] = None,
+    depth: Optional[str] = None,
 ) -> dict:
     """Run full preflight detection and return JSON-serializable report."""
+    if depth is not None and depth not in VALID_DEPTHS:
+        raise ValueError(f"Unsupported depth '{depth}'. Expected one of: {', '.join(VALID_DEPTHS)}")
     target_path = Path(target).expanduser()
     binary_path = Path(binary).expanduser() if binary is not None else None
 
@@ -734,7 +822,15 @@ def run_preflight(
     mobsf_info = check_mobsf_health(resolved_url, api_key=resolved_key)
 
     cli_tools = detect_cli_tools()
-    recommended_engine, mobsf_recommendation = _build_mobsf_recommendation(mobsf_info, cli_tools)
+    if depth == "quick":
+        recommended_engine = "local_cli_fallback"
+        mobsf_recommendation = (
+            "Quick scan mode selected: runs locally without MobSF upload. "
+            "Use --depth standard or --depth deep for MobSF static analysis."
+        )
+    else:
+        recommended_engine, mobsf_recommendation = _build_mobsf_recommendation(mobsf_info, cli_tools)
+    depth_profiles = _build_depth_profiles(detection["input_mode"], cli_tools, mobsf_info)
     recommended_references = _recommend_references(
         detection["platforms_detected"],
         mobsf_ready=(recommended_engine == "mobsf"),
@@ -744,6 +840,8 @@ def run_preflight(
         "target": str(target_path.resolve()),
         "binary": str(binary_path.resolve()) if binary_path is not None else None,
         "input_mode": detection["input_mode"],
+        "selected_depth": depth,
+        "depth_profiles": depth_profiles,
         "platforms_detected": detection["platforms_detected"],
         "native_wrappers": detection["native_wrappers"],
         "detected_artifacts": detection["detected_artifacts"],
@@ -786,6 +884,12 @@ def _parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
         default=None,
         help="Optional output path to write the preflight JSON report instead of stdout.",
     )
+    parser.add_argument(
+        "--depth",
+        choices=VALID_DEPTHS,
+        default=None,
+        help="Optional scan depth level (quick, standard, or deep). When omitted, selected_depth is null.",
+    )
     return parser.parse_args(argv)
 
 
@@ -796,6 +900,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             target=Path(args.target),
             binary=Path(args.binary) if args.binary else None,
             mobsf_url=args.mobsf_url,
+            depth=args.depth,
         )
     except (FileNotFoundError, ValueError) as exc:
         print(f"error: {exc}", file=sys.stderr)

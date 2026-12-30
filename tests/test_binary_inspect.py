@@ -734,6 +734,53 @@ class TestInspectBinary(unittest.TestCase):
             self.assertIn("flutter_bundled_source_map", rules)
             self.assertIn("flutter_asset_cleartext_url", rules)
 
+    def test_depth_modes_and_dylib_pie_skip(self) -> None:
+        import subprocess as _sp
+        import zipfile
+
+        with tempfile.TemporaryDirectory() as tmp:
+            apk = Path(tmp) / "depth.apk"
+            with zipfile.ZipFile(apk, "w") as zf:
+                zf.writestr("AndroidManifest.xml", '<manifest package="com.example.depth"><application/></manifest>')
+                zf.writestr("lib/arm64-v8a/libflutter.so", b"\x7fELF")
+                zf.writestr("assets/flutter_assets/cfg.json", '{"api":"http://dev.example.com/api"}')
+            quick_res = binary_inspect.inspect_binary(apk, Path(tmp) / "wq", depth="quick")
+            self.assertEqual(quick_res["metadata"]["depth"], "quick")
+            self.assertEqual(quick_res["metadata"]["native_hardening"], [])
+            self.assertTrue(any("depth=quick" in g for g in quick_res["gaps"]))
+            self.assertNotIn("flutter_asset_cleartext_url", {f["rule_id"] for f in quick_res["findings"]})
+
+            std_res = binary_inspect.inspect_binary(apk, Path(tmp) / "ws", depth="standard")
+            self.assertEqual(std_res["metadata"]["depth"], "standard")
+            self.assertIn("flutter_asset_cleartext_url", {f["rule_id"] for f in std_res["findings"]})
+
+            # Verify otool MH_DYLIB sets pie=None so embedded frameworks do not trigger native_macho_no_pie.
+            fake_bin = Path(tmp) / "FakeFramework"
+            fake_bin.write_bytes(b"\xcf\xfa\xed\xfe")
+
+            def _fake_otool(cmd, timeout=30):
+                if "-hv" in cmd:
+                    return _sp.CompletedProcess(cmd, 0, stdout="Mach header\nMAGIC CPUTYPE SUBTYPE CAPS FILETYPE\nMH_MAGIC_64 ARM64 ALL 0x00 DYLIB 10 0x00100085\n", stderr="")
+                if "-Iv" in cmd:
+                    return _sp.CompletedProcess(cmd, 0, stdout="___stack_chk_fail\n_objc_release\n", stderr="")
+                return _sp.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+            with unittest.mock.patch.object(binary_inspect, "_run_tool", side_effect=_fake_otool):
+                checks = binary_inspect._check_macho_with_otool(fake_bin)
+            self.assertIsNone(checks["pie"])
+            self.assertTrue(checks["stack_canary"])
+            self.assertEqual(binary_inspect._native_hardening_findings(fake_bin, "macho", checks), [])
+
+            def _fake_exec_no_pie(cmd, timeout=30):
+                if "-hv" in cmd:
+                    return _sp.CompletedProcess(cmd, 0, stdout="MH_MAGIC_64 ARM64 ALL 0x00 EXECUTE 10 0x00000000\n", stderr="")
+                return _sp.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+            with unittest.mock.patch.object(binary_inspect, "_run_tool", side_effect=_fake_exec_no_pie):
+                exec_checks = binary_inspect._check_macho_with_otool(fake_bin)
+            self.assertFalse(exec_checks["pie"])
+            self.assertIn("native_macho_no_pie", {f["rule_id"] for f in binary_inspect._native_hardening_findings(fake_bin, "macho", exec_checks)})
+
 
 if __name__ == "__main__":
     unittest.main()

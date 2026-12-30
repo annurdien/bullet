@@ -1221,5 +1221,37 @@ class TestMobSFLoopbackIntegration(unittest.TestCase):
             server.server_close()
 
 
+class TestMobSFDepthLevels(unittest.TestCase):
+    def test_depth_caps_and_explicit_override(self) -> None:
+        raw_report = {
+            "app_name": "DepthDemo",
+            "package_name": "com.example.depth",
+            "file_name": "depth.apk",
+            "secrets": [f"opaqueRandomEntropyTokenValue{i:03d}" for i in range(60)],
+        }
+        q = mobsf_client.distill_static_report(
+            raw_report,
+            max_findings=mobsf_client.DEPTH_DEFAULTS["quick"][0],
+            max_generic_secrets=mobsf_client.DEPTH_DEFAULTS["quick"][1],
+            scan_depth="quick",
+        )
+        self.assertEqual(q["scan_depth"], "quick")
+        self.assertEqual(len(q["findings"]), 5)
+        self.assertTrue(any("capped at 5 of 60" in g for g in q["gaps"]))
+
+        d = mobsf_client.distill_static_report(
+            raw_report,
+            max_findings=mobsf_client.DEPTH_DEFAULTS["deep"][0],
+            max_generic_secrets=mobsf_client.DEPTH_DEFAULTS["deep"][1],
+            scan_depth="deep",
+        )
+        self.assertEqual(d["scan_depth"], "deep")
+        self.assertEqual(len(d["findings"]), 50)
+
+        args = mobsf_client._parse_args(["static-scan", "--file", "a.apk", "--out", "out", "--depth", "deep", "--max-findings", "77"])
+        depth, mf, mgs, timeout = mobsf_client._resolve_depth_params(args)
+        self.assertEqual((depth, mf, mgs, timeout), ("deep", 77, 50, 300.0))
+
+
 if __name__ == "__main__":
     unittest.main()

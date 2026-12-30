@@ -98,7 +98,15 @@ Key 2025-2026 mobile security checks covered in `skills/bullet-audit/SKILL.md`, 
 | Dart AOT reverse engineering | Documents `Blutter` symbol/object recovery and `reFlutter` BoringSSL patching considerations for Flutter release binaries. |
 | Clipboard exposure | Checks `ClipboardManager` and `UIPasteboard.general` handling of tokens, OTPs, passwords, and PII (`MASWE-0030`). |
 
-References: [SKILL.md](skills/bullet-audit/SKILL.md), [android-audit.md](skills/bullet-audit/references/android-audit.md), [ios-audit.md](skills/bullet-audit/references/ios-audit.md), [flutter-crossplatform-audit.md](skills/bullet-audit/references/flutter-crossplatform-audit.md), [owasp-masvs-maswe.md](skills/bullet-audit/references/owasp-masvs-maswe.md), [dynamic-dast-playbook.md](skills/bullet-audit/references/dynamic-dast-playbook.md), and [mobsf-setup.md](skills/bullet-audit/references/mobsf-setup.md).
+Selectable scan levels (`--depth` on `preflight.py`, `mobsf_client.py`, `binary_inspect.py`, and `normalize_findings.py`):
+
+| Level | Best for | What runs |
+| --- | --- | --- |
+| `quick` | Fast pre-PR or smoke check | Local only (no MobSF). Semgrep + gitleaks on source; manifest/AXML, plist, entitlements, and Flutter secret/env/debug files on binaries. |
+| `standard` (recommended) | Normal release check | MobSF static (`max 200`, `20` generic secrets) + Semgrep + gitleaks + Trivy/OSV; Flutter asset URLs, top `5` `.so` libs, main Mach-O + top `5` frameworks, `apksigner`. |
+| `deep` | Pre-launch or compliance audit | MobSF static (`max 500`, `50` generic secrets) + `trufflehog --no-verification` + `apktool` decode + up to `20` `.so` libs and `25` frameworks + `1 MB` Flutter asset scan + optional authorized runtime checks. |
+
+References: [SKILL.md](skills/bullet-audit/SKILL.md), [scan-levels.md](skills/bullet-audit/references/scan-levels.md), [android-audit.md](skills/bullet-audit/references/android-audit.md), [ios-audit.md](skills/bullet-audit/references/ios-audit.md), [flutter-crossplatform-audit.md](skills/bullet-audit/references/flutter-crossplatform-audit.md), [owasp-masvs-maswe.md](skills/bullet-audit/references/owasp-masvs-maswe.md), [dynamic-dast-playbook.md](skills/bullet-audit/references/dynamic-dast-playbook.md), and [mobsf-setup.md](skills/bullet-audit/references/mobsf-setup.md).
 
 ### `bullet-resolve`
 
@@ -221,7 +229,7 @@ skills/
     SKILL.md
     assets/bullet-findings.schema.json
     assets/semgrep/{android,ios,flutter}.yaml
-    references/*.md (6 files)
+    references/*.md (7 files)
     scripts/{preflight,mobsf_client,binary_inspect,dynamic_probe,normalize_findings}.py
   bullet-resolve/
     SKILL.md

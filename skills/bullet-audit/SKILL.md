@@ -9,54 +9,55 @@ Audit mobile apps defensively across source, binary, and authorized runtime surf
 
 ## Workflow
 
-1. **Preflight and MobSF gate.** Run:
+1. **Preflight and scan-level gate.** Run:
    ```bash
    python3 scripts/preflight.py --target <path> [--binary <path>] --out <out-dir>/raw/preflight.json
    ```
-   Use `<target>/.bullet` as `<out-dir>` for source repos (or `.bullet` beside a standalone binary). Never edit `.gitignore` or tracked files; warn if `.bullet/` is missing from `.gitignore`. If MobSF is missing or stopped, suggest running `bullet-setup` (uses Kiri on macOS when Docker is absent) or [mobsf-setup.md](references/mobsf-setup.md), and ask before falling back to local CLI tools.
+   Use `<target>/.bullet` as `<out-dir>` (or `.bullet` beside a binary). Never edit `.gitignore` or tracked files; warn if `.bullet/` is missing from `.gitignore`. Using `depth_profiles` and [scan-levels.md](references/scan-levels.md), ask the user to choose a level before scanning (unless already named): **`quick`** (fast local check), **`standard`** (recommended: MobSF + local), or **`deep`** (wider limits, `apktool`/`jadx`, optional authorized runtime checks). If MobSF is down for `standard`/`deep`, suggest `bullet-setup` or [mobsf-setup.md](references/mobsf-setup.md) and confirm local fallback first.
 
-2. **Load matching references only.** Read only files for detected platforms and phase: [android-audit.md](references/android-audit.md), [ios-audit.md](references/ios-audit.md), [flutter-crossplatform-audit.md](references/flutter-crossplatform-audit.md), [owasp-masvs-maswe.md](references/owasp-masvs-maswe.md), and [dynamic-dast-playbook.md](references/dynamic-dast-playbook.md).
+2. **Load matching references only.** Read only detected platform/phase docs: [scan-levels.md](references/scan-levels.md), [android-audit.md](references/android-audit.md), [ios-audit.md](references/ios-audit.md), [flutter-crossplatform-audit.md](references/flutter-crossplatform-audit.md), [owasp-masvs-maswe.md](references/owasp-masvs-maswe.md), and [dynamic-dast-playbook.md](references/dynamic-dast-playbook.md).
 
-3. **Deep static analysis.** When MobSF is reachable, scan first, then enrich with local inspection (do not skip either):
+3. **Static analysis.** Match the chosen `--depth`:
    ```bash
-   python3 scripts/mobsf_client.py static-scan --file <path> --out <out-dir>/raw
-   python3 scripts/binary_inspect.py --file <artifact> --out <out-dir>/raw/binary-findings.json --work <out-dir>/work
+   python3 scripts/mobsf_client.py static-scan --file <path> --depth <level> --out <out-dir>/raw
+   python3 scripts/binary_inspect.py --file <artifact> --depth <level> --out <out-dir>/raw/binary-findings.json --work <out-dir>/work
    ```
-   Check all 8 OWASP MASVS areas (Storage, Crypto, Auth, Network, Platform, Code, Resilience, Privacy) plus permissions, trackers, deep links, embedded frameworks, and Flutter/RN/Capacitor assets (`.env`, keys, `.map`, debug blobs, `http://` URLs). For source code, run `semgrep` with `assets/semgrep/` rules, `gitleaks` or `trufflehog --no-verification`, and `trivy` or `osv-scanner`.
+   Skip MobSF on `quick`. Cover all 8 OWASP MASVS areas plus permissions, trackers, deep links, frameworks, and Flutter/RN/Capacitor assets. For source: `semgrep` (`assets/semgrep/`) + `gitleaks`; add `trivy`/`osv-scanner` on `standard` and `trufflehog --no-verification` on `deep`.
 
-4. **Authorized dynamic probes (optional).** Confirm written app authorization and test-account use before invoking `dynamic_probe.py`, `adb`, or `simctl`, then pass `--authorized`:
+4. **Authorized dynamic probes (`deep` or requested).** Confirm written app authorization and test accounts before invoking `dynamic_probe.py`, `adb`, or `simctl`, then pass `--authorized`:
    ```bash
    python3 scripts/dynamic_probe.py --mode <mobsf|android-adb|ios-simctl|proxy-check> --authorized --out <out-dir>/raw/dynamic.json
    ```
-   Check `--help` for mode flags.
 
-5. **Draft and semantic triage (two-pass).** Run Pass 1:
+5. **Draft and triage (two-pass).** Run Pass 1:
    ```bash
-   python3 scripts/normalize_findings.py --phase draft --target <path> --inputs <files> --out <out-dir>/bullet-findings.draft.json
+   python3 scripts/normalize_findings.py --phase draft --target <path> --depth <level> --inputs <files> --out <out-dir>/bullet-findings.draft.json
    ```
-   Inspect every Critical, High, and actionable Medium or Low candidate in source, manifests, plists, and build flavors. Write `<out-dir>/triage.json` (`{"BLT-0001": {"status": "confirmed|needs_manual_check|false_positive", "rationale": "..."}}`). Never recommend deprecated `EncryptedSharedPreferences`; recommend Jetpack DataStore + Google Tink (native Android) and `flutter_secure_storage` v10+ Android Keystore RSA-OAEP + AES-GCM ciphers (Flutter).
+   Write `<out-dir>/triage.json` (`{"BLT-0001": {"status": "confirmed|needs_manual_check|false_positive", "rationale": "..."}}`). Never recommend deprecated `EncryptedSharedPreferences`; use Jetpack DataStore + Google Tink (Android) or `flutter_secure_storage` v10+ Keystore RSA-OAEP + AES-GCM (Flutter).
 
 6. **Finalize and clean up.** Run Pass 2:
    ```bash
    python3 scripts/normalize_findings.py --phase finalize --draft <out-dir>/bullet-findings.draft.json --triage <out-dir>/triage.json --out-dir <out-dir>
    ```
-   Validates against `assets/bullet-findings.schema.json`, redacts secrets as `prefix...suffix (sha256:<first12>)`, writes `bullet-findings.json`, `bullet-findings.sarif`, and `bullet-report.md`, and deletes `raw/`, `work/`, and `bullet-findings.draft.json` unless `--keep-raw` is passed.
+   Validates schema, redacts secrets as `prefix...suffix (sha256:<first12>)`, writes JSON, SARIF, and Markdown, and deletes `raw/`, `work/`, and `draft.json` unless `--keep-raw` is passed.
 
 ## Completion Criteria
 
+- [ ] Scan level (`quick`, `standard`, or `deep`) chosen by user and passed via `--depth`
 - [ ] MobSF status reported; fallback confirmed if unreachable
 - [ ] `.bullet/` `.gitignore` warning checked without editing target files
-- [ ] Critical, High, and actionable Medium/Low hits triaged with rationale
-- [ ] Secrets redacted as `prefix...suffix (sha256:<first12>)`; raw artifacts cleaned unless `--keep-raw`
+- [ ] Findings triaged with rationale matching depth
+- [ ] Secrets redacted; raw files cleaned unless `--keep-raw`
 - [ ] Valid JSON, SARIF, and Markdown written under `<out-dir>`
 
 ## Rationalizations and Red Flags
 
 | Excuse | Reality |
 | --- | --- |
+| "Pick a scan level silently to save a turn." | Always let the user pick `quick`, `standard`, or `deep`. |
 | "Docker is down; skip MobSF quietly." | Warn, link `mobsf-setup.md`, and confirm local fallback. |
-| "Raw MobSF warnings are enough." | Never dump untriaged output. Complete both normalization passes. |
-| "Recommend `EncryptedSharedPreferences`." | Deprecated. Use DataStore + Tink, or `flutter_secure_storage` v10+ RSA-OAEP + AES-GCM. |
-| "Emulator is local; skip authorization." | Never run `dynamic_probe.py`, `adb`, or `simctl` unconfirmed. |
+| "Raw MobSF warnings are enough." | Complete both normalization passes. |
+| "Recommend `EncryptedSharedPreferences`." | Deprecated. Use DataStore + Tink or `flutter_secure_storage` v10+. |
+| "Emulator is local; skip authorization." | Never probe devices without confirmation. |
 
-Stop if you skip MobSF confirmation, dump untriaged hits, cite deprecated crypto wrappers, edit `.gitignore`, or probe devices unconfirmed.
+Stop if you skip scan-level selection, MobSF confirmation, deprecated-API checks, `.gitignore` safety, or device authorization.
