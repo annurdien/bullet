@@ -30,45 +30,43 @@ SEVERITY_WEIGHTS = {
     "info": 0,
 }
 
-# Deliberate 3-color core palette (#0F172A slate, #FFFFFF/#F8FAFC paper, #C2410C copper)
-# plus restrained WCAG AA (>=4.5:1) semantic severity markers.
+# Archival monochrome print palette (#FFFFFF paper, #111111/#262626 ink, #555555 secondary)
+# with a single restrained crimson accent (#9B1C1C) matching Bullet's beam.
 PALETTE = {
-    "slate": "#0F172A",
-    "slate_mid": "#1E293B",
-    "ink": "#1E293B",
-    "muted": "#475569",
-    "border": "#CBD5E1",
-    "border_soft": "#E2E8F0",
+    "ink": "#111111",
+    "ink_mid": "#262626",
+    "muted": "#555555",
+    "rule": "#111111",
+    "rule_soft": "#D4D4D4",
+    "rule_hair": "#E5E5E5",
     "paper": "#FFFFFF",
-    "tint": "#F8FAFC",
-    "accent": "#C2410C",
-    "accent_tint": "#FFF7ED",
+    "stone": "#F6F6F4",
+    "accent": "#9B1C1C",
     "pass": "#166534",
-    "pass_tint": "#F0FDF4",
 }
 
 SEVERITY_COLORS = {
-    "critical": ("#991B1B", "#FEF2F2", "#FECACA"),
-    "high": ("#C2410C", "#FFF7ED", "#FED7AA"),
-    "medium": ("#92400E", "#FFFBEB", "#FDE68A"),
-    "low": ("#1E40AF", "#EFF6FF", "#BFDBFE"),
-    "info": ("#334155", "#F1F5F9", "#CBD5E1"),
+    "critical": ("#9B1C1C", "#FDECEC", "#9B1C1C"),
+    "high": ("#9A3412", "#FFFFFF", "#9A3412"),
+    "medium": ("#854D0E", "#FFFFFF", "#854D0E"),
+    "low": ("#374151", "#FFFFFF", "#374151"),
+    "info": ("#555555", "#FFFFFF", "#555555"),
 }
 
 SEVERITY_RGB = {
-    "critical": (0.600, 0.106, 0.106),
-    "high": (0.761, 0.255, 0.047),
-    "medium": (0.573, 0.251, 0.055),
-    "low": (0.118, 0.251, 0.686),
-    "info": (0.200, 0.255, 0.333),
+    "critical": (0.608, 0.110, 0.110),
+    "high": (0.604, 0.204, 0.071),
+    "medium": (0.522, 0.302, 0.055),
+    "low": (0.216, 0.255, 0.318),
+    "info": (0.333, 0.333, 0.333),
     "pass": (0.086, 0.396, 0.204),
-    "slate": (0.059, 0.090, 0.165),
-    "muted": (0.278, 0.333, 0.412),
-    "accent": (0.761, 0.255, 0.047),
-    "tint": (0.973, 0.980, 0.988),
-    "border": (0.796, 0.835, 0.882),
+    "slate": (0.067, 0.067, 0.067),
+    "muted": (0.333, 0.333, 0.333),
+    "accent": (0.608, 0.110, 0.110),
+    "tint": (0.965, 0.965, 0.957),
+    "border": (0.831, 0.831, 0.831),
     "white": (1.0, 1.0, 1.0),
-    "dark_ink": (0.118, 0.161, 0.231),
+    "dark_ink": (0.067, 0.067, 0.067),
 }
 
 MASVS_CATEGORIES = (
@@ -84,20 +82,53 @@ MASVS_CATEGORIES = (
 
 RESOLUTION_LABELS = {
     "open": "Open",
-    "patched_unverified_toolchain": "Patched (Unverified Toolchain)",
-    "patched_awaiting_dynamic_retest": "Patched (Awaiting Dynamic Retest)",
+    "patched_unverified_toolchain": "Patched (Awaiting Local Check)",
+    "patched_awaiting_dynamic_retest": "Patched (Awaiting Runtime Retest)",
     "verified_fixed": "Verified Fixed",
-    "verification_failed": "Verification Failed",
+    "verification_failed": "Fix Check Failed",
     "escalated": "Escalated",
     "wont_fix": "Won't Fix",
 }
 
 FIXABILITY_LABELS = {
-    "tier-1-auto": "Tier 1: Auto",
-    "tier-2-guided": "Tier 2: Guided",
-    "tier-3-human": "Tier 3: Human",
-    "binary-only-advisory": "Binary Advisory",
+    "tier-1-auto": "Config fix",
+    "tier-2-guided": "Code change",
+    "tier-3-human": "Manual fix",
+    "binary-only-advisory": "Build review",
 }
+
+
+def _format_review_status(status: str, *, lowercase: bool = False) -> str:
+    labels = {
+        "confirmed": "Confirmed",
+        "needs_manual_check": "Needs review",
+        "untriaged": "Unreviewed",
+        "false_positive": "Dismissed",
+    }
+    raw = str(status or "untriaged").strip().lower()
+    text = labels.get(raw, raw.replace("_", " ").capitalize())
+    return text.lower() if lowercase else text
+
+
+def _plural(count: int, singular: str, plural: Optional[str] = None) -> str:
+    return f"{count} {singular if count == 1 else (plural or singular + 's')}"
+
+
+def _format_platforms(platforms: Sequence[Any]) -> str:
+    names = {
+        "android": "Android",
+        "ios": "iOS",
+        "flutter": "Flutter",
+        "react-native": "React Native",
+        "capacitor": "Capacitor",
+        "cross-platform": "Cross-Platform",
+    }
+    out = [names.get(str(p).lower(), str(p)) for p in (platforms or []) if str(p).strip()]
+    return ", ".join(out) if out else "Not detected"
+
+
+def _clean_display_title(title: str) -> str:
+    return re.sub(r"(?i)^([A-Za-z]{3,})\s+\1\b", r"\1", str(title or "").strip())
 
 CSP_POLICY = "default-src 'none'; style-src 'unsafe-inline'; img-src data:;"
 
@@ -785,8 +816,8 @@ def _default_executive_summary(
     if oc["total"] == 0:
         first = (
             f"Bullet completed a {mode} security assessment of {branding['app_name']} "
-            f"({platforms}) with zero open confirmed or untriaged findings recorded. "
-            f"The measured posture score is {posture['score']}/100 (Grade {posture['grade']})."
+            f"({platforms}) with zero open confirmed or unreviewed findings recorded. "
+            f"The measured score is {posture['score']}/100 (Grade {posture['grade']})."
         )
     else:
         first = (
@@ -836,11 +867,11 @@ def _default_executive_summary(
 def _release_verdict(posture: dict[str, Any]) -> tuple[str, str]:
     oc = posture["open_counts"]
     if oc.get("critical", 0) > 0:
-        return ("Hold Release", "#991B1B")
+        return ("Hold Release", "#9B1C1C")
     if oc.get("high", 0) > 0:
-        return ("Conditional Release", "#C2410C")
+        return ("Conditional Release", "#9A3412")
     if oc.get("medium", 0) > 0:
-        return ("Review Before Release", "#92400E")
+        return ("Review Before Release", "#854D0E")
     return ("Ready for Release", "#166534")
 
 
@@ -851,7 +882,7 @@ def _default_finding_notes(finding: dict[str, Any]) -> dict[str, Any]:
     sev = str(finding.get("severity") or "info")
     layer = str(finding.get("layer") or "source")
     return {
-        "what_is_wrong": str(finding.get("title") or "Security issue reported."),
+        "what_is_wrong": _clean_display_title(str(finding.get("title") or "Security issue reported.")),
         "how_it_fails": (
             str(triage.get("rationale") or "").strip()
             or f"This {sev} issue in the {layer} layer weakens {finding.get('masvs', 'OWASP MASVS')}."
@@ -934,30 +965,31 @@ def _render_severity_chart_svg(open_counts: dict[str, int]) -> str:
     label_x = 86
     rows: list[str] = []
     for idx, sev in enumerate(SEVERITY_ORDER):
-        y = 28 + idx * 24
+        y = 30 + idx * 23
         count = int(open_counts.get(sev, 0))
-        color = SEVERITY_COLORS[sev][0]
-        width = 0 if count == 0 else max(8, int(round((count / max_count) * bar_max_w)))
+        color = "#9B1C1C" if sev == "critical" else "#262626"
+        width = 0 if count == 0 else max(6, int(round((count / max_count) * bar_max_w)))
         rows.append(
-            f'<text x="76" y="{y + 11.5}" text-anchor="end" font-size="10.5" font-weight="600" '
-            f'fill="#1E293B">{_esc(sev.title())}</text>'
-            f'<rect x="{label_x}" y="{y}" width="{bar_max_w}" height="15" rx="3" fill="#E2E8F0"/>'
+            f'<text x="74" y="{y + 10.5}" text-anchor="end" font-size="10" font-weight="600" '
+            f'fill="#262626">{_esc(sev.title())}</text>'
+            f'<rect x="{label_x}" y="{y + 1}" width="{bar_max_w}" height="12" rx="0" fill="#EEEEEE"/>'
             + (
-                f'<rect x="{label_x}" y="{y}" width="{width}" height="15" rx="3" fill="{color}"/>'
+                f'<rect x="{label_x}" y="{y + 1}" width="{width}" height="12" rx="0" fill="{color}"/>'
                 if width > 0
                 else ""
             )
-            + f'<text x="{label_x + bar_max_w + 12}" y="{y + 11.5}" font-size="10.5" font-weight="700" '
-            f'fill="#0F172A">{count}</text>'
+            + f'<text x="{label_x + bar_max_w + 12}" y="{y + 10.5}" font-size="10" font-weight="700" '
+            f'fill="#111111">{count}</text>'
         )
     return (
-        '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 680 152" role="img" '
+        '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 680 150" role="img" '
         'font-family="Avenir Next, Helvetica Neue, Liberation Sans, Arial, sans-serif" '
         'aria-label="Open findings severity distribution chart" class="inline-chart">'
         '<title>Open Findings by Severity</title>'
         '<desc>Horizontal bar chart of measured open findings grouped by severity level.</desc>'
-        '<text x="8" y="16" font-size="12" font-weight="700" fill="#0F172A">'
-        'Open Findings by Severity</text>'
+        '<line x1="8" y1="22" x2="672" y2="22" stroke="#111111" stroke-width="0.9"/>'
+        '<text x="8" y="15" font-size="10.5" font-weight="700" letter-spacing="0.4" fill="#111111">'
+        'OPEN FINDINGS BY SEVERITY</text>'
         + "".join(rows)
         + "</svg>"
     )
@@ -965,47 +997,48 @@ def _render_severity_chart_svg(open_counts: dict[str, int]) -> str:
 
 def _render_masvs_heatmap_svg(masvs_posture: dict[str, dict[str, Any]]) -> str:
     status_style = {
-        "fail": ("#FEF2F2", "#991B1B", "Action Required"),
-        "warn": ("#FFFBEB", "#92400E", "Review"),
-        "info": ("#F1F5F9", "#334155", "Info Only"),
-        "pass": ("#F0FDF4", "#166534", "No Open Findings"),
+        "fail": ("#9B1C1C", "Action Required"),
+        "warn": ("#854D0E", "Review"),
+        "info": ("#6B7280", "Info Only"),
+        "pass": ("#166534", "No Open Findings"),
     }
     cells: list[str] = []
     cell_w = 166
-    cell_h = 74
+    cell_h = 72
     gap_x = 12
     gap_y = 10
     for idx, (code, label) in enumerate(MASVS_CATEGORIES):
         col = idx % 4
         row = idx // 4
         x = 8 + col * (cell_w + gap_x)
-        y = 30 + row * (cell_h + gap_y)
+        y = 32 + row * (cell_h + gap_y)
         entry = masvs_posture[code]
-        bg, fg, status_text = status_style[entry["status"]]
+        dot_color, status_text = status_style[entry["status"]]
         open_n = entry["open"]
         fixed_n = entry["verified_fixed"]
         detail = f"Open: {open_n} | Fixed: {fixed_n}"
         cells.append(
             f'<g>'
-            f'<rect x="{x}" y="{y}" width="{cell_w}" height="{cell_h}" rx="5" '
-            f'fill="{bg}" stroke="{fg}" stroke-width="1.2"/>'
-            f'<rect x="{x}" y="{y}" width="{cell_w}" height="6" rx="2" fill="{fg}"/>'
-            f'<text x="{x + 10}" y="{y + 23}" font-size="10.5" font-weight="700" fill="#0F172A">{_esc(code)}</text>'
-            f'<text x="{x + 10}" y="{y + 37}" font-size="9.8" fill="#334155">{_esc(label)}</text>'
-            f'<text x="{x + 10}" y="{y + 52}" font-size="9.5" font-weight="600" fill="{fg}">'
+            f'<rect x="{x}" y="{y}" width="{cell_w}" height="{cell_h}" rx="0" '
+            f'fill="#FFFFFF" stroke="#D4D4D4" stroke-width="0.9"/>'
+            f'<text x="{x + 10}" y="{y + 20}" font-size="9.5" font-weight="700" fill="#111111">{_esc(code)}</text>'
+            f'<text x="{x + 10}" y="{y + 34}" font-size="9.2" fill="#555555">{_esc(label)}</text>'
+            f'<rect x="{x + 10}" y="{y + 43}" width="6" height="6" rx="0" fill="{dot_color}"/>'
+            f'<text x="{x + 21}" y="{y + 49.5}" font-size="9" font-weight="600" fill="#111111">'
             f'{_esc(status_text)}</text>'
-            f'<text x="{x + 10}" y="{y + 66}" font-size="8.8" fill="#475569">'
+            f'<text x="{x + 10}" y="{y + 63}" font-size="8.4" fill="#555555">'
             f'{_esc(detail)}</text>'
             f'</g>'
         )
     return (
         '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 716 196" role="img" '
         'font-family="Avenir Next, Helvetica Neue, Liberation Sans, Arial, sans-serif" '
-        'aria-label="OWASP MASVS v2.1.0 8-category compliance heatmap" class="inline-chart">'
-        '<title>OWASP MASVS v2.1.0 Category Posture</title>'
-        '<desc>Eight-category heatmap showing open and verified fixed findings per MASVS domain.</desc>'
-        '<text x="8" y="18" font-size="12" font-weight="700" fill="#0F172A">'
-        'OWASP MASVS v2.1.0 Category Posture</text>'
+        'aria-label="OWASP MASVS v2.1.0 domain status grid" class="inline-chart">'
+        '<title>OWASP MASVS v2.1.0 Domain Status</title>'
+        '<desc>Eight-category grid showing open and verified fixed findings per MASVS domain.</desc>'
+        '<line x1="8" y1="23" x2="708" y2="23" stroke="#111111" stroke-width="0.9"/>'
+        '<text x="8" y="15" font-size="10.5" font-weight="700" letter-spacing="0.4" fill="#111111">'
+        'OWASP MASVS v2.1.0 DOMAIN STATUS</text>'
         + "".join(cells)
         + "</svg>"
     )
@@ -1016,53 +1049,57 @@ def _render_masvs_heatmap_svg(masvs_posture: dict[str, dict[str, Any]]) -> str:
 _REPORT_CSS = """
 :root {
   --font-display: "Avenir Next", "Helvetica Neue", "IBM Plex Sans", "Liberation Sans", "DejaVu Sans", Arial, sans-serif;
-  --font-body: "Helvetica Neue", "Avenir Next", "IBM Plex Sans", "Liberation Sans", "DejaVu Sans", Arial, sans-serif;
+  --font-prose: "Charter", "Georgia", "Iowan Old Style", "Liberation Serif", serif;
   --font-mono: "Menlo", "PT Mono", "IBM Plex Mono", "DejaVu Sans Mono", "Consolas", monospace;
 }
 @page {
   size: A4;
-  margin: 16mm 14mm 17mm 14mm;
-  @top-left { content: "BULLET PENETRATION TEST REPORT"; font-family: "Avenir Next", "Helvetica Neue", "Liberation Sans", Arial, sans-serif; font-size: 7.4pt; color: #64748B; letter-spacing: 0.08em; font-weight: 600; }
-  @top-right { content: "OWASP MASVS v2.1.0"; font-family: "Avenir Next", "Helvetica Neue", "Liberation Sans", Arial, sans-serif; font-size: 7.4pt; color: #64748B; font-weight: 500; }
-  @bottom-left { content: "Generated from verified findings data"; font-family: "Avenir Next", "Helvetica Neue", "Liberation Sans", Arial, sans-serif; font-size: 7.4pt; color: #64748B; }
-  @bottom-right { content: "Page " counter(page) " of " counter(pages); font-family: "Avenir Next", "Helvetica Neue", "Liberation Sans", Arial, sans-serif; font-size: 7.4pt; color: #64748B; font-variant-numeric: tabular-nums; }
+  margin: 17mm 15mm 18mm 15mm;
+  @top-left { content: "BULLET PENETRATION TEST REPORT"; font-family: "Avenir Next", "Helvetica Neue", "Liberation Sans", Arial, sans-serif; font-size: 7pt; color: #555555; letter-spacing: 0.08em; font-weight: 600; }
+  @top-right { content: "OWASP MASVS v2.1.0"; font-family: "Avenir Next", "Helvetica Neue", "Liberation Sans", Arial, sans-serif; font-size: 7pt; color: #555555; font-weight: 500; }
+  @bottom-left { content: "Confidential"; font-family: "Avenir Next", "Helvetica Neue", "Liberation Sans", Arial, sans-serif; font-size: 7pt; color: #555555; }
+  @bottom-right { content: "Page " counter(page) " of " counter(pages); font-family: "Avenir Next", "Helvetica Neue", "Liberation Sans", Arial, sans-serif; font-size: 7pt; color: #555555; font-variant-numeric: tabular-nums; }
 }
 @page :first {
-  margin-top: 12mm;
+  margin-top: 13mm;
   @top-left { content: none; }
   @top-right { content: none; }
 }
 * { box-sizing: border-box; }
 body {
   margin: 0;
-  font-family: var(--font-body);
-  color: #1E293B;
+  font-family: var(--font-prose);
+  color: #111111;
   background: #FFFFFF;
-  font-size: 9.1pt;
-  line-height: 1.48;
+  font-size: 9.2pt;
+  line-height: 1.5;
   font-kerning: normal;
   text-rendering: optimizeLegibility;
   font-variant-numeric: tabular-nums;
 }
-h1, h2, h3, h4, .score-label, .score-value, .badge, th, .finding-kicker, .cover-kicker {
+h1, h2, h3, h4, th, .label-sans, .sev-tag, .status-tag, .finding-kicker, .cover-kicker, .toc-list, .key-label, .key-value, .code-label, .classification-label {
   font-family: var(--font-display);
 }
-h1, h2, h3, h4 { color: #0F172A; margin: 0; font-weight: 700; }
+h1, h2, h3, h4 { color: #111111; margin: 0; font-weight: 700; }
 h2, h3, h4 { break-after: avoid; page-break-after: avoid; }
 h2 {
-  font-size: 13.8pt;
+  font-size: 13.5pt;
   letter-spacing: -0.015em;
-  border-bottom: 1.5px solid #0F172A;
+  border-bottom: 1.5px solid #111111;
   padding-bottom: 5px;
-  margin: 16px 0 9px 0;
+  margin: 18px 0 10px 0;
 }
 .sec-num {
-  color: #C2410C;
+  color: #9B1C1C;
   font-weight: 700;
-  margin-right: 7px;
+  margin-right: 8px;
   font-variant-numeric: tabular-nums;
 }
-h3 { font-size: 10.5pt; letter-spacing: -0.005em; margin: 11px 0 5px 0; }
+h3 {
+  font-size: 9.8pt;
+  letter-spacing: 0.01em;
+  margin: 13px 0 5px 0;
+}
 p { margin: 0 0 8px 0; }
 ul { margin: 0 0 8px 18px; padding: 0; }
 li { margin-bottom: 3px; }
@@ -1076,10 +1113,10 @@ li { margin-bottom: 3px; }
   background: #FFFFFF;
 }
 .cover-topbar {
-  height: 6px;
-  background: #111116;
-  border-bottom: 2px solid #C2410C;
-  margin-bottom: 24px;
+  height: 3px;
+  background: #111111;
+  border-bottom: 1px solid #9B1C1C;
+  margin-bottom: 26px;
 }
 .cover-head-row {
   display: flex;
@@ -1087,268 +1124,220 @@ li { margin-bottom: 3px; }
   align-items: center;
   gap: 16px;
 }
-.brand-logo { display: block; width: 215px; height: auto; border-radius: 5px; }
+.brand-logo { display: block; width: 210px; height: auto; }
 .brand-wordmark {
   font-family: var(--font-display);
   font-size: 26pt;
   font-weight: 800;
   letter-spacing: 0.14em;
-  color: #0F172A;
+  color: #111111;
 }
-.classification-pill {
+.classification-label {
   display: inline-block;
-  background: #C2410C;
-  color: #FFFFFF;
-  font-family: var(--font-display);
-  font-size: 7.4pt;
+  border: 1px solid #9B1C1C;
+  color: #9B1C1C;
+  background: #FFFFFF;
+  font-size: 7.2pt;
   font-weight: 700;
-  padding: 4px 10px;
-  border-radius: 2px;
-  letter-spacing: 0.08em;
+  padding: 3px 9px;
+  letter-spacing: 0.09em;
   text-transform: uppercase;
   white-space: nowrap;
 }
 .cover-kicker {
-  font-size: 8pt;
+  font-size: 7.6pt;
   font-weight: 700;
   letter-spacing: 0.12em;
   text-transform: uppercase;
-  color: #C2410C;
-  margin: 42px 0 8px 0;
+  color: #555555;
+  margin: 46px 0 8px 0;
 }
 .cover-title {
-  color: #0F172A;
-  font-size: 26pt;
+  color: #111111;
+  font-size: 26.5pt;
   font-weight: 700;
-  line-height: 1.12;
+  line-height: 1.1;
   letter-spacing: -0.025em;
   margin: 0 0 10px 0;
 }
 .cover-app-line {
   font-family: var(--font-display);
   font-size: 13pt;
-  font-weight: 600;
-  color: #334155;
+  font-weight: 500;
+  color: #262626;
   margin: 0 0 6px 0;
 }
 .cover-rule {
-  width: 52px;
-  height: 3px;
-  background: #C2410C;
-  margin: 16px 0 14px 0;
+  width: 44px;
+  height: 2px;
+  background: #9B1C1C;
+  margin: 18px 0 14px 0;
 }
 .cover-subtitle {
-  color: #475569;
+  color: #555555;
+  font-family: var(--font-prose);
   font-size: 10.5pt;
   line-height: 1.5;
-  max-width: 88%;
+  max-width: 84%;
   margin: 0;
 }
-.cover-meta-wrap {
-  margin-top: 34px;
-}
+.cover-meta-wrap { margin-top: 38px; }
 .cover-meta {
   width: 100%;
   border-collapse: collapse;
-  border-top: 1.5px solid #0F172A;
-  border-bottom: 1.5px solid #0F172A;
+  border-top: 1.5px solid #111111;
+  border-bottom: 1.25px solid #111111;
+  font-family: var(--font-display);
 }
 .cover-meta th, .cover-meta td {
   text-align: left;
-  padding: 9px 10px;
-  border-bottom: 1px solid #E2E8F0;
-  font-size: 9pt;
+  padding: 9px 8px;
+  border: none;
+  border-bottom: 0.5px solid #E5E5E5;
+  font-size: 8.8pt;
   vertical-align: top;
   overflow-wrap: break-word;
 }
-.cover-meta tr:last-child th, .cover-meta tr:last-child td {
-  border-bottom: none;
-}
+.cover-meta tr:last-child th, .cover-meta tr:last-child td { border-bottom: none; }
 .cover-meta th {
   width: 22%;
-  color: #475569;
-  font-weight: 700;
-  font-size: 7.8pt;
+  color: #555555;
+  font-weight: 600;
+  font-size: 7.4pt;
   text-transform: uppercase;
-  letter-spacing: 0.05em;
+  letter-spacing: 0.06em;
 }
-.cover-meta td {
-  width: 28%;
-  color: #0F172A;
-  font-weight: 500;
-}
+.cover-meta td { width: 28%; color: #111111; font-weight: 500; }
 .meta-grid {
   width: 100%;
   border-collapse: collapse;
-  margin-top: 20px;
-  border: 1px solid #CBD5E1;
+  margin-top: 12px;
+  border-top: 1.5px solid #111111;
+  border-bottom: 1.25px solid #111111;
+  font-family: var(--font-display);
 }
 .meta-grid th, .meta-grid td {
   text-align: left;
-  padding: 8px 11px;
-  border: 1px solid #E2E8F0;
-  font-size: 9pt;
+  padding: 7px 8px;
+  border: none;
+  border-bottom: 0.5px solid #E5E5E5;
+  font-size: 8.6pt;
   vertical-align: top;
 }
-.meta-grid td {
-  overflow-wrap: break-word;
-}
+.meta-grid td { overflow-wrap: break-word; color: #111111; }
 .meta-grid th {
-  width: 24%;
-  background: #F8FAFC;
-  color: #0F172A;
-  font-weight: 700;
+  width: 22%;
+  background: #FFFFFF;
+  color: #555555;
+  font-weight: 600;
+  font-size: 7.4pt;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
 }
+.meta-grid tr:last-child th, .meta-grid tr:last-child td { border-bottom: none; }
 .cover-footer {
-  border-top: 1px solid #CBD5E1;
-  padding-top: 11px;
-  color: #64748B;
+  border-top: 0.75px solid #D4D4D4;
+  padding-top: 10px;
+  color: #555555;
   font-family: var(--font-display);
-  font-size: 8pt;
+  font-size: 7.8pt;
   display: flex;
   justify-content: space-between;
 }
-.doc-control-page {
-  page-break-after: always;
-  break-after: page;
-}
-.toc-box {
-  border: 1px solid #CBD5E1;
-  background: #F8FAFC;
-  border-radius: 4px;
-  padding: 13px 18px;
-  margin-top: 16px;
-}
+.doc-control-page { page-break-after: always; break-after: page; }
+.toc-section { margin-top: 22px; }
 .toc-list {
-  margin: 6px 0 0 2px;
+  margin: 4px 0 0 0;
   padding: 0;
   list-style: none;
-  font-family: var(--font-display);
-  font-size: 9.2pt;
-  line-height: 1.78;
+  font-size: 9pt;
+  line-height: 1.9;
+  border-top: 1.25px solid #111111;
+  border-bottom: 1px solid #111111;
 }
 .toc-list li {
-  margin-bottom: 1px;
+  padding: 2px 4px;
+  border-bottom: 0.5px solid #E5E5E5;
 }
-.toc-list li.toc-appendix {
-  margin-top: 2px;
-  color: #334155;
-}
+.toc-list li:last-child { border-bottom: none; }
+.toc-list li.toc-appendix { color: #262626; }
 .toc-num {
   display: inline-block;
   min-width: 24px;
   font-weight: 700;
-  color: #C2410C;
+  color: #9B1C1C;
   font-variant-numeric: tabular-nums;
 }
-.page-break-before {
-  page-break-before: always;
-  break-before: page;
-}
-.section-lead {
-  break-after: avoid;
-  page-break-after: avoid;
-}
-a.toc-link, a.id-link {
-  color: #0F172A;
-  text-decoration: none;
-  cursor: pointer;
-}
-a.toc-link:hover, a.id-link:hover {
-  color: #C2410C;
-  text-decoration: underline;
-}
-.posture-callout {
-  background: #F8FAFC;
-  border: 1px solid #CBD5E1;
-  border-left: 4px solid #0F172A;
-  border-radius: 3px;
-  padding: 10px 13px;
-  margin: 8px 0 12px 0;
-  font-size: 9.3pt;
+.page-break-before { page-break-before: always; break-before: page; }
+.section-lead { break-after: avoid; page-break-after: avoid; }
+a.toc-link, a.id-link { color: #111111; text-decoration: none; cursor: pointer; }
+a.toc-link:hover, a.id-link:hover { color: #9B1C1C; text-decoration: underline; }
+.lead-line {
+  font-family: var(--font-prose);
+  font-size: 9.8pt;
   line-height: 1.5;
-  color: #0F172A;
-  break-inside: avoid;
+  color: #111111;
+  margin: 0 0 10px 0;
 }
-.verdict-badge {
-  display: inline-block;
-  color: #FFFFFF;
-  font-family: var(--font-display);
-  font-size: 7.2pt;
-  font-weight: 700;
-  padding: 2px 7px;
-  border-radius: 2px;
-  margin-top: 6px;
-  letter-spacing: 0.05em;
-  text-transform: uppercase;
-}
-.positive-box {
-  background: #F0FDF4;
-  border: 1px solid #BBF7D0;
-  border-left: 4px solid #166534;
-  border-radius: 3px;
-  padding: 10px 13px;
-  margin: 10px 0;
-  color: #14532D;
-}
-.positive-box h3 {
-  color: #14532D;
-  margin: 0 0 5px 0;
-}
-.positive-box ul {
-  margin: 0 0 0 18px;
-}
-.score-strip {
+.key-figures {
   display: table;
   width: 100%;
-  border-collapse: separate;
-  border-spacing: 8px 0;
-  margin: 10px -8px 12px -8px;
+  border-collapse: collapse;
+  border-top: 1.5px solid #111111;
+  border-bottom: 1px solid #111111;
+  margin: 8px 0 14px 0;
   break-inside: avoid;
 }
-.score-card {
+.key-cell {
   display: table-cell;
   vertical-align: top;
-  background: #F8FAFC;
-  border: 1px solid #CBD5E1;
-  border-radius: 4px;
-  padding: 10px 12px;
+  padding: 9px 12px 9px 0;
 }
-.score-card-primary {
-  background: #0F172A;
-  color: #FFFFFF;
-  border-color: #0F172A;
-  width: 27%;
+.key-cell + .key-cell {
+  padding-left: 14px;
+  border-left: 0.5px solid #D4D4D4;
 }
-.score-label {
-  font-size: 7.4pt;
+.key-label {
+  font-size: 6.8pt;
   font-weight: 700;
   text-transform: uppercase;
-  letter-spacing: 0.06em;
-  color: #475569;
+  letter-spacing: 0.07em;
+  color: #555555;
 }
-.score-card-primary .score-label { color: #E2E8F0; }
-.score-value { font-size: 20pt; font-weight: 700; color: #0F172A; line-height: 1.15; margin-top: 2px; font-variant-numeric: tabular-nums; }
-.score-card-primary .score-value { color: #FFFFFF; }
-.score-sub { font-size: 8.1pt; color: #475569; margin-top: 2px; }
-.score-card-primary .score-sub { color: #FED7AA; }
-.sev-row { margin-top: 6px; }
-.sev-chip {
-  display: inline-block;
-  font-family: var(--font-display);
-  font-size: 7.3pt;
+.key-value {
+  font-size: 16pt;
   font-weight: 700;
-  padding: 2px 6px;
-  border-radius: 2px;
-  margin: 0 4px 3px 0;
-  color: #FFFFFF;
+  color: #111111;
+  line-height: 1.18;
+  margin-top: 2px;
+  font-variant-numeric: tabular-nums;
 }
-.chart-panel {
-  border: 1px solid #CBD5E1;
-  background: #F8FAFC;
-  border-radius: 4px;
-  padding: 8px 10px;
-  margin: 8px 0 10px 0;
+.key-sub {
+  font-family: var(--font-display);
+  font-size: 7.7pt;
+  color: #555555;
+  margin-top: 2px;
+}
+.verdict-text {
+  font-family: var(--font-display);
+  font-size: 8.6pt;
+  font-weight: 700;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  margin-top: 3px;
+}
+.positive-section {
+  border-top: 1px solid #111111;
+  padding-top: 8px;
+  margin: 14px 0 10px 0;
+  background: #FFFFFF;
+}
+.positive-section h3 { margin: 0 0 5px 0; color: #111111; }
+.positive-section ul { margin: 0 0 0 18px; }
+.chart-wrap {
+  margin: 12px 0 14px 0;
+  padding: 0;
+  background: #FFFFFF;
   break-inside: avoid;
   page-break-inside: avoid;
 }
@@ -1356,52 +1345,53 @@ a.toc-link:hover, a.id-link:hover {
 .data-table {
   width: 100%;
   border-collapse: collapse;
-  margin: 6px 0 10px 0;
-  font-size: 8.3pt;
+  margin: 6px 0 12px 0;
+  font-family: var(--font-display);
+  font-size: 8pt;
+  border-top: 1.5px solid #111111;
+  border-bottom: 1.25px solid #111111;
 }
-.data-table-compact {
-  font-size: 7.8pt;
-}
-.data-table-fixed {
-  table-layout: fixed;
-}
-.data-table-fixed td {
-  word-break: normal;
-  overflow-wrap: break-word;
-}
-.data-table-fixed td.nowrap code {
-  font-size: 6.8pt;
-}
+.data-table-compact { font-size: 7.6pt; }
+.data-table-fixed { table-layout: fixed; }
+.data-table-fixed td { word-break: normal; overflow-wrap: break-word; }
+.data-table-fixed td.nowrap code { font-size: 6.7pt; }
 .data-table-fixed td.loc-cell,
 .data-table-fixed td.loc-cell code {
-  font-size: 6.8pt;
+  font-size: 6.7pt;
   word-break: normal;
   overflow-wrap: anywhere;
 }
 .data-table thead { display: table-header-group; }
 .data-table th {
-  background: #0F172A;
-  color: #FFFFFF;
+  background: #FFFFFF;
+  color: #111111;
   text-align: left;
-  padding: 5px 6px;
+  padding: 5.5px 6px;
   font-weight: 700;
-  border: 1px solid #0F172A;
-  font-size: 7.8pt;
+  border: none;
+  border-bottom: 1px solid #111111;
+  font-size: 7pt;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
 }
 .data-table th.num, .data-table td.num {
   text-align: right;
   font-variant-numeric: tabular-nums;
 }
 .data-table td {
-  padding: 4.5px 6px;
-  border: 1px solid #CBD5E1;
+  padding: 5px 6px;
+  border: none;
+  border-bottom: 0.5px solid #E5E5E5;
   vertical-align: top;
   word-break: break-word;
+  color: #262626;
 }
+.data-table tbody tr:last-child td { border-bottom: none; }
 .data-table tr.total-row td {
-  background: #F1F5F9;
+  background: #FFFFFF;
+  color: #111111;
   font-weight: 700;
-  border-top: 1.5px solid #0F172A;
+  border-top: 1px solid #111111;
 }
 .data-table td.nowrap,
 .data-table th.nowrap,
@@ -1413,48 +1403,67 @@ a.toc-link:hover, a.id-link:hover {
 }
 .data-table td.loc-cell,
 .data-table td.loc-cell code {
-  font-size: 6.8pt;
+  font-size: 6.7pt;
   overflow-wrap: break-word;
   word-break: normal;
 }
-.data-table-compact code { font-size: 7.2pt; }
-.data-table-compact .badge { font-size: 6.9pt; padding: 1.5px 5px; }
-.data-table tbody tr:nth-child(even) td { background: #F8FAFC; }
+.data-table-compact code { font-size: 7pt; }
 .data-table tr { break-inside: avoid; page-break-inside: avoid; }
-.badge {
+.sev-tag {
   display: inline-block;
-  font-size: 7.1pt;
+  font-size: 7pt;
   font-weight: 700;
-  padding: 2px 6px;
-  border-radius: 2px;
-  color: #FFFFFF;
+  letter-spacing: 0.05em;
+  text-transform: uppercase;
+  white-space: nowrap;
   vertical-align: middle;
-  white-space: nowrap;
-  letter-spacing: 0.03em;
 }
-.pill {
+.sev-dot {
   display: inline-block;
-  font-family: var(--font-mono);
-  font-size: 7.1pt;
-  background: #F1F5F9;
-  color: #0F172A;
-  border: 1px solid #CBD5E1;
-  border-radius: 2px;
+  width: 5.5px;
+  height: 5.5px;
+  margin-right: 4px;
+  vertical-align: middle;
+  position: relative;
+  top: -0.8px;
+}
+.sev-critical { color: #9B1C1C; }
+.sev-critical .sev-dot { background: #9B1C1C; }
+.sev-high { color: #9A3412; }
+.sev-high .sev-dot { background: #9A3412; }
+.sev-medium { color: #854D0E; }
+.sev-medium .sev-dot { background: #854D0E; }
+.sev-low { color: #374151; }
+.sev-low .sev-dot { background: #374151; }
+.sev-info { color: #555555; }
+.sev-info .sev-dot { background: #737373; }
+.status-tag {
+  display: inline-block;
+  font-size: 6.8pt;
+  font-weight: 600;
   padding: 1px 5px;
-  margin: 0 4px 3px 0;
+  border: 0.75px solid #262626;
+  background: #FFFFFF;
+  color: #111111;
+  white-space: nowrap;
+  vertical-align: middle;
+}
+.status-open-plain {
+  font-family: var(--font-display);
+  font-size: 7pt;
+  font-weight: 500;
+  color: #555555;
   white-space: nowrap;
 }
-.status-fixed { background: #166534; color: #FFFFFF; }
-.status-escalated { background: #92400E; color: #FFFFFF; }
-.status-open { background: #334155; color: #FFFFFF; }
-.status-failed { background: #991B1B; color: #FFFFFF; }
-.status-pending { background: #1E40AF; color: #FFFFFF; }
-.finding-card {
-  border: 1px solid #CBD5E1;
-  border-top-width: 3px;
-  border-radius: 3px;
-  margin: 7px 0 8px 0;
-  overflow: hidden;
+.status-fixed { border-color: #166534; color: #166534; }
+.status-escalated { border-color: #854D0E; color: #854D0E; }
+.status-open { border-color: #555555; color: #262626; }
+.status-failed { border-color: #9B1C1C; color: #9B1C1C; }
+.status-pending { border-color: #374151; color: #374151; }
+.finding-entry {
+  border-top: 1.5px solid #111111;
+  padding-top: 7px;
+  margin: 10px 0 13px 0;
   break-inside: avoid;
   page-break-inside: avoid;
 }
@@ -1465,100 +1474,122 @@ a.toc-link:hover, a.id-link:hover {
   page-break-after: avoid;
 }
 .finding-head {
-  padding: 5.5px 9px;
-  background: #F8FAFC;
-  border-bottom: 1px solid #CBD5E1;
+  display: flex;
+  justify-content: space-between;
+  align-items: flex-start;
+  gap: 12px;
+  padding-bottom: 5px;
+}
+.finding-head-left { flex: 1; min-width: 0; }
+.finding-id-inline {
+  font-family: var(--font-mono);
+  font-size: 7.4pt;
+  font-weight: 700;
+  color: #9B1C1C;
+  margin-right: 6px;
+}
+.finding-head-right {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  white-space: nowrap;
+  padding-top: 1px;
 }
 .finding-title-line {
   font-family: var(--font-display);
-  font-size: 9.6pt;
+  font-size: 9.8pt;
   font-weight: 700;
-  color: #0F172A;
-  line-height: 1.24;
-  margin-top: 3px;
+  color: #111111;
+  line-height: 1.25;
   overflow-wrap: break-word;
 }
-.finding-body { padding: 6px 10px 7px 10px; }
+.finding-body { padding: 5px 0 0 0; }
 .finding-spec {
   width: 100%;
   border-collapse: collapse;
-  margin: 0;
-  font-size: 7.4pt;
-  background: #FFFFFF;
+  margin: 0 0 6px 0;
+  font-family: var(--font-display);
+  font-size: 7.3pt;
+  border-top: 0.75px solid #111111;
+  border-bottom: 0.75px solid #D4D4D4;
 }
 .finding-spec th, .finding-spec td {
-  padding: 3px 7px;
-  border: 1px solid #E2E8F0;
+  padding: 2.5px 6px 2.5px 0;
+  border: none;
+  border-bottom: 0.5px solid #E5E5E5;
   vertical-align: top;
   text-align: left;
   overflow-wrap: break-word;
 }
+.finding-spec tr:last-child th, .finding-spec tr:last-child td { border-bottom: none; }
 .finding-spec th {
-  width: 18%;
-  background: #F8FAFC;
-  color: #475569;
-  font-weight: 700;
-  font-size: 7pt;
+  width: 17%;
+  color: #555555;
+  font-weight: 600;
+  font-size: 6.7pt;
   text-transform: uppercase;
-  letter-spacing: 0.03em;
+  letter-spacing: 0.04em;
 }
-.finding-spec td {
-  width: 32%;
-  color: #0F172A;
-}
+.finding-spec td { width: 33%; color: #111111; }
 .finding-spec td.loc-cell,
 .finding-spec td.loc-cell code {
-  font-size: 6.9pt;
+  font-size: 6.8pt;
   overflow-wrap: anywhere;
   word-break: normal;
 }
+.standards-inline {
+  font-family: var(--font-mono);
+  font-size: 6.9pt;
+  color: #262626;
+}
 .finding-section {
-  margin: 4px 0;
+  margin: 4.5px 0;
   break-inside: avoid;
   page-break-inside: avoid;
 }
 .finding-kicker {
-  font-size: 6.7pt;
+  font-size: 6.6pt;
   font-weight: 700;
   text-transform: uppercase;
-  letter-spacing: 0.06em;
-  color: #334155;
+  letter-spacing: 0.07em;
+  color: #555555;
   margin: 0 0 1px 0;
 }
 .finding-prose {
-  font-size: 8.1pt;
-  line-height: 1.38;
-  color: #1E293B;
+  font-family: var(--font-prose);
+  font-size: 8.3pt;
+  line-height: 1.42;
+  color: #111111;
   margin: 0;
   overflow-wrap: break-word;
 }
 .poc-steps {
   margin: 1px 0 1px 16px;
   padding: 0;
-  font-size: 8pt;
-  line-height: 1.36;
+  font-family: var(--font-prose);
+  font-size: 8.1pt;
+  line-height: 1.38;
 }
-.poc-steps li {
-  margin-bottom: 1px;
-}
+.poc-steps li { margin-bottom: 1px; }
 .finding-refs {
-  font-size: 7.1pt;
-  color: #475569;
-  border-top: 1px solid #E2E8F0;
-  padding-top: 4px;
+  font-family: var(--font-display);
+  font-size: 7pt;
+  color: #555555;
+  border-top: 0.5px solid #E5E5E5;
+  padding-top: 3.5px;
   margin-top: 5px;
   overflow-wrap: break-word;
 }
 pre.evidence, pre.code-box {
   font-family: var(--font-mono);
-  font-size: 7pt;
-  line-height: 1.34;
-  background: #F4F6F8;
-  color: #0F172A;
-  border: 1px solid #CBD5E1;
-  border-left: 3px solid #334155;
+  font-size: 6.9pt;
+  line-height: 1.36;
+  background: #F6F6F4;
+  color: #111111;
+  border: none;
+  border-top: 0.75px solid #D4D4D4;
+  border-bottom: 0.75px solid #D4D4D4;
   padding: 5.5px 8px;
-  border-radius: 3px;
   white-space: pre-wrap;
   word-break: normal;
   overflow-wrap: break-word;
@@ -1568,52 +1599,51 @@ pre.evidence, pre.code-box {
 }
 .code-label {
   font-family: var(--font-display);
-  font-size: 6.8pt;
+  font-size: 6.6pt;
   font-weight: 700;
   text-transform: uppercase;
-  letter-spacing: 0.05em;
-  color: #334155;
+  letter-spacing: 0.06em;
+  color: #555555;
   margin: 4.5px 0 1.5px 0;
   break-after: avoid;
   page-break-after: avoid;
 }
-.proof-box {
-  background: #F0FDF4;
-  border: 1px solid #BBF7D0;
-  border-left: 3px solid #166534;
+.proof-note {
+  border-top: 0.75px solid #166534;
+  border-bottom: 0.5px solid #D4D4D4;
   color: #14532D;
-  padding: 5px 8px;
-  border-radius: 3px;
-  font-size: 7.6pt;
+  padding: 4px 0;
+  font-family: var(--font-display);
+  font-size: 7.4pt;
   margin-top: 5px;
   break-inside: avoid;
   page-break-inside: avoid;
 }
-.note-box {
-  background: #F8FAFC;
-  border: 1px solid #CBD5E1;
-  padding: 8px 10px;
-  border-radius: 3px;
+.note-line {
+  border-top: 0.75px solid #D4D4D4;
+  border-bottom: 0.75px solid #D4D4D4;
+  padding: 7px 0;
+  font-family: var(--font-prose);
   font-size: 8.6pt;
-  color: #334155;
+  color: #262626;
   margin: 8px 0;
 }
 .risk-matrix th, .risk-matrix td {
   text-align: center;
   padding: 6px 8px;
-  font-size: 7.8pt;
+  font-size: 7.6pt;
+  border-bottom: 0.5px solid #D4D4D4;
 }
-.rm-low { background: #EFF6FF; color: #1E40AF; font-weight: 700; }
-.rm-medium { background: #FFFBEB; color: #92400E; font-weight: 700; }
-.rm-high { background: #FFF7ED; color: #C2410C; font-weight: 700; }
-.rm-critical { background: #FEF2F2; color: #991B1B; font-weight: 700; }
+.rm-low { background: #FFFFFF; color: #555555; font-weight: 600; }
+.rm-medium { background: #F5F5F4; color: #262626; font-weight: 700; }
+.rm-high { background: #E7E5E4; color: #111111; font-weight: 700; }
+.rm-critical { background: #FDECEC; color: #9B1C1C; font-weight: 700; }
 code {
   font-family: var(--font-mono);
-  font-size: 7.9pt;
-  background: #F1F5F9;
-  color: #0F172A;
-  padding: 1px 4px;
-  border-radius: 2px;
+  font-size: 7.6pt;
+  background: transparent;
+  color: #111111;
+  padding: 0;
 }
 .section-block { margin-bottom: 12px; }
 .no-break { break-inside: avoid; page-break-inside: avoid; }
@@ -1621,8 +1651,10 @@ code {
 """
 
 
-def _status_badge_html(status: str) -> str:
+def _status_badge_html(status: str, *, plain_open: bool = False) -> str:
     label = RESOLUTION_LABELS.get(status, status.replace("_", " ").title())
+    if plain_open and status == "open":
+        return f'<span class="status-open-plain">{_esc(label)}</span>'
     css = "status-open"
     if status == "verified_fixed":
         css = "status-fixed"
@@ -1632,13 +1664,12 @@ def _status_badge_html(status: str) -> str:
         css = "status-failed"
     elif status in ("patched_unverified_toolchain", "patched_awaiting_dynamic_retest"):
         css = "status-pending"
-    return f'<span class="badge {css}">{_esc(label)}</span>'
+    return f'<span class="status-tag {css}">{_esc(label)}</span>'
 
 
 def _severity_badge_html(severity: str) -> str:
     sev = severity.lower() if severity.lower() in SEVERITY_COLORS else "info"
-    bg = SEVERITY_COLORS[sev][0]
-    return f'<span class="badge" style="background:{bg}">{_esc(sev.upper())}</span>'
+    return f'<span class="sev-tag sev-{sev}"><span class="sev-dot"></span>{_esc(sev.upper())}</span>'
 
 
 def _testing_approach_label(input_mode: str) -> str:
@@ -1671,7 +1702,7 @@ def _render_cover_html(
         if logo_uri
         else '<div class="brand-wordmark">BULLET</div>'
     )
-    platforms = ", ".join(doc.get("platforms_detected") or []) or "Not detected"
+    platforms = _format_platforms(doc.get("platforms_detected") or [])
     generated_at = str(doc.get("generated_at") or "Not specified")
     gen_date = generated_at[:10] if len(generated_at) >= 10 else generated_at
     approach = _testing_approach_label(str(doc.get("input_mode") or "source"))
@@ -1687,7 +1718,7 @@ def _render_cover_html(
         '<div class="cover-topbar"></div>'
         '<div class="cover-head-row">'
         f"{logo_html}"
-        f'<div class="classification-pill">{_esc(branding["classification"])}</div>'
+        f'<div class="classification-label">{_esc(branding["classification"])}</div>'
         '</div>'
         '<div class="cover-kicker">Mobile Penetration Test and Security Assessment</div>'
         f'<h1 class="cover-title">{_esc(title)}</h1>'
@@ -1705,7 +1736,7 @@ def _render_cover_html(
         '</div>'
         '<div class="cover-footer">'
         '<span>Aligned with OWASP MASVS v2.1.0, MASWE v1.0.0, and MASTG v2.0.0</span>'
-        f'<span>{_esc(branding["classification"])} | Report v{_esc(branding["report_version"].lstrip("v"))} | Schema v{_esc(doc.get("schema_version") or "1.0.0")}</span>'
+        f'<span>{_esc(branding["classification"])} &middot; Report v{_esc(branding["report_version"].lstrip("v"))}</span>'
         '</div>'
         '</section>'
     )
@@ -1721,7 +1752,7 @@ def _render_document_control_and_toc_html(
     stage = "Retest Verification" if _has_remediation_activity(posture) else "Initial Assessment"
     generated_at = str(doc.get("generated_at") or "Not specified")
     gen_date = generated_at[:10] if len(generated_at) >= 10 else generated_at
-    platforms = ", ".join(doc.get("platforms_detected") or []) or "Not detected"
+    platforms = _format_platforms(doc.get("platforms_detected") or [])
     mode = str(doc.get("input_mode") or "source")
 
     revisions = narrative.get("revision_history") or []
@@ -1731,7 +1762,7 @@ def _render_document_control_and_toc_html(
                 "version": branding["report_version"],
                 "date": gen_date,
                 "author": branding["assessor"],
-                "summary": f"{stage} report generated from verified findings data.",
+                "summary": f"{stage} report.",
             }
         ]
     rev_rows = "".join(
@@ -1758,7 +1789,7 @@ def _render_document_control_and_toc_html(
             )
     toc_items = "".join(toc_parts)
     toc_html = (
-        '<div class="toc-box no-break">'
+        '<div class="toc-section no-break">'
         '<h3>Table of Contents</h3>'
         f'<ul class="toc-list">{toc_items}</ul>'
         '</div>'
@@ -1771,7 +1802,7 @@ def _render_document_control_and_toc_html(
         '<table class="meta-grid" style="margin-top:8px">'
         f'<tr><th>Document Version</th><td>v{_esc(branding["report_version"].lstrip("v"))}</td>'
         f'<th>Assessment Stage</th><td>{_esc(stage)}</td></tr>'
-        f'<tr><th>Assessment Date</th><td>{_esc(generated_at)}</td>'
+        f'<tr><th>Assessment Date</th><td>{_esc(gen_date)}</td>'
         f'<th>Classification</th><td>{_esc(branding["classification"])}</td></tr>'
         f'<tr><th>Client</th><td>{_esc(branding["client"])}</td>'
         f'<th>Assessor</th><td>{_esc(branding["assessor"])}</td></tr>'
@@ -1792,7 +1823,7 @@ def _render_positive_controls_html(narrative: Optional[dict[str, Any]]) -> str:
     if not positive:
         return ""
     return (
-        '<div class="positive-box no-break">'
+        '<div class="positive-section no-break">'
         '<h3>Positive Controls Checked</h3>'
         '<ul>'
         + "".join(f"<li>{_esc(p)}</li>" for p in positive)
@@ -1859,7 +1890,7 @@ def _render_executive_section_html(
 ) -> str:
     oc = posture["open_counts"]
     rc = posture["resolved_counts"]
-    verdict_label, verdict_bg = _release_verdict(posture)
+    verdict_label, verdict_color = _release_verdict(posture)
     exec_paras = narrative.get("assessment_overview") or narrative.get("executive_summary") or []
     decisions = narrative.get("key_decisions") or []
     if not exec_paras:
@@ -1867,53 +1898,53 @@ def _render_executive_section_html(
         if not decisions:
             decisions = default_decisions
 
-    sev_chips = "".join(
-        f'<span class="sev-chip" style="background:{SEVERITY_COLORS[s][0]}">'
-        f'{_esc(s.upper())}: {oc[s]}</span>'
-        for s in SEVERITY_ORDER
-    )
+    sev_summary = ", ".join(f"{oc[s]} {s}" for s in SEVERITY_ORDER if oc[s] > 0) or "none open"
     decisions_html = (
-        "<h3>Priority Decisions</h3><ul>"
+        "<h3>Recommended Actions</h3><ul>"
         + "".join(f"<li>{_esc(item)}</li>" for item in decisions)
         + "</ul>"
         if decisions
         else ""
     )
     para_html = "".join(f"<p>{_esc(p)}</p>" for p in exec_paras)
-    callout_text = (
-        f"Overall Posture: {verdict_label}. "
-        f"Score {posture['score']}/100 (Grade {posture['grade']}) across {oc['total']} open finding(s): "
-        f"{oc['critical']} critical, {oc['high']} high, {oc['medium']} medium, {oc['low']} low, {oc['info']} info."
+    lead_text = (
+        f"Release recommendation: {verdict_label}. "
+        f"Measured score is {posture['score']}/100 (Grade {posture['grade']}) across {_plural(oc['total'], 'open finding')} ({sev_summary})."
     )
     return (
         '<section class="section-block" id="sec-overview">'
         f'{_section_heading_html("Assessment Overview", sec_num)}'
-        f'<div class="posture-callout" style="border-left-color:{verdict_bg}">{_esc(callout_text)}</div>'
-        '<div class="score-strip">'
-        '<div class="score-card score-card-primary">'
-        '<div class="score-label">Security Posture</div>'
-        f'<div class="score-value">{posture["score"]}/100</div>'
-        f'<div class="score-sub">Grade {_esc(posture["grade"])} (measured open findings)</div>'
-        f'<div class="verdict-badge" style="background:{verdict_bg}">{_esc(verdict_label)}</div>'
+        f'<p class="lead-line">{_esc(lead_text)}</p>'
+        '<div class="key-figures">'
+        '<div class="key-cell">'
+        '<div class="key-label">Score</div>'
+        f'<div class="key-value">{posture["score"]}/100</div>'
+        f'<div class="key-sub">Grade {_esc(posture["grade"])}</div>'
         '</div>'
-        '<div class="score-card">'
-        '<div class="score-label">Open Findings</div>'
-        f'<div class="score-value">{oc["total"]}</div>'
-        f'<div class="sev-row">{sev_chips}</div>'
+        '<div class="key-cell">'
+        '<div class="key-label">Recommendation</div>'
+        f'<div class="verdict-text" style="color:{verdict_color}">{_esc(verdict_label)}</div>'
+        f'<div class="key-sub">{_plural(oc["total"], "open finding")}</div>'
         '</div>'
-        '<div class="score-card">'
-        '<div class="score-label">Remediation Status</div>'
-        f'<div class="score-value">{rc["verified_fixed"]}</div>'
-        f'<div class="score-sub">Verified fixed | {rc["escalated"]} escalated | {rc["false_positive"]} dismissed</div>'
+        '<div class="key-cell">'
+        '<div class="key-label">Open by Severity</div>'
+        f'<div class="key-sub" style="color:#111111;margin-top:4px">'
+        f'{oc["critical"]} critical &middot; {oc["high"]} high &middot; {oc["medium"]} medium<br>'
+        f'{oc["low"]} low &middot; {oc["info"]} info</div>'
+        '</div>'
+        '<div class="key-cell">'
+        '<div class="key-label">Fix Tracking</div>'
+        f'<div class="key-value">{rc["verified_fixed"]}</div>'
+        f'<div class="key-sub">Verified fixed &middot; {rc["escalated"]} escalated &middot; {rc["false_positive"]} dismissed</div>'
         '</div>'
         '</div>'
         f"{para_html}"
         f"{decisions_html}"
         f"{_render_domain_severity_table_html(doc)}"
-        '<div class="chart-panel">'
+        '<div class="chart-wrap">'
         f"{_render_severity_chart_svg(oc)}"
         '</div>'
-        '<div class="chart-panel">'
+        '<div class="chart-wrap">'
         f"{_render_masvs_heatmap_svg(posture['masvs_posture'])}"
         '</div>'
         '</section>'
@@ -1967,11 +1998,11 @@ def _render_remediation_section_html(
     return (
         '<section class="section-block" id="sec-remediation">'
         f'{_section_heading_html("Remediation Progress Summary", sec_num)}'
-        f'<p>Before-and-after remediation delta: {initial_triaged} active triaged finding(s) tracked, '
+        f'<p>Fix status: {initial_triaged} active finding(s) tracked, '
         f'{rc["verified_fixed"]} verified fixed, {rc["escalated"]} escalated, '
-        f'{rc["patched_unverified_toolchain"]} awaiting local toolchain verification, '
-        f'{rc["patched_awaiting_dynamic_retest"]} awaiting dynamic retest, '
-        f'{rc["verification_failed"]} failed verification, and {posture["open_counts"]["total"]} remaining open.</p>'
+        f'{rc["patched_unverified_toolchain"]} awaiting local checks, '
+        f'{rc["patched_awaiting_dynamic_retest"]} awaiting runtime retest, '
+        f'{rc["verification_failed"]} failed checks, and {posture["open_counts"]["total"]} remaining open.</p>'
         f"{table_html}"
         '</section>'
     )
@@ -2072,11 +2103,11 @@ def _work_package_rows(cov: dict[str, Any]) -> list[tuple[str, str, str]]:
     wp5_tools = (["MobSF dynamic"] if mobsf_dynamic != "Not run" else []) + dynamic_tools
 
     packages = (
-        ("WP1: Static Code and Config Analysis", wp1_tools),
-        ("WP2: Binary and Manifest Hardening", wp2_tools),
-        ("WP3: Dependency and CVE / SBOM Audit", wp3_tools),
-        ("WP4: Deep Flow and Taint Engines", wp4_tools),
-        ("WP5: Dynamic Runtime Analysis", wp5_tools),
+        ("Static code and config review", wp1_tools),
+        ("Binary and manifest checks", wp2_tools),
+        ("Dependency and CVE scan", wp3_tools),
+        ("Deep code-flow analysis", wp4_tools),
+        ("Runtime analysis", wp5_tools),
     )
     rows: list[tuple[str, str, str]] = []
     for label, matched in packages:
@@ -2084,7 +2115,7 @@ def _work_package_rows(cov: dict[str, Any]) -> list[tuple[str, str, str]]:
         if deduped:
             rows.append((label, "Completed", ", ".join(deduped)))
         else:
-            rows.append((label, "Not run", "No matching tool executed in this run"))
+            rows.append((label, "Not run", "Not run in this assessment"))
     return rows
 
 
@@ -2116,19 +2147,20 @@ def _render_coverage_section_html(
     return (
         '<section class="section-block" id="sec-scope">'
         f'{_section_heading_html("Assessment Scope and Coverage Gaps", sec_num)}'
-        '<table class="data-table">'
+        '<table class="data-table no-break">'
         '<thead><tr><th>Capability</th><th>Status or Tools Used</th></tr></thead>'
         '<tbody>'
         f'<tr><td>MobSF Static Analysis</td><td>{_esc(mobsf_static)}</td></tr>'
         f'<tr><td>MobSF Dynamic Analysis</td><td>{_esc(mobsf_dynamic)}</td></tr>'
         f'<tr><td>Local Static Tools</td><td>{_esc(local_static)}</td></tr>'
         f'<tr><td>Local Dynamic Tools</td><td>{_esc(local_dynamic)}</td></tr>'
-        f'<tr><td>Recorded Coverage Gaps</td><td>{gaps_html}</td></tr>'
         '</tbody></table>'
+        '<h3>Known Coverage Gaps</h3>'
+        f'{gaps_html if gaps else "<p>None recorded.</p>"}'
         '<div class="no-break">'
-        '<h3>Analysis Work Packages</h3>'
+        '<h3>Analysis Coverage</h3>'
         '<table class="data-table data-table-compact">'
-        '<thead><tr><th>Work Package</th><th class="nowrap">Status</th><th>Tools Executed</th></tr></thead>'
+        '<thead><tr><th>Check Area</th><th class="nowrap">Status</th><th>Tools Run</th></tr></thead>'
         f'<tbody>{wp_rows}</tbody></table>'
         '</div>'
         f"{positive_html}"
@@ -2144,24 +2176,23 @@ def _render_findings_index_html(doc: dict[str, Any], sec_num: Optional[str] = No
     for f in active:
         fid = str(f.get("id") or "")
         sev = str(f.get("severity") or "info").lower()
-        triage_raw = str((f.get("triage") or {}).get("status") or "untriaged")
-        triage_label = triage_raw.replace("_", " ")
+        review_label = _format_review_status(str((f.get("triage") or {}).get("status") or "untriaged"))
         res_status = str((f.get("resolution") or {}).get("status") or "open")
         rows.append(
             "<tr>"
             f'<td class="nowrap"><a class="id-link" href="#finding-{_esc(fid)}"><code>{_esc(fid)}</code></a></td>'
-            f'<td>{_soft_wrap_title_html(str(f.get("title") or ""))}</td>'
+            f'<td>{_soft_wrap_title_html(_clean_display_title(str(f.get("title") or "")))}</td>'
             f'<td class="nowrap">{_severity_badge_html(sev)}</td>'
-            f'<td class="nowrap">{_esc(f.get("platform") or "-")}</td>'
+            f'<td class="nowrap">{_esc(_format_platforms([f.get("platform")]) if f.get("platform") else "-")}</td>'
             f'<td class="nowrap"><code>{_esc(f.get("masvs") or "-")}</code></td>'
-            f'<td>{_esc(triage_label)}</td>'
-            f'<td class="nowrap">{_status_badge_html(res_status)}</td>'
+            f'<td>{_esc(review_label)}</td>'
+            f'<td class="nowrap">{_status_badge_html(res_status, plain_open=True)}</td>'
             "</tr>"
         )
     return (
         '<section class="section-block page-break-before" id="sec-findings-index">'
         f'{_section_heading_html("Summary of Findings", sec_num)}'
-        '<p class="section-lead">Master index of active findings sorted by severity. Select a finding ID to jump to its technical card.</p>'
+        '<p class="section-lead">All active findings ordered by severity. Select an ID to jump to the write-up.</p>'
         '<table class="data-table data-table-compact data-table-fixed">'
         '<colgroup>'
         '<col style="width:13.5%">'
@@ -2174,7 +2205,7 @@ def _render_findings_index_html(doc: dict[str, Any], sec_num: Optional[str] = No
         '</colgroup>'
         '<thead><tr><th class="nowrap">ID</th><th>Title</th><th class="nowrap">Severity</th>'
         '<th class="nowrap">Platform</th><th class="nowrap">MASVS</th>'
-        '<th class="nowrap">Triage</th><th class="nowrap">Status</th></tr></thead>'
+        '<th class="nowrap">Review</th><th class="nowrap">Status</th></tr></thead>'
         f'<tbody>{"".join(rows)}</tbody></table>'
         '</section>'
     )
@@ -2192,8 +2223,8 @@ def _render_executive_highlights_html(doc: dict[str, Any], sec_num: Optional[str
     if not priority:
         return (
             '<section class="section-block">'
-            '<h2>Priority Risk Highlights</h2>'
-            '<div class="note-box">Zero open findings remain after triage and remediation checks.</div>'
+            '<h2>Key Open Findings</h2>'
+            '<div class="note-line">No open findings remain after review and fix checks.</div>'
             '</section>'
         )
     rows = []
@@ -2207,14 +2238,14 @@ def _render_executive_highlights_html(doc: dict[str, Any], sec_num: Optional[str
             f'<td>{_esc(f.get("title"))}</td>'
             f'<td><code>{_esc(f.get("masvs"))}</code></td>'
             f'<td>{_esc(fix_label)}</td>'
-            f'<td>{_status_badge_html(res_status)}</td>'
+            f'<td>{_status_badge_html(res_status, plain_open=True)}</td>'
             "</tr>"
         )
     return (
         '<section class="section-block" id="sec-highlights">'
-        f'{_section_heading_html("Priority Risk Highlights", sec_num)}'
+        f'{_section_heading_html("Key Open Findings", sec_num)}'
         '<table class="data-table">'
-        '<thead><tr><th>ID</th><th>Severity</th><th>Issue</th><th>MASVS</th><th>Remediation Tier</th><th>Status</th></tr></thead>'
+        '<thead><tr><th>ID</th><th>Severity</th><th>Issue</th><th>MASVS</th><th>Fix Scope</th><th>Status</th></tr></thead>'
         f'<tbody>{"".join(rows)}</tbody></table>'
         '</section>'
     )
@@ -2227,7 +2258,7 @@ def _render_compliance_matrix_html(
     sec_num: Optional[str] = None,
 ) -> str:
     chart_html = (
-        f'<div class="chart-panel">{_render_masvs_heatmap_svg(posture["masvs_posture"])}</div>'
+        f'<div class="chart-wrap">{_render_masvs_heatmap_svg(posture["masvs_posture"])}</div>'
         if include_chart
         else ""
     )
@@ -2269,8 +2300,8 @@ def _render_compliance_matrix_html(
             f'<td class="nowrap"><code>{_esc(f.get("cwe") or "-")}</code></td>'
             f'<td class="nowrap"><code>{_esc(f.get("id"))}</code></td>'
             f'<td class="nowrap">{_severity_badge_html(str(f.get("severity") or "info"))}</td>'
-            f'<td class="nowrap">{_esc((f.get("triage") or {}).get("status") or "untriaged")}</td>'
-            f'<td class="nowrap">{_status_badge_html(str((f.get("resolution") or {}).get("status") or "open"))}</td>'
+            f'<td class="nowrap">{_esc(_format_review_status(str((f.get("triage") or {}).get("status") or "untriaged"), lowercase=True))}</td>'
+            f'<td class="nowrap">{_status_badge_html(str((f.get("resolution") or {}).get("status") or "open"), plain_open=True)}</td>'
             "</tr>"
         )
     detail_table = (
@@ -2278,10 +2309,10 @@ def _render_compliance_matrix_html(
         '<thead><tr><th class="nowrap">MASVS</th><th class="nowrap">MASWE</th>'
         '<th class="nowrap">MASTG</th><th class="nowrap">CWE</th>'
         '<th class="nowrap">Finding ID</th><th class="nowrap">Severity</th>'
-        '<th class="nowrap">Triage</th><th class="nowrap">Resolution</th></tr></thead>'
+        '<th class="nowrap">Review</th><th class="nowrap">Status</th></tr></thead>'
         f'<tbody>{"".join(mapping_rows)}</tbody></table>'
         if mapping_rows
-        else '<div class="note-box">No active findings mapped to OWASP MASVS controls.</div>'
+        else '<div class="note-line">No active findings mapped to OWASP MASVS controls.</div>'
     )
     return (
         '<section class="section-block" id="sec-compliance">'
@@ -2290,7 +2321,7 @@ def _render_compliance_matrix_html(
         '<table class="data-table">'
         '<colgroup><col style="width:18%"><col style="width:16%"><col style="width:15%">'
         '<col style="width:7%"><col style="width:7%"><col style="width:10%"><col style="width:27%"></colgroup>'
-        '<thead><tr><th>Category</th><th class="nowrap">Domain</th><th>Posture</th><th>Open</th><th>Fixed</th><th>Dismissed</th><th>Mapped Controls</th></tr></thead>'
+        '<thead><tr><th>Category</th><th class="nowrap">Domain</th><th>Status</th><th>Open</th><th>Fixed</th><th>Dismissed</th><th>Mapped Controls</th></tr></thead>'
         f'<tbody>{"".join(summary_rows)}</tbody></table></div>'
         '<h3>Control-Level Finding Mapping</h3>'
         f"{detail_table}"
@@ -2308,7 +2339,7 @@ def _render_findings_section_html(
         return (
             '<section class="section-block" id="sec-findings">'
             f'{_section_heading_html("Detailed Technical Findings", sec_num)}'
-            '<div class="note-box">Zero active findings remained after triage.</div>'
+            '<div class="note-line">No active findings remain after review.</div>'
             '</section>'
         )
 
@@ -2323,18 +2354,18 @@ def _render_findings_section_html(
         blocks.append(f'<h3>{_esc(sev.title())} Severity ({len(group)})</h3>')
         for f in group:
             fid = str(f.get("id") or "")
-            sev_top_color = SEVERITY_COLORS[sev][0]
             res = f.get("resolution") or {}
             res_status = str(res.get("status") or "open")
-            triage = f.get("triage") or {}
+            review_label = _format_review_status(str((f.get("triage") or {}).get("status") or "untriaged"))
             fix_label = FIXABILITY_LABELS.get(str(f.get("fixability") or ""), str(f.get("fixability") or ""))
-            pills = [f'<span class="pill">{_esc(f.get("masvs"))}</span>']
+            std_parts = [str(f.get("masvs"))] if f.get("masvs") else []
             if f.get("maswe"):
-                pills.append(f'<span class="pill">{_esc(f.get("maswe"))}</span>')
+                std_parts.append(str(f["maswe"]))
             for mastg_id in f.get("mastg") or []:
-                pills.append(f'<span class="pill">{_esc(mastg_id)}</span>')
+                std_parts.append(str(mastg_id))
             if f.get("cwe"):
-                pills.append(f'<span class="pill">{_esc(f.get("cwe"))}</span>')
+                std_parts.append(str(f["cwe"]))
+            standards_text = " · ".join(std_parts) if std_parts else "-"
 
             note = dict(_default_finding_notes(f))
             custom = notes_map.get(fid)
@@ -2393,20 +2424,13 @@ def _render_findings_section_html(
                 if steps
                 else ""
             )
-            ref_items: list[str] = []
-            for label in (f.get("masvs"), f.get("maswe"), f.get("cwe")):
-                if label:
-                    ref_items.append(str(label))
-            for mastg_id in f.get("mastg") or []:
-                if mastg_id:
-                    ref_items.append(str(mastg_id))
-            ref_doc = str((f.get("remediation") or {}).get("reference_doc") or "").strip()
-            if ref_doc:
-                ref_items.append(ref_doc)
-            for custom_ref in note.get("references") or []:
-                if custom_ref:
-                    ref_items.append(str(custom_ref))
-            dedup_refs = list(dict.fromkeys(ref_items))
+            dedup_refs = [
+                r for r in dict.fromkeys(
+                    [str(label) for label in (f.get("masvs"), f.get("maswe"), f.get("cwe")) if label]
+                    + [str(m) for m in (f.get("mastg") or []) if m]
+                    + [str(c) for c in (note.get("references") or []) if c]
+                )
+            ]
             refs_html = (
                 f'<div class="finding-refs"><strong>References:</strong> {_esc(", ".join(dedup_refs))}</div>'
                 if dedup_refs
@@ -2433,28 +2457,30 @@ def _render_findings_section_html(
             if res.get("verification_evidence"):
                 proof_parts.append(f"Verification evidence: {res['verification_evidence']}")
             proof_html = (
-                f'<div class="proof-box">{_esc(" | ".join(proof_parts))}</div>'
+                f'<div class="proof-note">{_esc(" | ".join(proof_parts))}</div>'
                 if proof_parts
                 else ""
             )
             card_html = (
-                f'<article class="finding-card" id="finding-{_esc(fid)}" style="border-top-color:{sev_top_color}">'
+                f'<article class="finding-entry" id="finding-{_esc(fid)}">'
                 '<div class="finding-top">'
                 '<div class="finding-head">'
-                f'{_severity_badge_html(sev)} '
-                f'<span class="pill">{_esc(fid)}</span> '
-                f'{_status_badge_html(res_status)} '
-                f'<span class="pill">{_esc(fix_label)}</span>'
-                f'<div class="finding-title-line">{_esc(f.get("title"))}</div>'
+                '<div class="finding-head-left">'
+                f'<div class="finding-title-line"><span class="finding-id-inline">{_esc(fid)}</span>{_esc(_clean_display_title(str(f.get("title") or "")))}</div>'
+                '</div>'
+                '<div class="finding-head-right">'
+                f'{_severity_badge_html(sev)}'
+                f'{_status_badge_html(res_status)}'
+                '</div>'
                 '</div>'
                 '<table class="finding-spec">'
-                f'<tr><th>Platform / Layer</th><td>{_esc(f.get("platform"))} / {_esc(f.get("layer"))}</td>'
-                f'<th>Confidence / Triage</th><td>{_esc(f.get("confidence"))} / {_esc(triage.get("status") or "untriaged")}</td></tr>'
-                f'<tr><th>Remediation Tier</th><td>{_esc(fix_label)}</td>'
+                f'<tr><th>Platform / Layer</th><td>{_esc(_format_platforms([f.get("platform")]))} / {_esc(str(f.get("layer") or "").capitalize())}</td>'
+                f'<th>Confidence / Review</th><td>{_esc(str(f.get("confidence") or "").capitalize())} / {_esc(review_label)}</td></tr>'
+                f'<tr><th>Fix Scope</th><td>{_esc(fix_label)}</td>'
                 f'<th>Detected by:</th><td>{_esc(detected_by)}</td></tr>'
                 f'{rating_row}'
                 f'<tr><th>Affected Location</th><td colspan="3" class="loc-cell"><code>{_format_location_html(f.get("location") or {})}</code></td></tr>'
-                f'<tr><th>Mapped Standards</th><td colspan="3">{"".join(pills)}</td></tr>'
+                f'<tr><th>Standards</th><td colspan="3" class="standards-inline">{_esc(standards_text)}</td></tr>'
                 '</table>'
                 '</div>'
                 '<div class="finding-body">'
@@ -2506,30 +2532,30 @@ def _render_appendices_html(doc: dict[str, Any]) -> str:
             '<col style="width:23%">'
             '</colgroup>'
             '<thead><tr><th class="nowrap">ID</th><th>Title</th><th class="nowrap">Severity</th>'
-            '<th class="nowrap">MASVS</th><th>Location</th><th>Triage Rationale</th></tr></thead>'
+            '<th class="nowrap">MASVS</th><th>Location</th><th>Reason Dismissed</th></tr></thead>'
             f'<tbody>{"".join(rows)}</tbody></table>'
         )
     else:
-        app_a_body = '<div class="note-box">No findings were dismissed as false positives during triage.</div>'
+        app_a_body = '<div class="note-line">No findings were dismissed during review.</div>'
 
     return (
         '<section class="section-block" id="sec-appendix-a">'
-        '<h2>Appendix A: Dismissed and False Positives Audit Trail</h2>'
+        '<h2>Appendix A: Dismissed Findings</h2>'
         f"{app_a_body}"
         '</section>'
         '<div id="sec-appendix-b"></div>'
         '<section class="section-block no-break"><h2>Appendix B: Methodology and Standards</h2>'
         '<p>This assessment maps findings against OWASP MASVS v2.1.0, MASWE v1.0.0, and MASTG v2.0.0. '
         'Secret values are redacted to prefix, suffix, and a 12-character SHA-256 fingerprint prior to report generation. '
-        'All counts and posture scores are calculated directly from the findings JSON without synthetic metrics.</p>'
+        'All counts and scores are calculated directly from the assessment results without synthetic metrics.</p>'
         '<table class="data-table">'
-        '<thead><tr><th>Scoring or Remediation Rule</th><th>Definition</th></tr></thead>'
+        '<thead><tr><th>Scoring or Fix Rule</th><th>Definition</th></tr></thead>'
         '<tbody>'
-        '<tr><td>Posture Score (0 to 100)</td><td>Starts at 100 and subtracts 25 per open critical, 12 per high, 5 per medium, 2 per low, and 0 per informational finding (clamped at 0).</td></tr>'
+        '<tr><td>Security Score (0 to 100)</td><td>Starts at 100 and subtracts 25 per open critical, 12 per high, 5 per medium, 2 per low, and 0 per informational finding (clamped at 0).</td></tr>'
         '<tr><td>Grade Scale</td><td>A: 90+ with 0 critical. B: 80+ with 0 critical. C: 65+. D: 45+. F: below 45.</td></tr>'
-        '<tr><td>Tier 1 (Auto)</td><td>Deterministic manifest, plist, XML, or build configuration hardening verified by build and rescan gates.</td></tr>'
-        '<tr><td>Tier 2 (Guided)</td><td>Code refactors requiring migration review and explicit developer confirmation before editing.</td></tr>'
-        '<tr><td>Tier 3 (Human)</td><td>Credential rotation, backend architecture, certificate pinning, or attestation work requiring human ownership.</td></tr>'
+        '<tr><td>Config fix</td><td>Manifest, plist, XML, or build setting change verified by build and rescan checks.</td></tr>'
+        '<tr><td>Code change</td><td>Source refactor that needs review and testing before merging.</td></tr>'
+        '<tr><td>Manual fix</td><td>Key rotation, backend change, certificate pinning, or platform setup handled by engineering or security owners.</td></tr>'
         '</tbody></table>'
         '</section>'
         '<section class="section-block no-break" id="sec-appendix-c">'
@@ -2560,12 +2586,12 @@ def _render_appendices_html(doc: dict[str, Any]) -> str:
         '<tr><td class="nowrap"><strong>Medium</strong></td><td>Needs moderate skill, specific app state, local access, or chained conditions to trigger.</td></tr>'
         '<tr><td class="nowrap"><strong>High</strong></td><td>Needs advanced skills, root or jailbreak access, custom tooling, or rare timing conditions.</td></tr>'
         '</tbody></table>'
-        '<div class="note-box">'
-        '<strong>Triage and Resolution Status:</strong> '
-        'Confirmed items were verified directly in the build or source. '
-        'Needs manual check items need source code, server access, or authorized runtime testing to confirm. '
-        'Verified fixed items passed post-fix build and rescan checks. '
-        'Escalated items require owner action such as key rotation or backend changes.'
+        '<div class="note-line">'
+        '<strong>Review and Fix Status:</strong> '
+        '<strong>Confirmed</strong> items were verified directly in the build or source. '
+        '<strong>Needs review</strong> items require source code, server access, or authorized runtime testing to confirm. '
+        '<strong>Verified fixed</strong> items passed post-fix build and rescan checks. '
+        '<strong>Escalated</strong> items require owner action such as key rotation or backend changes.'
         '</div>'
         '</section>'
     )
@@ -2675,7 +2701,7 @@ def render_html_report(
             body_sections.append(_render_remediation_section_html(safe_doc, posture, sec_num=_next_num()))
             toc_entries.append(("sec-remediation", "Remediation Progress Summary"))
         body_sections.append(_render_executive_highlights_html(safe_doc, sec_num=_next_num()))
-        toc_entries.append(("sec-highlights", "Priority Risk Highlights"))
+        toc_entries.append(("sec-highlights", "Key Open Findings"))
     elif profile == "compliance":
         body_sections.append(_render_compliance_matrix_html(safe_doc, posture, include_chart=True, sec_num=_next_num()))
         toc_entries.append(("sec-compliance", "OWASP MASVS v2.1.0 Compliance Matrix"))
@@ -2688,7 +2714,7 @@ def render_html_report(
         body_sections.append(_render_coverage_section_html(safe_doc, safe_narrative, sec_num=_next_num()))
         toc_entries.append(("sec-scope", "Assessment Scope and Coverage Gaps"))
         body_sections.append(_render_appendices_html(safe_doc))
-        toc_entries.append(("sec-appendix-a", "Appendix A: Dismissed and False Positives Audit Trail"))
+        toc_entries.append(("sec-appendix-a", "Appendix A: Dismissed Findings"))
         toc_entries.append(("sec-appendix-b", "Appendix B: Methodology and Standards"))
         toc_entries.append(("sec-appendix-c", "Appendix C: Severity and Exploit Difficulty Definitions"))
     else:
@@ -2716,7 +2742,7 @@ def render_html_report(
         body_sections.append(_render_findings_section_html(safe_doc, safe_narrative, sec_num=_next_num()))
         toc_entries.append(("sec-findings", "Detailed Technical Findings"))
         body_sections.append(_render_appendices_html(safe_doc))
-        toc_entries.append(("sec-appendix-a", "Appendix A: Dismissed and False Positives Audit Trail"))
+        toc_entries.append(("sec-appendix-a", "Appendix A: Dismissed Findings"))
         toc_entries.append(("sec-appendix-b", "Appendix B: Methodology and Standards"))
         toc_entries.append(("sec-appendix-c", "Appendix C: Severity and Exploit Difficulty Definitions"))
 
@@ -3133,7 +3159,7 @@ def _draw_stdlib_scorecard(
     meta_y = canvas.y - meta_h
     canvas.fill_rect(canvas.margin_x, meta_y, canvas.content_w, meta_h, SEVERITY_RGB["tint"])
     canvas.stroke_rect(canvas.margin_x, meta_y, canvas.content_w, meta_h, SEVERITY_RGB["border"])
-    platforms = ", ".join(doc.get("platforms_detected") or []) or "Not detected"
+    platforms = _format_platforms(doc.get("platforms_detected") or [])
     verdict_label, _verdict_hex = _release_verdict(posture)
     canvas.text(
         canvas.margin_x + 8,
@@ -3493,13 +3519,13 @@ def write_stdlib_pdf(
                 canvas.paragraph(f"* {item}", size=8.3)
 
     if profile == "executive":
-        canvas.section_heading("Priority Risk Highlights")
+        canvas.section_heading("Key Open Findings")
         open_items = [
             f for f in _sorted_active_findings(safe_doc)
             if str((f.get("resolution") or {}).get("status") or "open") not in ("verified_fixed", "wont_fix")
         ]
         if not open_items:
-            canvas.paragraph("Zero open findings remain after triage and remediation checks.", size=8.6)
+            canvas.paragraph("No open findings remain after review and fix checks.", size=8.6)
         else:
             for item in open_items[:8]:
                 canvas.paragraph(
@@ -3526,19 +3552,19 @@ def write_stdlib_pdf(
         canvas.section_heading("Detailed Technical Findings")
         active = _sorted_active_findings(safe_doc)
         if not active:
-            canvas.paragraph("Zero active findings remained after triage.", size=8.8)
+            canvas.paragraph("No active findings remain after review.", size=8.8)
         else:
             for item in active:
                 _draw_stdlib_finding_card(canvas, item, safe_narrative["finding_notes"])
 
     if profile in ("full", "compliance"):
-        canvas.section_heading("Appendix A: Dismissed and False Positives")
+        canvas.section_heading("Appendix A: Dismissed Findings")
         dismissed = _dismissed_findings(safe_doc)
         if not dismissed:
-            canvas.paragraph("No findings were dismissed as false positives during triage.", size=8.4)
+            canvas.paragraph("No findings were dismissed during review.", size=8.4)
         else:
             for item in dismissed:
-                rationale = str((item.get("triage") or {}).get("rationale") or "No rationale recorded.")
+                rationale = str((item.get("triage") or {}).get("rationale") or "No reason recorded.")
                 canvas.paragraph(
                     f"{item.get('id')} ({str(item.get('severity', 'info')).upper()}): "
                     f"{item.get('title')} - {rationale}",

@@ -1052,9 +1052,9 @@ class TestGenerateReport(unittest.TestCase):
             "Initial deep assessment delivery.",
             "Table of Contents",
             "Hold Release",
-            "Analysis Work Packages",
-            "WP1: Static Code and Config Analysis",
-            "WP5: Dynamic Runtime Analysis",
+            "Analysis Coverage",
+            "Static code and config review",
+            "Runtime analysis",
             "Summary of Findings",
             '<th class="nowrap">Domain</th>',
             "Reproduction Steps",
@@ -1063,7 +1063,7 @@ class TestGenerateReport(unittest.TestCase):
             "Technical Evidence",
             "Appendix C: Severity and Exploit Difficulty Definitions",
             "Exploit Difficulty Definitions",
-            "positive-box",
+            "positive-section",
         ):
             self.assertIn(marker, html_out)
 
@@ -1111,6 +1111,13 @@ class TestGenerateReport(unittest.TestCase):
         self.assertNotIn("Executive Summary", html_out)
         self.assertNotIn("Executive Security Brief", html_out)
         self.assertNotIn("-apple-system", html_out)
+        self.assertNotIn("triage", html_out.lower())
+        self.assertNotIn("needs_manual_check", html_out)
+        self.assertNotIn("#0F172A", html_out)
+        self.assertNotIn("#F8FAFC", html_out)
+        self.assertNotIn("#C2410C", html_out)
+        self.assertNotIn("border-left: 4px", html_out)
+        self.assertNotIn("border-left: 3px", html_out)
         for marker in (
             "Mobile Penetration Testing Report",
             "Assessment Overview",
@@ -1118,11 +1125,12 @@ class TestGenerateReport(unittest.TestCase):
             "Black-Box (Compiled Binary)",
             "Findings by Security Domain and Severity",
             "Qualitative Risk Matrix (Likelihood vs. Impact)",
+            "finding-entry",
             "finding-section",
-            "background: #F4F6F8;",
-            'Avenir Next',
-            'Helvetica Neue',
-            'Menlo',
+            "background: #F6F6F4;",
+            "Charter",
+            "Avenir Next",
+            "Menlo",
             'font-family="Avenir Next, Helvetica Neue, Liberation Sans, Arial, sans-serif"',
         ):
             self.assertIn(marker, html_out)

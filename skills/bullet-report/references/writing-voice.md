@@ -1,6 +1,6 @@
 # Writing Voice and Antislop Copy Guide
 
-Every Bullet narrative, assessment overview, triage rationale, remediation note, and report paragraph follows strict anti-AI-slop rules and separates **Leadership and Business Voice** from **Plain-Spoken Engineering Voice**. Pass `--strict-copy` to `generate_report.py` to enforce the automated linter before producing a deliverable.
+Every Bullet narrative, assessment overview, review note, fix note, and report paragraph follows strict anti-AI-slop rules and separates **Leadership and Business Voice** from **Plain-Spoken Engineering Voice**. Pass `--strict-copy` to `generate_report.py` to enforce the automated linter before producing a deliverable. Avoid internal tool jargon (`triage`, `untriaged`, `needs_manual_check`, `Tier 1/2/3`, `WP1`..`WP5`) in client-facing narrative prose; use plain words like `review`, `unreviewed`, `needs review`, and `config fix` / `code change` / `manual fix`.
 
 ## 1. Automated Antislop Rules
 
