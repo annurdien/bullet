@@ -3,7 +3,7 @@
 </p>
 
 <p align="center">
-  Open-source mobile security skills for AI coding agents across Android, iOS, Flutter, React Native, and Capacitor source code or APK, AAB, XAPK, APKS, and IPA builds. Mapped to OWASP MASVS v2.1.0, MASWE v1.0.0, and MASTG v2.0.0.
+  Mobile security skills for AI coding agents across Android, iOS, Flutter, React Native, and Capacitor source code or APK, AAB, XAPK, APKS, and IPA builds. Mapped to OWASP MASVS v2.1.0, MASWE v1.0.0, and MASTG v2.0.0.
 </p>
 
 ## Install
