@@ -360,7 +360,10 @@ class TestGenerateReport(unittest.TestCase):
                 if low_name in ("src", "href", "xlink:href"):
                     self.assertFalse(val.startswith(("http://", "https://", "javascript:")), f"Unsafe {attr_name}={val}")
                     if low_name == "src":
-                        self.assertTrue(val.startswith("data:image/svg+xml;base64,"), f"Unexpected src={val}")
+                        self.assertTrue(
+                            val.startswith(("data:image/png;base64,", "data:image/svg+xml;base64,")),
+                            f"Unexpected src={val}",
+                        )
 
         # Zero external src=/href= URLs and zero CSS external imports/urls
         self.assertIsNone(re.search(r'\b(?:src|href)\s*=\s*["\']?\s*https?://', html_out, re.I))
@@ -1111,6 +1114,7 @@ class TestGenerateReport(unittest.TestCase):
         self.assertNotIn("Executive Summary", html_out)
         self.assertNotIn("Executive Security Brief", html_out)
         self.assertNotIn("-apple-system", html_out)
+        self.assertNotIn("Charter", html_out)
         self.assertNotIn("triage", html_out.lower())
         self.assertNotIn("needs_manual_check", html_out)
         self.assertNotIn("#0F172A", html_out)
@@ -1125,13 +1129,17 @@ class TestGenerateReport(unittest.TestCase):
             "Black-Box (Compiled Binary)",
             "Findings by Security Domain and Severity",
             "Qualitative Risk Matrix (Likelihood vs. Impact)",
+            "cover-masthead",
+            "data:image/png;base64,",
+            "#111318",
+            "#1D3557",
             "finding-entry",
             "finding-section",
-            "background: #F6F6F4;",
-            "Charter",
-            "Avenir Next",
+            "background: #F6F7FA;",
+            "Proxima Nova",
+            "Helvetica Neue",
             "Menlo",
-            'font-family="Avenir Next, Helvetica Neue, Liberation Sans, Arial, sans-serif"',
+            'font-family="Proxima Nova, Helvetica Neue, Liberation Sans, Arial, sans-serif"',
         ):
             self.assertIn(marker, html_out)
 

@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="assets/bullet-logo.svg" alt="Bullet" width="520" height="130" />
+  <img src="assets/bullet-logo-with-word.png" alt="Bullet" width="540" height="180" />
 </p>
 
 <p align="center">

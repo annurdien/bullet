@@ -419,6 +419,15 @@ class TestSkillLint(unittest.TestCase):
                     self.assertTrue(logo_path.is_file(), "bullet-report: missing bullet-logo.svg")
                     root = ET.fromstring(logo_path.read_text(encoding="utf-8"))
                     self.assertTrue(root.tag.endswith("svg"), f"Invalid SVG root: {root.tag}")
+                    mark_path = iso_dir / "assets" / "bullet-logo-without-word.png"
+                    self.assertTrue(
+                        mark_path.is_file(),
+                        "bullet-report: missing bullet-logo-without-word.png",
+                    )
+                    self.assertTrue(
+                        mark_path.read_bytes().startswith(b"\x89PNG\r\n\x1a\n"),
+                        "bullet-report: invalid bullet-logo-without-word.png header",
+                    )
 
                 # Every script in the isolated skill directory must run --help standalone.
                 scripts = sorted((iso_dir / "scripts").glob("*.py"))

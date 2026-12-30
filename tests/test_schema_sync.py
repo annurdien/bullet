@@ -242,6 +242,25 @@ class TestSchemaAndAssetSync(unittest.TestCase):
         )
         self.assertTrue(has_wordmark, "SVG missing BULLET wordmark or vector paths")
 
+    def test_logo_png_assets_exist_and_report_mark_synced(self) -> None:
+        png_magic = b"\x89PNG\r\n\x1a\n"
+        readme_logo = REPO_ROOT / "assets" / "bullet-logo-with-word.png"
+        root_mark = REPO_ROOT / "assets" / "bullet-logo-without-word.png"
+        report_mark = (
+            REPO_ROOT / "skills" / "bullet-report" / "assets" / "bullet-logo-without-word.png"
+        )
+        for path in (readme_logo, root_mark, report_mark):
+            self.assertTrue(path.is_file(), f"Missing PNG asset: {path}")
+            self.assertTrue(
+                path.read_bytes().startswith(png_magic),
+                f"Invalid PNG header: {path}",
+            )
+        self.assertEqual(
+            root_mark.read_bytes(),
+            report_mark.read_bytes(),
+            "bullet-logo-without-word.png out of sync between root assets and bullet-report",
+        )
+
     def test_mobsf_compose_and_env_example(self) -> None:
         compose_path = REPO_ROOT / "docker-compose.mobsf.yml"
         setup_compose_path = REPO_ROOT / "skills" / "bullet-setup" / "assets" / "docker-compose.mobsf.yml"
