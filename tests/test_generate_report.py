@@ -673,27 +673,33 @@ class TestGenerateReport(unittest.TestCase):
                     self.assertIn("data:image/svg+xml;base64,", html_out)
                     self.assertIn("Bullet", html_out)
                     self.assertIn("Northwind Mobile", html_out)
-                    self.assertIn("<svg", html_out)
-                    for cat in (
-                        "MASVS-STORAGE",
-                        "MASVS-CRYPTO",
-                        "MASVS-AUTH",
-                        "MASVS-NETWORK",
-                        "MASVS-PLATFORM",
-                        "MASVS-CODE",
-                        "MASVS-RESILIENCE",
-                        "MASVS-PRIVACY",
-                    ):
+                    expected_cats = (
+                        (
+                            "MASVS-STORAGE",
+                            "MASVS-CRYPTO",
+                            "MASVS-AUTH",
+                            "MASVS-NETWORK",
+                            "MASVS-PLATFORM",
+                            "MASVS-CODE",
+                            "MASVS-RESILIENCE",
+                            "MASVS-PRIVACY",
+                        )
+                        if profile in ("full", "compliance")
+                        else ("MASVS-CRYPTO", "MASVS-NETWORK")
+                    )
+                    for cat in expected_cats:
                         self.assertIn(cat, html_out)
                     # Remediation delta shown because verified_fixed == 1
                     self.assertIn("Remediation Progress", html_out)
                     self.assertIn("Verified Fixed", html_out)
                     self.assertNotIn("Executive Summary", html_out)
                     if profile == "full":
+                        self.assertIn("Assessment Summary", html_out)
                         self.assertIn("Detailed Technical Findings", html_out)
                         self.assertIn("Appendix A: Dismissed", html_out)
                         self.assertIn("Appendix B: Methodology", html_out)
                     elif profile == "executive":
+                        self.assertIn("Assessment Summary", html_out)
                         self.assertIn("Security Assessment Brief", html_out)
                         self.assertIn("Assessment Overview", html_out)
                     elif profile == "compliance":
@@ -1114,7 +1120,12 @@ class TestGenerateReport(unittest.TestCase):
         self.assertNotIn("Executive Summary", html_out)
         self.assertNotIn("Executive Security Brief", html_out)
         self.assertNotIn("-apple-system", html_out)
+        self.assertNotIn("Proxima Nova", html_out)
         self.assertNotIn("Charter", html_out)
+        self.assertNotIn("key-figures", html_out)
+        self.assertNotIn("sev-dot", html_out)
+        self.assertNotIn("inline-chart", html_out)
+        self.assertNotIn("#F4F6FA", html_out)
         self.assertNotIn("triage", html_out.lower())
         self.assertNotIn("needs_manual_check", html_out)
         self.assertNotIn("#0F172A", html_out)
@@ -1125,21 +1136,20 @@ class TestGenerateReport(unittest.TestCase):
         for marker in (
             "Mobile Penetration Testing Report",
             "Assessment Overview",
+            "Assessment Summary",
             "The compiled app scored 70/100. Fix one critical issue before launch.",
             "Black-Box (Compiled Binary)",
             "Findings by Security Domain and Severity",
             "Qualitative Risk Matrix (Likelihood vs. Impact)",
-            "cover-masthead",
+            "cover-spine",
             "data:image/png;base64,",
-            "#111318",
-            "#1D3557",
+            "#0B0D11",
+            "1.</span>Assessment Overview",
             "finding-entry",
             "finding-section",
-            "background: #F6F7FA;",
-            "Proxima Nova",
+            "background: #F9FAFB;",
             "Helvetica Neue",
             "Menlo",
-            'font-family="Proxima Nova, Helvetica Neue, Liberation Sans, Arial, sans-serif"',
         ):
             self.assertIn(marker, html_out)
 
