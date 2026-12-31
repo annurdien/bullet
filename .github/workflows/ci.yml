@@ -79,5 +79,5 @@ jobs:
               res = gr.generate_pdf_report(fp, pdf, engine="weasyprint", strict_copy=True)
               data = pdf.read_bytes()
               assert res["engine_used"] == "weasyprint"
-              assert data.startswith(b"%PDF-") and b"/Outlines" in data
+              assert data.startswith(b"%PDF-") and res["page_count"] >= 1 and gr._pdf_has_outlines(data)
           PY

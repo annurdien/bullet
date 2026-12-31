@@ -22,6 +22,7 @@ import textwrap
 from typing import Any, Optional, Sequence
 from urllib.parse import unquote_to_bytes, urlparse
 import xml.etree.ElementTree as ET
+import zlib
 
 
 def _load_security_helper():
@@ -3869,9 +3870,54 @@ def detect_pdf_engine(preferred: str = "auto") -> dict[str, Any]:
     return _detect_single_engine("stdlib")
 
 
+_OBJSTM_LENGTH_RE = re.compile(rb"/Length\s+(\d+)")
+_PAGES_COUNT_FWD_RE = re.compile(rb"/Type\s*/Pages\b[^>]*?/Count\s+(\d+)")
+_PAGES_COUNT_REV_RE = re.compile(rb"/Count\s+(\d+)[^>]*?/Type\s*/Pages\b")
+
+
+def _extract_pdf_structural_bytes(pdf_bytes: bytes) -> bytes:
+    chunks: list[bytes] = []
+    seen = 0
+    for match in re.finditer(rb"stream(?:\r\n|\n)", pdf_bytes):
+        if seen >= 64:
+            break
+        start = match.end()
+        header = pdf_bytes[max(0, match.start() - 512) : match.start()]
+        if b"/ObjStm" not in header:
+            continue
+        seen += 1
+        len_matches = _OBJSTM_LENGTH_RE.findall(header)
+        raw_stream: Optional[bytes] = None
+        if len_matches:
+            length = int(len_matches[-1])
+            if 0 < length <= 8 * 1024 * 1024 and start + length <= len(pdf_bytes):
+                raw_stream = pdf_bytes[start : start + length]
+        if raw_stream is None:
+            end = pdf_bytes.find(b"endstream", start)
+            if end == -1:
+                continue
+            raw_stream = pdf_bytes[start:end].strip(b"\r\n")
+        try:
+            chunks.append(_bsec.safe_zlib_decompress(raw_stream, max_bytes=8 * 1024 * 1024))
+        except (zlib.error, ValueError):
+            continue
+    if not chunks:
+        return pdf_bytes
+    return pdf_bytes + b"\n" + b"\n".join(chunks)
+
+
 def _count_pdf_pages(pdf_bytes: bytes) -> int:
-    pages = re.findall(rb"/Type\s*/Page\b(?!s)", pdf_bytes)
-    return len(pages)
+    structural = _extract_pdf_structural_bytes(pdf_bytes)
+    pages = re.findall(rb"/Type\s*/Page\b(?!s)", structural)
+    if pages:
+        return len(pages)
+    counts = [int(c) for c in _PAGES_COUNT_FWD_RE.findall(structural)]
+    counts.extend(int(c) for c in _PAGES_COUNT_REV_RE.findall(structural))
+    return max(counts) if counts else 0
+
+
+def _pdf_has_outlines(pdf_bytes: bytes) -> bool:
+    return b"/Outlines" in _extract_pdf_structural_bytes(pdf_bytes)
 
 
 def _validate_pdf_file(out_pdf: Path) -> tuple[int, int]:

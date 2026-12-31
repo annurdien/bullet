@@ -521,6 +521,31 @@ class TestGenerateReport(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     fetcher.fetch(bad)  # type: ignore[union-attr]
 
+    def test_count_pages_and_outlines_in_compressed_pdf_objstm(self) -> None:
+        import zlib
+        inner = (
+            b"1 0 2 40 3 90 "
+            b"<< /Type /Catalog /Pages 2 0 R /Outlines 4 0 R >> "
+            b"<< /Type /Page /Parent 2 0 R >> "
+            b"<< /Type /Page /Parent 2 0 R >> "
+        )
+        compressed = zlib.compress(inner)
+        pdf_bytes = (
+            b"%PDF-1.7\n10 0 obj\n<< /Type /ObjStm /N 3 /First 15 /Filter /FlateDecode /Length "
+            + str(len(compressed)).encode("ascii")
+            + b" >>\nstream\n"
+            + compressed
+            + b"\nendstream\nendobj\n%%EOF\n"
+        )
+        self.assertEqual(self.mod._count_pdf_pages(pdf_bytes), 2)
+        self.assertTrue(self.mod._pdf_has_outlines(pdf_bytes))
+        with tempfile.TemporaryDirectory() as tmp:
+            p = Path(tmp) / "objstm.pdf"
+            p.write_bytes(pdf_bytes)
+            pages, size = self.mod._validate_pdf_file(p)
+            self.assertEqual(pages, 2)
+            self.assertEqual(size, len(pdf_bytes))
+
     def test_stdlib_oversized_finding_card_paginates_above_footer_floor(self) -> None:
         long_evidence = "\n".join(
             f"evidence_line_{idx:03d}: sample redacted payload entry for pagination check"
