@@ -1172,6 +1172,189 @@ class TestGenerateReport(unittest.TestCase):
             self.assertIn(b"Security Assessment Brief", pdf_bytes)
             self.assertNotIn(b"Executive Summary", pdf_bytes)
 
+    def test_prioritized_fix_plan_tiers_grouping_and_anchor_safety(self) -> None:
+        findings = [
+            _make_finding(
+                "BLT-P1A",
+                title="App Link assetlinks.json file not found [android:name=com.example.Main][android:host=https://example.com]",
+                severity="high",
+                platform="android",
+                masvs="MASVS-CODE-1",
+                triage_status="confirmed",
+            ),
+            _make_finding(
+                "BLT-P1B",
+                title="Wildcard keychain-access-groups entitlement",
+                severity="medium",
+                platform="ios",
+                masvs="MASVS-STORAGE-1",
+                triage_status="confirmed",
+            ),
+            _make_finding(
+                "BLT-P2A",
+                title="PendingIntent is created with FLAG_MUTABLE",
+                severity="high",
+                platform="android",
+                masvs="MASVS-PLATFORM-1",
+                triage_status="needs_manual_check",
+            ),
+            _make_finding(
+                "BLT-F1",
+                title="FORTIFY issue in libfoo.so",
+                severity="medium",
+                platform="android",
+                masvs="MASVS-CODE-1",
+                triage_status="needs_manual_check",
+                file_path="lib/arm64-v8a/libfoo.so",
+            ),
+            _make_finding(
+                "BLT-F2",
+                title="FORTIFY issue in libfoo.so",
+                severity="medium",
+                platform="android",
+                masvs="MASVS-CODE-1",
+                triage_status="needs_manual_check",
+                file_path="lib/armeabi-v7a/libfoo.so",
+            ),
+            _make_finding(
+                "BLT-C1",
+                title="Native MACHO binary missing stack canary",
+                severity="low",
+                platform="ios",
+                masvs="MASVS-CODE-2",
+                triage_status="needs_manual_check",
+                file_path="App",
+            ),
+            _make_finding(
+                "BLT-C2",
+                title="Native MACHO binary missing stack canary",
+                severity="low",
+                platform="ios",
+                masvs="MASVS-CODE-2",
+                triage_status="needs_manual_check",
+                file_path="OrderedSet",
+            ),
+            _make_finding(
+                "BLT-S1",
+                title="High-risk permission: WRITE_EXTERNAL_STORAGE",
+                severity="low",
+                platform="android",
+                masvs="MASVS-PRIVACY-1",
+                triage_status="confirmed",
+            ),
+            _make_finding(
+                "BLT-S2",
+                title="High-risk permission: READ_EXTERNAL_STORAGE",
+                severity="low",
+                platform="android",
+                masvs="MASVS-PRIVACY-1",
+                triage_status="confirmed",
+            ),
+            _make_finding(
+                "BLT-BIN1",
+                title="Binary Binary makes use of malloc function check",
+                severity="medium",
+                platform="ios",
+                masvs="MASVS-CODE-1",
+                triage_status="needs_manual_check",
+            ),
+            _make_finding(
+                "BLT-BIN2",
+                title="Binary Binary makes use of insecure API(s) check",
+                severity="medium",
+                platform="ios",
+                masvs="MASVS-CODE-1",
+                triage_status="needs_manual_check",
+            ),
+            _make_finding(
+                "BLT-OBF1",
+                title="Android Hardcoded",
+                severity="medium",
+                platform="android",
+                masvs="MASVS-STORAGE-1",
+                triage_status="needs_manual_check",
+                file_path="T3/b.java",
+            ),
+            _make_finding(
+                "BLT-OBF2",
+                title="Android Sha1",
+                severity="medium",
+                platform="android",
+                masvs="MASVS-CRYPTO-1",
+                triage_status="needs_manual_check",
+                file_path="u3/b.java",
+            ),
+        ]
+        doc = _make_document(findings)
+        narrative = {
+            "roadmap": [
+                {
+                    "window": "Fix Before Release",
+                    "owner": "Mobile + DevOps",
+                    "finding_ids": "BLT-P1A, BLT-P1B",
+                    "next_step": "Publish assetlinks.json and replace wildcard keychain entitlement.",
+                },
+                {
+                    "window": "Next Sprint",
+                    "owner": "Mobile Team",
+                    "finding_ids": "BLT-P2A",
+                    "next_step": "Check share_plus PendingIntent handling.",
+                },
+            ],
+            "finding_notes": {
+                "BLT-P1A": {
+                    "what_is_wrong": "MainActivity declares an autoVerify App Link, but assetlinks.json could not be verified.",
+                    "how_to_fix": "Publish /.well-known/assetlinks.json with the release SHA-256 fingerprint.",
+                }
+            },
+        }
+
+        # Check full profile with narrative roadmap (strip <wbr> soft-wrap hints for text checks).
+        full_html = self.mod.render_html_report(doc, profile="full", narrative=narrative)
+        full_text_view = full_html.replace("<wbr>", "")
+        for marker in (
+            "Priority 1: Fix Before Release",
+            "Priority 2: Next Sprint",
+            "Priority 3: Source Verification and Backlog (10)",
+            "Ownership and Schedule",
+            "Missing FORTIFY flags across third-party native .so libraries (libfoo.so).",
+            "Mach-O binaries missing stack canary (App, OrderedSet).",
+            "Legacy storage permissions (WRITE_EXTERNAL_STORAGE, READ_EXTERNAL_STORAGE).",
+            "Compiled iOS binary API checks (malloc function, insecure API(s)).",
+            "Obfuscated Java matches: hardcoded string (T3/b.java), SHA-1 (u3/b.java).",
+        ):
+            self.assertIn(marker, full_text_view)
+        for fid in ("BLT-P1A", "BLT-P1B", "BLT-P2A", "BLT-F1", "BLT-F2", "BLT-C1", "BLT-C2", "BLT-S1", "BLT-S2", "BLT-BIN1", "BLT-BIN2", "BLT-OBF1", "BLT-OBF2"):
+            self.assertIn(fid, full_html)
+        self.assertNotIn("Binary Binary", full_html)
+        self.assertNotIn("triage", full_html.lower())
+        self.assertNotIn("\u2014", full_html)
+
+        # Every internal anchor resolves in full, executive, and compliance profiles.
+        for profile in ("full", "executive", "compliance"):
+            rendered = self.mod.render_html_report(doc, profile=profile, narrative=narrative)
+            ids = set(re.findall(r'\bid="([^"]+)"', rendered))
+            hrefs = re.findall(r'\bhref="#([^"]+)"', rendered)
+            for target_id in hrefs:
+                self.assertIn(target_id, ids, f"{profile}: broken anchor #{target_id}")
+            if profile == "executive":
+                self.assertNotIn('href="#finding-', rendered)
+
+        # Deterministic fallback without --narrative still creates all 3 priority tiers cleanly.
+        no_nar_html = self.mod.render_html_report(doc, profile="full", narrative=None)
+        self.assertIn("Priority 1: Fix Before Release", no_nar_html)
+        self.assertIn("Priority 2: Next Sprint", no_nar_html)
+        self.assertIn("Priority 3: Source Verification and Backlog", no_nar_html)
+        self.assertNotIn("Ownership and Schedule", no_nar_html)
+
+        # Stdlib PDF also includes prioritized plan summary.
+        with tempfile.TemporaryDirectory() as tmp:
+            out_pdf = Path(tmp) / "priority.pdf"
+            self.mod.write_stdlib_pdf(doc, out_pdf, profile="full", narrative=narrative)
+            pdf_bytes = out_pdf.read_bytes()
+            self.assertIn(b"Prioritized Fix Plan", pdf_bytes)
+            self.assertIn(b"Priority 1 \\(Fix Before Release\\)", pdf_bytes)
+
 
 if __name__ == "__main__":
     unittest.main()

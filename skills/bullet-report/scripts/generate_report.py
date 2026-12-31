@@ -1240,12 +1240,13 @@ li { margin-bottom: 3px; }
 }
 .cover-meta tr:last-child th, .cover-meta tr:last-child td { border-bottom: none; }
 .cover-meta th {
-  width: 19%;
+  width: 17%;
   color: #9CA3AF;
   font-weight: 500;
-  font-size: 8.2pt;
+  font-size: 8.1pt;
+  white-space: nowrap;
 }
-.cover-meta td { width: 31%; color: #F9FAFB; font-weight: 400; }
+.cover-meta td { width: 33%; color: #F9FAFB; font-weight: 400; font-size: 8.3pt; }
 .cover-meta code { color: #F9FAFB; background: transparent; padding: 0; }
 .cover-footer {
   border-top: 0.5px solid rgba(255, 255, 255, 0.14);
@@ -1570,9 +1571,33 @@ pre.evidence, pre.code-box {
   color: #262B36;
   margin: 8px 0;
 }
+#sec-roadmap h3 {
+  margin: 12px 0 4px 0;
+}
+#sec-roadmap .data-table {
+  margin: 4px 0 13px 0;
+}
 #sec-roadmap .data-table th:first-child,
 #sec-roadmap .data-table td:first-child {
-  padding-right: 16px;
+  padding-right: 10px;
+}
+#sec-roadmap .data-table th.num,
+#sec-roadmap .data-table td.num {
+  padding-right: 12px;
+}
+#sec-roadmap .data-table td.id-list-cell,
+#sec-roadmap .data-table td.id-list-cell code {
+  font-size: 6.4pt;
+  line-height: 1.42;
+  overflow-wrap: break-word;
+  word-break: normal;
+}
+#sec-roadmap .priority-note {
+  font-size: 8.1pt;
+  color: #5F6675;
+  margin: 0 0 4px 0;
+  break-after: avoid;
+  page-break-after: avoid;
 }
 .risk-matrix th, .risk-matrix td {
   text-align: center;
@@ -1975,60 +2000,457 @@ def _soft_wrap_title_html(text: str) -> str:
     return re.sub(r"([a-z])([A-Z])", r"\1<wbr>\2", escaped)
 
 
+_GENERIC_FIX_TEXT = "Review the evidence location and apply the platform control guidance in the linked reference."
+_OBFUSCATED_ANDROID_CHECKS = {
+    "android hardcoded": "hardcoded string",
+    "android sql raw query": "raw SQL",
+    "android sha1": "SHA-1",
+    "android insecure random": "insecure random",
+    "android read write external": "external read/write",
+    "android temp file": "temp file",
+}
+_NOISY_MEDIUM_MARKERS = (
+    "fortify issue in ",
+    "missing stack canary",
+    "makes use of ",
+    "android hardcoded",
+    "android sha1",
+    "android insecure random",
+    "android sql raw query",
+    "android read write external",
+    "android temp file",
+)
+
+
+def _first_sentence(text: str, max_len: int = 150) -> str:
+    cleaned = " ".join(str(text or "").split())
+    if not cleaned:
+        return ""
+    parts = re.split(r"(?<=[.!?])\s+(?=[A-Z])", cleaned, maxsplit=1)
+    first = parts[0].strip()
+    if len(first) <= max_len:
+        return first
+    cut = first[: max_len - 3].rsplit(" ", 1)[0].rstrip(",;:")
+    return (cut or first[: max_len - 3]) + "..."
+
+
+def _concise_issue_text(finding: dict[str, Any], notes_map: dict[str, Any]) -> str:
+    fid = str(finding.get("id") or "")
+    raw_title = str(finding.get("title") or "").strip()
+    clean_title = _clean_display_title(raw_title)
+    custom = notes_map.get(fid) if isinstance(notes_map.get(fid), dict) else {}
+    what = str(custom.get("what_is_wrong") or "").strip()
+    if what and what.lower() not in (raw_title.lower(), clean_title.lower()):
+        return _first_sentence(what, 185)
+    host_match = re.search(r"\[android:host=([^\]]+)\]", clean_title)
+    base = re.sub(r"\[android:[^\]]+\]", "", clean_title).strip()
+    base = re.sub(r"\s+", " ", base)
+    if host_match:
+        return _first_sentence(f"{base} ({host_match.group(1)})", 185)
+    return _first_sentence(base, 185)
+
+
+def _concise_action_text(finding: dict[str, Any], notes_map: dict[str, Any]) -> str:
+    fid = str(finding.get("id") or "")
+    custom = notes_map.get(fid) if isinstance(notes_map.get(fid), dict) else {}
+    how_fix = str(custom.get("how_to_fix") or "").strip()
+    if how_fix and how_fix != _GENERIC_FIX_TEXT:
+        return _first_sentence(how_fix, 195)
+    rem_summary = str((finding.get("remediation") or {}).get("summary") or "").strip()
+    if not rem_summary or rem_summary == _GENERIC_FIX_TEXT:
+        return "Verify in source code and apply the platform fix if first-party code is affected."
+    return _first_sentence(rem_summary, 195)
+
+
+def _roadmap_window_tier(window: str) -> Optional[int]:
+    low = str(window or "").lower()
+    if any(k in low for k in ("before release", "immediate", "blocker", "priority 1", "p1", "urgent")):
+        return 1
+    if any(k in low for k in ("next sprint", "sprint", "short-term", "short term", "priority 2", "p2")):
+        return 2
+    if any(k in low for k in ("follow-up", "follow up", "backlog", "audit", "later", "priority 3", "p3", "hardening")):
+        return 3
+    return None
+
+
+def _classify_priority_tiers(
+    doc: dict[str, Any],
+    narrative: dict[str, Any],
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]], list[dict[str, Any]]]:
+    open_items = [
+        f
+        for f in _sorted_active_findings(doc)
+        if str((f.get("resolution") or {}).get("status") or "open") not in ("verified_fixed", "wont_fix")
+    ]
+    explicit_tier: dict[str, int] = {}
+    explicit_order: dict[str, int] = {}
+    order_idx = 0
+    for row in narrative.get("roadmap") or []:
+        if not isinstance(row, dict):
+            continue
+        tier = _roadmap_window_tier(str(row.get("window") or ""))
+        if tier is None:
+            continue
+        for tok in str(row.get("finding_ids") or "").split(","):
+            fid = tok.strip()
+            if fid and fid not in explicit_tier:
+                explicit_tier[fid] = tier
+                explicit_order[fid] = order_idx
+                order_idx += 1
+
+    tier1: list[dict[str, Any]] = []
+    tier2: list[dict[str, Any]] = []
+    tier3: list[dict[str, Any]] = []
+    priority_cats = {"MASVS-NETWORK", "MASVS-STORAGE", "MASVS-AUTH", "MASVS-CRYPTO", "MASVS-PLATFORM"}
+
+    for f in open_items:
+        fid = str(f.get("id") or "")
+        sev = str(f.get("severity") or "info").lower()
+        review = str((f.get("triage") or {}).get("status") or "untriaged").lower()
+        cat = _masvs_category(str(f.get("masvs") or "")) or ""
+        layer = str(f.get("layer") or "").lower()
+        rule_id = str(f.get("rule_id") or "").lower()
+        tools = [str(t).lower() for t in (f.get("source_tools") or [])]
+        title_low = _clean_display_title(str(f.get("title") or "")).lower()
+
+        if sev == "critical":
+            tier1.append(f)
+        elif fid in explicit_tier:
+            target_tier = explicit_tier[fid]
+            if target_tier == 1:
+                tier1.append(f)
+            elif target_tier == 2:
+                tier2.append(f)
+            else:
+                tier3.append(f)
+        elif (
+            rule_id.startswith("attack_chain_")
+            or "bullet_correlator" in tools
+            or (sev == "high" and review == "confirmed")
+            or (sev == "medium" and review == "confirmed" and (cat in priority_cats or layer == "dependency"))
+        ):
+            tier1.append(f)
+        elif sev == "high" or (sev == "medium" and review == "confirmed"):
+            tier2.append(f)
+        elif (
+            sev == "medium"
+            and cat in priority_cats
+            and not any(m in title_low for m in _NOISY_MEDIUM_MARKERS)
+        ):
+            tier2.append(f)
+        else:
+            tier3.append(f)
+
+    sev_rank = {sev: idx for idx, sev in enumerate(SEVERITY_ORDER)}
+
+    def _sort_key(item: dict[str, Any]) -> tuple[int, int, int, str]:
+        fid = str(item.get("id") or "")
+        sev = str(item.get("severity") or "info").lower()
+        review = str((item.get("triage") or {}).get("status") or "untriaged").lower()
+        return (
+            sev_rank.get(sev, 99),
+            0 if review == "confirmed" else 1,
+            explicit_order.get(fid, 9999),
+            fid,
+        )
+
+    tier1.sort(key=_sort_key)
+    tier2.sort(key=_sort_key)
+    tier3.sort(key=_sort_key)
+    return tier1, tier2, tier3
+
+
+def _group_backlog_findings(
+    findings: list[dict[str, Any]],
+    notes_map: dict[str, Any],
+) -> list[dict[str, Any]]:
+    groups: dict[tuple[str, ...], dict[str, Any]] = {}
+    for f in findings:
+        fid = str(f.get("id") or "")
+        sev = str(f.get("severity") or "info").lower()
+        plat = str(f.get("platform") or "").lower()
+        review = str((f.get("triage") or {}).get("status") or "untriaged").lower()
+        title = _clean_display_title(str(f.get("title") or ""))
+        title_low = title.lower()
+        loc = f.get("location") or {}
+        loc_file = str(loc.get("file") or loc.get("artifact") or loc.get("component") or "").strip()
+
+        if "fortify issue in " in title_low:
+            key = ("fortify_so", sev, plat, review)
+            detail = Path(title.split("in ", 1)[-1].strip()).name
+            action = "Keep upstream native plugins and SDKs updated; rebuild with FORTIFY flags only for first-party native code."
+        elif "missing stack canary" in title_low:
+            key = ("macho_canary", sev, plat, review)
+            detail = Path(loc_file).name if loc_file else title
+            action = "Review Xcode and CocoaPods build flags (-fstack-protector-strong) during dependency upgrades."
+        elif "high-risk permission:" in title_low:
+            key = ("high_risk_perm", sev, plat, review)
+            detail = title.split(":", 1)[-1].strip()
+            action = "Remove legacy storage permissions or scope with android:maxSdkVersion if scoped storage is used."
+        elif "embedded tracking sdks detected" in title_low:
+            key = ("tracking_sdk", sev, review)
+            detail = plat
+            action = "Verify PrivacyInfo.xcprivacy, Play Data Safety, and user consent disclosures match SDK telemetry."
+        elif sev == "info" and "logging" in title_low:
+            key = ("logging_info", sev, review)
+            detail = f"{plat}: {loc_file}" if loc_file else plat
+            action = "Confirm release builds strip verbose logs and never log tokens or user data."
+        elif plat == "ios" and "makes use of " in title_low:
+            key = ("ios_bin_api", sev, plat, review)
+            detail = re.sub(r"(?i)^binary makes use of (?:the )?", "", title)
+            detail = re.sub(r"(?i)\s+check$", "", detail).strip()
+            action = "Check in source and dependencies whether these originate from system/Flutter frameworks or custom native code."
+        elif plat == "android" and review == "needs_manual_check" and title_low in _OBFUSCATED_ANDROID_CHECKS:
+            key = ("android_obf_java", sev, plat, review)
+            short_lbl = _OBFUSCATED_ANDROID_CHECKS[title_low]
+            detail = f"{short_lbl} ({loc_file})" if loc_file else short_lbl
+            action = "Re-scan against the source repository to separate first-party code from third-party SDKs and confirm sensitive data handling."
+        else:
+            rule_key = str(f.get("rule_id") or title_low)
+            key = ("other", rule_key, sev, plat, review)
+            detail = _concise_issue_text(f, notes_map)
+            action = _concise_action_text(f, notes_map)
+
+        entry = groups.get(key)
+        if entry is None:
+            entry = {
+                "kind": key[0],
+                "ids": [],
+                "severity": sev,
+                "platforms": [],
+                "review": review,
+                "details": [],
+                "action": action,
+                "first_finding": f,
+            }
+            groups[key] = entry
+        entry["ids"].append(fid)
+        if plat and plat not in entry["platforms"]:
+            entry["platforms"].append(plat)
+        if detail and detail not in entry["details"]:
+            entry["details"].append(detail)
+
+    result: list[dict[str, Any]] = []
+    for entry in groups.values():
+        kind = entry["kind"]
+        count = len(entry["ids"])
+        details = entry["details"]
+        if kind == "fortify_so":
+            joined = ", ".join(details[:6]) + (f" (+{len(details) - 6} more)" if len(details) > 6 else "")
+            issue = f"Missing FORTIFY flags across third-party native .so libraries ({joined})."
+        elif kind == "macho_canary":
+            joined = ", ".join(details[:6]) + (f" (+{len(details) - 6} more)" if len(details) > 6 else "")
+            issue = f"Mach-O binaries missing stack canary ({joined})."
+        elif kind == "high_risk_perm":
+            issue = f"Legacy storage permissions ({', '.join(details)})."
+        elif kind == "tracking_sdk":
+            issue = "Embedded tracking SDKs detected."
+        elif kind == "logging_info":
+            issue = "Logging calls detected in compiled binaries."
+        elif kind == "ios_bin_api":
+            issue = f"Compiled iOS binary API checks ({', '.join(details)})."
+        elif kind == "android_obf_java":
+            issue = f"Obfuscated Java matches: {', '.join(details)}."
+        elif count > 1:
+            issue = _concise_issue_text(entry["first_finding"], notes_map)
+        else:
+            issue = details[0] if details else _concise_issue_text(entry["first_finding"], notes_map)
+
+        result.append(
+            {
+                "ids": entry["ids"],
+                "count": count,
+                "severity": entry["severity"],
+                "platforms": entry["platforms"],
+                "review": entry["review"],
+                "issue": issue,
+                "action": entry["action"],
+            }
+        )
+
+    sev_rank = {sev: idx for idx, sev in enumerate(SEVERITY_ORDER)}
+    result.sort(
+        key=lambda g: (
+            sev_rank.get(g["severity"], 99),
+            0 if g["review"] == "confirmed" else 1,
+            -g["count"],
+            g["ids"][0] if g["ids"] else "",
+        )
+    )
+    return result
+
+
+def _soft_wrap_issue_html(text: str) -> str:
+    escaped = _esc(text)
+    escaped = escaped.replace("_", "_<wbr>").replace("/", "/<wbr>")
+    return re.sub(r"([a-z])([A-Z])", r"\1<wbr>\2", escaped)
+
+
+def _format_id_links_html(ids: Sequence[str], link_findings: bool) -> str:
+    parts: list[str] = []
+    for fid in ids:
+        code_el = f'<code class="nowrap">{_esc(fid)}</code>'
+        if link_findings:
+            parts.append(f'<a class="id-link" href="#finding-{_esc(fid)}">{code_el}</a>')
+        else:
+            parts.append(code_el)
+    return ", ".join(parts)
+
+
 def _render_roadmap_section_html(
     doc: dict[str, Any],
     narrative: dict[str, Any],
     sec_num: Optional[str] = None,
+    *,
+    link_findings: bool = True,
 ) -> str:
+    tier1, tier2, tier3 = _classify_priority_tiers(doc, narrative)
+    if not (tier1 or tier2 or tier3):
+        return ""
+    notes_map = narrative.get("finding_notes") or {}
+    blocks: list[str] = [
+        '<section class="section-block" id="sec-roadmap">',
+        _section_heading_html("Prioritized Fix Plan", sec_num),
+        '<p class="section-lead">Open findings grouped by release priority so teams fix the highest-impact confirmed issues first.</p>',
+    ]
+
+    if tier1:
+        rows1 = []
+        for idx, f in enumerate(tier1, start=1):
+            fid = str(f.get("id") or "")
+            sev = str(f.get("severity") or "info").lower()
+            plat = _format_platforms([f.get("platform")]) if f.get("platform") else "-"
+            review_label = _format_review_status(str((f.get("triage") or {}).get("status") or "untriaged"))
+            rows1.append(
+                "<tr>"
+                f'<td class="nowrap"><strong>{idx}</strong></td>'
+                f'<td class="nowrap">{_format_id_links_html([fid], link_findings)}</td>'
+                f'<td class="nowrap">{_severity_badge_html(sev)}</td>'
+                f'<td class="nowrap">{_esc(plat)}</td>'
+                f'<td>{_esc(review_label)}</td>'
+                f'<td>{_soft_wrap_issue_html(_concise_issue_text(f, notes_map))}</td>'
+                f'<td>{_soft_wrap_issue_html(_concise_action_text(f, notes_map))}</td>'
+                "</tr>"
+            )
+        blocks.append(
+            '<div class="no-break">'
+            '<h3>Priority 1: Fix Before Release</h3>'
+            '<p class="priority-note">Address these confirmed or release-blocking items before shipping.</p>'
+            '<table class="data-table data-table-compact data-table-fixed">'
+            '<colgroup>'
+            '<col style="width:4%">'
+            '<col style="width:13.5%">'
+            '<col style="width:9%">'
+            '<col style="width:9%">'
+            '<col style="width:11.5%">'
+            '<col style="width:26%">'
+            '<col style="width:27%">'
+            '</colgroup>'
+            '<thead><tr><th class="nowrap">#</th><th class="nowrap">ID</th><th class="nowrap">Severity</th>'
+            '<th class="nowrap">Platform</th><th>Review</th><th>Issue</th><th>Action</th></tr></thead>'
+            f'<tbody>{"".join(rows1)}</tbody></table>'
+            '</div>'
+        )
+
+    if tier2:
+        rows2 = []
+        for f in tier2:
+            fid = str(f.get("id") or "")
+            sev = str(f.get("severity") or "info").lower()
+            plat = _format_platforms([f.get("platform")]) if f.get("platform") else "-"
+            review_label = _format_review_status(str((f.get("triage") or {}).get("status") or "untriaged"))
+            rows2.append(
+                "<tr>"
+                f'<td class="nowrap">{_format_id_links_html([fid], link_findings)}</td>'
+                f'<td class="nowrap">{_severity_badge_html(sev)}</td>'
+                f'<td class="nowrap">{_esc(plat)}</td>'
+                f'<td>{_esc(review_label)}</td>'
+                f'<td>{_soft_wrap_issue_html(_concise_issue_text(f, notes_map))}</td>'
+                f'<td>{_soft_wrap_issue_html(_concise_action_text(f, notes_map))}</td>'
+                "</tr>"
+            )
+        blocks.append(
+            '<div class="no-break">'
+            '<h3>Priority 2: Next Sprint</h3>'
+            '<p class="priority-note">Follow-up hardening, SDK updates, and policy decisions to schedule next.</p>'
+            '<table class="data-table data-table-compact data-table-fixed">'
+            '<colgroup>'
+            '<col style="width:14%">'
+            '<col style="width:9%">'
+            '<col style="width:9.5%">'
+            '<col style="width:12%">'
+            '<col style="width:27.5%">'
+            '<col style="width:28%">'
+            '</colgroup>'
+            '<thead><tr><th class="nowrap">ID</th><th class="nowrap">Severity</th>'
+            '<th class="nowrap">Platform</th><th>Review</th><th>Issue</th><th>Action</th></tr></thead>'
+            f'<tbody>{"".join(rows2)}</tbody></table>'
+            '</div>'
+        )
+
+    if tier3:
+        grouped = _group_backlog_findings(tier3, notes_map)
+        rows3 = []
+        for g in grouped:
+            plat = _format_platforms(g["platforms"]) if g["platforms"] else "-"
+            review_label = _format_review_status(g["review"])
+            rows3.append(
+                "<tr>"
+                f'<td class="id-list-cell">{_format_id_links_html(g["ids"], link_findings)}</td>'
+                f'<td class="num nowrap"><strong>{g["count"]}</strong></td>'
+                f'<td class="nowrap">{_severity_badge_html(g["severity"])}</td>'
+                f'<td>{_esc(plat)}</td>'
+                f'<td>{_esc(review_label)}</td>'
+                f'<td>{_soft_wrap_issue_html(g["issue"])}</td>'
+                f'<td>{_soft_wrap_issue_html(g["action"])}</td>'
+                "</tr>"
+            )
+        blocks.append(
+            f'<h3>Priority 3: Source Verification and Backlog ({len(tier3)})</h3>'
+            '<p class="priority-note">Similar binary, native library, and low-severity items are grouped to keep focus on unique issues.</p>'
+            '<table class="data-table data-table-compact data-table-fixed">'
+            '<colgroup>'
+            '<col style="width:24%">'
+            '<col style="width:7.5%">'
+            '<col style="width:8.5%">'
+            '<col style="width:9%">'
+            '<col style="width:10.5%">'
+            '<col style="width:20.5%">'
+            '<col style="width:20%">'
+            '</colgroup>'
+            '<thead><tr><th>Finding IDs</th><th class="num nowrap">Count</th><th class="nowrap">Severity</th>'
+            '<th>Platform</th><th>Review</th><th>Issue</th><th>Action</th></tr></thead>'
+            f'<tbody>{"".join(rows3)}</tbody></table>'
+        )
+
     custom = narrative.get("roadmap") or []
-    rows_html: list[str] = []
     if custom:
+        owner_rows = []
         for row in custom:
-            rows_html.append(
+            if not isinstance(row, dict):
+                continue
+            raw_ids = [tok.strip() for tok in str(row.get("finding_ids") or "").split(",") if tok.strip()]
+            owner_rows.append(
                 "<tr>"
                 f'<td class="nowrap"><strong>{_esc(row.get("window"))}</strong></td>'
                 f'<td>{_esc(row.get("owner"))}</td>'
-                f'<td>{_format_id_list_html(str(row.get("finding_ids") or ""))}</td>'
+                f'<td class="id-list-cell">{_format_id_links_html(raw_ids, link_findings)}</td>'
                 f'<td>{_esc(row.get("next_step"))}</td>'
                 "</tr>"
             )
-    else:
-        open_items = [
-            f
-            for f in _sorted_active_findings(doc)
-            if str((f.get("resolution") or {}).get("status") or "open") not in ("verified_fixed", "wont_fix")
-        ]
-        buckets = (
-            ("Fix Before Release", ("critical", "high"), "Mobile + Backend / Security", "Fix and re-test before shipping."),
-            ("Fix Next Sprint", ("medium",), "Mobile Team", "Check source code, apply safe fixes, and test upgrades."),
-            ("Backlog and Hardening", ("low", "info"), "Mobile / Release Team", "Review during regular release cleanup."),
-        )
-        for label, sevs, owner, step in buckets:
-            group = [f for f in open_items if str(f.get("severity") or "info").lower() in sevs]
-            if not group:
-                continue
-            ids = ", ".join(str(f.get("id") or "") for f in group[:10])
-            if len(group) > 10:
-                ids += f" (+{len(group) - 10} more)"
-            rows_html.append(
-                "<tr>"
-                f'<td class="nowrap"><strong>{_esc(label)}</strong></td>'
-                f'<td>{_esc(owner)}</td>'
-                f'<td><code>{_esc(ids)}</code></td>'
-                f'<td>{_esc(step)} ({len(group)} item(s))</td>'
-                "</tr>"
+        if owner_rows:
+            blocks.append(
+                '<div class="no-break">'
+                '<h3>Ownership and Schedule</h3>'
+                '<table class="data-table data-table-compact data-table-fixed">'
+                '<colgroup><col style="width:17%"><col style="width:19%"><col style="width:24%"><col style="width:40%"></colgroup>'
+                '<thead><tr><th>When</th><th>Owner</th><th>Finding IDs</th><th>Next Step</th></tr></thead>'
+                f'<tbody>{"".join(owner_rows)}</tbody></table>'
+                '</div>'
             )
-    if not rows_html:
-        return ""
-    return (
-        '<section class="section-block no-break" id="sec-roadmap">'
-        f'{_section_heading_html("Prioritized Fix Plan", sec_num)}'
-        '<p>Use this order to fix open issues based on risk and release timing.</p>'
-        '<table class="data-table">'
-        '<thead><tr><th>When</th><th>Owner</th><th>Finding IDs</th><th>Next Step</th></tr></thead>'
-        f'<tbody>{"".join(rows_html)}</tbody></table>'
-        '</section>'
-    )
+
+    blocks.append("</section>")
+    return "".join(blocks)
 
 
 def _work_package_rows(cov: dict[str, Any]) -> list[tuple[str, str, str]]:
@@ -2272,7 +2694,7 @@ def _render_compliance_matrix_html(
         '<col style="width:7%"><col style="width:7%"><col style="width:10%"><col style="width:27%"></colgroup>'
         '<thead><tr><th>Category</th><th class="nowrap">Domain</th><th>Status</th><th>Open</th><th>Fixed</th><th>Dismissed</th><th>Mapped Controls</th></tr></thead>'
         f'<tbody>{"".join(summary_rows)}</tbody></table></div>'
-        '<h3 class="page-break-before" style="margin-top:4px;">Control-Level Finding Mapping</h3>'
+        '<h3 style="margin-top:14px;">Control-Level Finding Mapping</h3>'
         f"{detail_table}"
         '</section>'
     )
@@ -2647,8 +3069,8 @@ def render_html_report(
         if _render_attack_chains_html(safe_doc):
             body_sections.append(_render_attack_chains_html(safe_doc, sec_num=_next_num()))
             toc_entries.append(("sec-attack-chains", "Correlated Attack Chains"))
-        if _render_roadmap_section_html(safe_doc, safe_narrative):
-            body_sections.append(_render_roadmap_section_html(safe_doc, safe_narrative, sec_num=_next_num()))
+        if _render_roadmap_section_html(safe_doc, safe_narrative, link_findings=False):
+            body_sections.append(_render_roadmap_section_html(safe_doc, safe_narrative, sec_num=_next_num(), link_findings=False))
             toc_entries.append(("sec-roadmap", "Prioritized Fix Plan"))
         if _render_remediation_section_html(safe_doc, posture):
             body_sections.append(_render_remediation_section_html(safe_doc, posture, sec_num=_next_num()))
@@ -2676,8 +3098,8 @@ def render_html_report(
         if _render_attack_chains_html(safe_doc):
             body_sections.append(_render_attack_chains_html(safe_doc, sec_num=_next_num()))
             toc_entries.append(("sec-attack-chains", "Correlated Attack Chains"))
-        if _render_roadmap_section_html(safe_doc, safe_narrative):
-            body_sections.append(_render_roadmap_section_html(safe_doc, safe_narrative, sec_num=_next_num()))
+        if _render_roadmap_section_html(safe_doc, safe_narrative, link_findings=True):
+            body_sections.append(_render_roadmap_section_html(safe_doc, safe_narrative, sec_num=_next_num(), link_findings=True))
             toc_entries.append(("sec-roadmap", "Prioritized Fix Plan"))
         if _render_remediation_section_html(safe_doc, posture):
             body_sections.append(_render_remediation_section_html(safe_doc, posture, sec_num=_next_num()))
@@ -3435,6 +3857,22 @@ def write_stdlib_pdf(
         for item in decisions:
             canvas.paragraph(f"* {item}", size=8.4)
         _draw_stdlib_bar_chart(canvas, posture["open_counts"])
+
+    if profile in ("full", "executive"):
+        tier1, tier2, tier3 = _classify_priority_tiers(safe_doc, safe_narrative)
+        if tier1 or tier2 or tier3:
+            canvas.section_heading("Prioritized Fix Plan")
+            for label, items in (
+                ("Priority 1 (Fix Before Release)", tier1),
+                ("Priority 2 (Next Sprint)", tier2),
+                ("Priority 3 (Source Verification and Backlog)", tier3),
+            ):
+                if not items:
+                    continue
+                id_list = ", ".join(str(f.get("id") or "") for f in items[:12])
+                if len(items) > 12:
+                    id_list += f" (+{len(items) - 12} more)"
+                canvas.paragraph(f"{label} [{len(items)}]: {id_list}", size=8.2)
 
     _draw_stdlib_masvs_table(canvas, posture["masvs_posture"])
 
