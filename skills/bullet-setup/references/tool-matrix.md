@@ -8,7 +8,7 @@ MobSF runs in a local container bound to `127.0.0.1:8000`.
 
 - **macOS without Docker:** Install **Kiri** (`https://runkiri.com/`), a fast, lightweight Docker-compatible runtime:
   ```bash
-  brew install --cask kiri
+  brew install --cask libracoder/kiri/kiri
   kiri start
   ```
   Run MobSF with `kiri compose -f assets/docker-compose.mobsf.yml up -d`.
@@ -27,7 +27,7 @@ MobSF runs in a local container bound to `127.0.0.1:8000`.
 
 | Tool | What It Does | macOS (`brew` / `pip3`) | Linux Note |
 | --- | --- | --- | --- |
-| `kiri` | Runs MobSF and container tools on macOS in a light VM | `brew install --cask kiri` | Not needed; use Docker Engine |
+| `kiri` | Runs MobSF and container tools on macOS in a light VM | `brew install --cask libracoder/kiri/kiri` | Not needed; use Docker Engine |
 | `semgrep` | Scans Kotlin, Java, Swift, Dart, JS/TS, and decompiled APK code with Bullet rules (including `mode: taint`) | `brew install semgrep` | `pip3 install --user semgrep` |
 | `gitleaks` | Finds hardcoded keys and tokens in source and git history | `brew install gitleaks` | Download release binary |
 | `trufflehog` | Adds extra secret detection (always run with `--no-verification`) | `brew install trufflehog` | Download release binary |

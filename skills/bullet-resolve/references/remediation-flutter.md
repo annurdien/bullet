@@ -6,7 +6,7 @@ Use these Dart and native host fixes when resolving confirmed Flutter findings i
 
 Do not set `AndroidOptions(encryptedSharedPreferences: true)`. That option is **deprecated in v10 and removed in v11**. In v10+, `flutter_secure_storage`'s Android backend uses custom Android Keystore-backed RSA-OAEP + AES-GCM ciphers (`RSA_ECB_OAEPwithSHA_256andMGF1Padding` + `AES_GCM_NoPadding`), **not** Google Tink.
 
-Upgrading from v8? **Upgrade to v10 first** as a migration milestone, ship to users so existing entries migrate cleanly, and only then move to v11. Skipping directly from v8 to v11 drops legacy migration support and risks stranding existing users' stored data.
+Upgrading from v8 or v9? **Upgrade through `>=10.1.0 <11.0.0` first** (`migrateWithBackup` was added in v10.1.0, not v10.0.0), ship to users so existing entries migrate cleanly, and only then move to v11. Skipping directly from v8 or v9 to v11 drops legacy migration support and risks silently wiping stored credentials. Also verify Android `minSdk` is at least 23/24 for modern Keystore algorithms and catch `PlatformException` explicitly on reads.
 
 Configure explicit migration and error-handling flags so key rotation or transient Keystore errors do not silently wipe data:
 

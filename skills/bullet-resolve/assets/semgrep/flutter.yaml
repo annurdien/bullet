@@ -63,7 +63,22 @@ rules:
       maswe: MASWE-0004
       cwe: CWE-798
       fixability: tier-3-human
-    pattern-regex: '(?:AKIA[0-9A-Z]{16}|AIza[0-9A-Za-z_-]{35}|sk_live_[0-9A-Za-z]{16,}|gh[po]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,})'
+    pattern-regex: '(?:AKIA[0-9A-Z]{16}|ASIA[0-9A-Z]{16}|sk_live_[0-9A-Za-z]{16,}|gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,})'
+
+  - id: bullet-flutter-firebase-client-api-key
+    severity: INFO
+    languages:
+      - dart
+    message: >-
+      Google/Firebase client API key (AIza...) detected in Dart source. Firebase
+      client keys are public identifiers, not server secrets; verify strict
+      API restrictions in Google Cloud Console and Firebase Security Rules.
+    metadata:
+      masvs: MASVS-STORAGE-1
+      maswe: MASWE-0004
+      cwe: CWE-798
+      fixability: tier-3-human
+    pattern-regex: 'AIza[0-9A-Za-z_-]{35}'
 
   - id: bullet-flutter-cleartext-http-endpoint
     severity: WARNING
@@ -79,7 +94,7 @@ rules:
       maswe: MASWE-0026
       cwe: CWE-319
       fixability: tier-2-guided
-    pattern-regex: '[''"]http://(?!localhost|127\.0\.0\.1|10\.0\.2\.2)[^''"]+[''"]'
+    pattern-regex: '[''"]http://(?!localhost|127\.0\.0\.1|10\.0\.2\.2|www\.w3\.org|schemas\.android\.com|ns\.adobe\.com)[^''"]+[''"]'
 
   - id: bullet-flutter-secure-storage-missing-migrate-with-backup
     severity: WARNING
@@ -87,14 +102,13 @@ rules:
       - dart
     message: >-
       AndroidOptions is configured without migrateWithBackup. When upgrading
-      flutter_secure_storage to v10+, omitting migrateWithBackup: true risks
-      leaving legacy values unreadable after migration away from deprecated
-      EncryptedSharedPreferences. Also verify resetOnError behavior before
-      release.
+      flutter_secure_storage from v9 to v10.1+ (before v11), omitting
+      migrateWithBackup: true risks leaving legacy values unreadable. Verify
+      resetOnError behavior (defaults to true in v10/v11) before release.
     metadata:
       masvs: MASVS-STORAGE-1
       maswe: MASWE-0001
-      cwe: CWE-312
+      cwe: CWE-755
       fixability: tier-2-guided
     patterns:
       - pattern: AndroidOptions(...)
@@ -105,10 +119,9 @@ rules:
     languages:
       - dart
     message: >-
-      AndroidOptions enables resetOnError: true. Transient Android Keystore
-      errors can trigger silent deletion of all stored keys and user tokens.
-      Disable resetOnError unless explicit data-loss recovery prompts handle
-      missing credentials safely.
+      AndroidOptions enables resetOnError: true (also the default in v10/v11
+      when omitted). Transient Android Keystore errors can wipe all stored keys
+      and user tokens. Set resetOnError: false with explicit recovery prompts.
     metadata:
       masvs: MASVS-STORAGE-1
       maswe: MASWE-0001
@@ -153,7 +166,7 @@ rules:
       injection. Pass bound parameters through the second argument list (?).
     metadata:
       masvs: MASVS-CODE-4
-      maswe: MASWE-0032
+      maswe: MASWE-0050
       cwe: CWE-89
       fixability: tier-2-guided
     pattern-regex: '\.(?:rawQuery|rawDelete|rawUpdate|rawInsert|execute)\s*\(\s*[''"][^''"]*\$'
@@ -163,14 +176,14 @@ rules:
     languages:
       - dart
     message: >-
-      Hive.openBox opens a potentially sensitive box without encryptionCipher.
-      Pass a HiveAesCipher backed by flutter_secure_storage.
+      Hive.openBox or openLazyBox opens a potentially sensitive box without
+      encryptionCipher. Pass a HiveAesCipher backed by flutter_secure_storage.
     metadata:
       masvs: MASVS-STORAGE-1
       maswe: MASWE-0001
       cwe: CWE-312
       fixability: tier-2-guided
-    pattern-regex: '(?i)Hive\.openBox(?:<[^>]+>)?\s*\(\s*[''"][^''"]*(?:auth|token|session|user|secret|cred|wallet|vault)[^''"]*[''"]\s*\)'
+    pattern-regex: '(?i)Hive\.open(?:Lazy)?Box(?:<[^>]+>)?\s*\(\s*[''"][^''"]*(?:auth|token|session|user|secret|cred|wallet|vault)[^''"]*[''"]\s*\)'
 
   - id: bullet-flutter-insecure-random
     severity: WARNING
@@ -181,10 +194,10 @@ rules:
       Use Random.secure() for tokens, nonces, salts, OTPs, and keys.
     metadata:
       masvs: MASVS-CRYPTO-2
-      maswe: MASWE-0015
+      maswe: MASWE-0012
       cwe: CWE-338
       fixability: tier-1-auto
-    pattern-regex: '(?i)(?:token|key|nonce|salt|otp|secret|iv|seed)[A-Za-z0-9_]*\s*=[^\n]*\bRandom\s*\(\s*\)'
+    pattern-regex: '(?i)(?:token|key|nonce|salt|otp|secret|iv|seed)[A-Za-z0-9_]*\s*=[\s\S]{0,80}\bRandom\s*\(\s*\)'
 
   - id: bullet-flutter-weak-hash
     severity: WARNING
@@ -195,7 +208,7 @@ rules:
       sha512 from package:crypto instead.
     metadata:
       masvs: MASVS-CRYPTO-1
-      maswe: MASWE-0014
+      maswe: MASWE-0008
       cwe: CWE-328
       fixability: tier-2-guided
     pattern-regex: '\b(?:md5|sha1)\.convert\s*\('
@@ -213,7 +226,7 @@ rules:
       maswe: MASWE-0030
       cwe: CWE-200
       fixability: tier-2-guided
-    pattern-regex: '(?i)Clipboard\.setData\s*\([^\n]*(?:token|password|passwd|otp|secret|seed|mnemonic|apiKey)'
+    pattern-regex: '(?i)Clipboard\.setData\s*\([\s\S]{0,120}(?:token|password|passwd|otp|secret|seed|mnemonic|apiKey)'
 
   - id: bullet-flutter-sensitive-print-log
     severity: WARNING
@@ -225,7 +238,78 @@ rules:
       redaction.
     metadata:
       masvs: MASVS-STORAGE-2
-      maswe: MASWE-0007
+      maswe: MASWE-0005
       cwe: CWE-532
       fixability: tier-2-guided
-    pattern-regex: '(?i)\b(?:print|debugPrint)\s*\([^;\n]*(?:token|password|passwd|secret|api_?key|jwt|bearer)[^;\n]*\)'
+    pattern-regex: '(?i)\b(?:print|debugPrint)\s*\([^;\n]*\b(?:accessToken|refreshToken|authToken|password|passwd|clientSecret|apiKey|jwt|bearer|sessionId)\b[^;\n]*\)'
+
+  - id: bullet-flutter-webview-js-channel
+    severity: WARNING
+    languages:
+      - dart
+    message: >-
+      WebView registers a JavaScript channel or InAppWebView handler. Restrict
+      loaded origins to trusted HTTPS domains and validate all messages.
+    metadata:
+      masvs: MASVS-PLATFORM-2
+      maswe: MASWE-0033
+      cwe: CWE-749
+      fixability: tier-2-guided
+    pattern-regex: '\.(?:addJavaScriptChannel|addJavaScriptHandler)\s*\('
+
+  - id: bullet-flutter-platform-channel-review
+    severity: INFO
+    languages:
+      - dart
+    message: >-
+      Flutter MethodChannel or EventChannel detected. Verify native host
+      handlers validate caller inputs, avoid dynamic reflection, and never
+      return raw secrets without auth checks.
+    metadata:
+      masvs: MASVS-PLATFORM-1
+      maswe: MASWE-0032
+      cwe: CWE-20
+      fixability: tier-2-guided
+    pattern-regex: '\b(?:MethodChannel|EventChannel|BasicMessageChannel)\s*\('
+
+  - id: bullet-flutter-inappwebview-debug-enabled
+    severity: WARNING
+    languages:
+      - dart
+    message: >-
+      InAppWebView sets web contents debugging or universal file URL access.
+      Disable in production builds.
+    metadata:
+      masvs: MASVS-PLATFORM-2
+      maswe: MASWE-0034
+      cwe: CWE-200
+      fixability: tier-1-auto
+    pattern-regex: '(?:allowUniversalAccessFromFileURLs\s*:\s*true|setWebContentsDebuggingEnabled\s*\(\s*true\s*\))'
+
+  - id: bullet-flutter-getstorage-sensitive
+    severity: WARNING
+    languages:
+      - dart
+    message: >-
+      GetStorage writes a sensitive key in plaintext. Use flutter_secure_storage
+      for tokens, passwords, and secrets.
+    metadata:
+      masvs: MASVS-STORAGE-1
+      maswe: MASWE-0001
+      cwe: CWE-312
+      fixability: tier-2-guided
+    pattern-regex: '(?i)GetStorage\b[\s\S]{0,120}\.write\s*\(\s*[''"][^''"]*(?:token|password|passwd|secret|api_?key|jwt|session|credential)[^''"]*[''"]'
+
+  - id: bullet-flutter-ios-options-weak-accessibility
+    severity: WARNING
+    languages:
+      - dart
+    message: >-
+      IOSOptions sets a broad Keychain accessibility class. Prefer
+      KeychainAccessibility.first_unlock_this_device or unlocked_this_device.
+    metadata:
+      masvs: MASVS-STORAGE-1
+      maswe: MASWE-0001
+      cwe: CWE-311
+      fixability: tier-1-auto
+    pattern-regex: 'KeychainAccessibility\.(?:passcode|first_unlock(?!_this_device)|unlocked(?!_this_device))'

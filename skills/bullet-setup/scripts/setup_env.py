@@ -88,7 +88,7 @@ PROFILE_TOOLS: dict[str, tuple[str, ...]] = {
 
 # Homebrew formulas and casks on macOS.
 BREW_SPECS: dict[str, tuple[list[str], str]] = {
-    "kiri": (["brew", "install", "--cask", "kiri"], "Lightweight Docker-compatible container runtime (https://runkiri.com/)"),
+    "kiri": (["brew", "install", "--cask", "libracoder/kiri/kiri"], "Lightweight Docker-compatible container runtime (https://runkiri.com/)"),
     "semgrep": (["brew", "install", "semgrep"], "Static code analysis with Bullet Semgrep rules"),
     "gitleaks": (["brew", "install", "gitleaks"], "Offline secret scanning across source code and git history"),
     "apktool": (["brew", "install", "apktool"], "Decode Android binary manifests and resource XML"),
@@ -318,11 +318,17 @@ def _detect_tools() -> dict[str, bool]:
                 found["readelf"] = True
                 break
     found["lief"] = _has_python_module("lief")
-    found["weasyprint"] = _has_python_module("weasyprint")
+    found["weasyprint"] = _has_python_module("weasyprint") or shutil.which("weasyprint") is not None
     found["chromium"] = _find_chromium() is not None
     found["pdf_engine"] = found["weasyprint"] or found["chromium"] or found["wkhtmltopdf"]
     found["container_runtime"] = found["kiri"] or found["docker"] or found["podman"]
     return found
+
+
+def _compose_cmd(runtime: str, compose_path: Path, *args: str) -> list[str]:
+    if runtime == "podman" and shutil.which("podman-compose"):
+        return ["podman-compose", "-f", str(compose_path), *args]
+    return [runtime, "compose", "-f", str(compose_path), *args]
 
 
 def _recommend_container_runtime(os_name: str, tools: dict[str, bool]) -> dict[str, Any]:
@@ -340,15 +346,22 @@ def _recommend_container_runtime(os_name: str, tools: dict[str, bool]) -> dict[s
             "recommended": "docker",
             "message": "Docker is installed. Use `docker compose -f docker-compose.mobsf.yml up -d` to run MobSF.",
         }
+    if tools.get("podman"):
+        return {
+            "selected": "podman",
+            "installed": True,
+            "recommended": "podman",
+            "message": "Podman is installed. Use `podman compose -f docker-compose.mobsf.yml up -d` to run MobSF.",
+        }
     if os_name == "macos":
         return {
             "selected": None,
             "installed": False,
             "recommended": "kiri",
-            "install_command": ["brew", "install", "--cask", "kiri"],
+            "install_command": ["brew", "install", "--cask", "libracoder/kiri/kiri"],
             "message": (
                 "Neither Docker nor Kiri is installed. On macOS, Kiri (https://runkiri.com/) is recommended "
-                "as a lightweight Docker-compatible runtime: brew install --cask kiri"
+                "as a lightweight Docker-compatible runtime: brew install --cask libracoder/kiri/kiri"
             ),
         }
     return {
@@ -407,23 +420,31 @@ def _plan_tool_install(tool: str, os_name: str, tools: dict[str, bool]) -> dict[
         return {
             "tool": "lief",
             "status": "install",
-            "command": [sys.executable, "-m", "pip", "install", "--user", "lief"],
+            "command": [sys.executable, "-m", "pip", "install", "--break-system-packages", "--user", "lief"],
             "reason": "Cross-platform ELF and Mach-O hardening parser",
             "manual": None,
         }
     if tool == "quark":
+        if shutil.which("pipx"):
+            cmd = ["pipx", "install", "quark-engine"]
+        else:
+            cmd = [sys.executable, "-m", "pip", "install", "--break-system-packages", "--user", "quark-engine"]
         return {
             "tool": "quark",
             "status": "install",
-            "command": [sys.executable, "-m", "pip", "install", "--user", "quark-engine"],
+            "command": cmd,
             "reason": "Android Dalvik behavior-graph analysis engine",
             "manual": None,
         }
     if tool == "oxo":
+        if shutil.which("pipx"):
+            cmd = ["pipx", "install", "ostorlab"]
+        else:
+            cmd = [sys.executable, "-m", "pip", "install", "--break-system-packages", "--user", "ostorlab"]
         return {
             "tool": "oxo",
             "status": "install",
-            "command": [sys.executable, "-m", "pip", "install", "--user", "ostorlab"],
+            "command": cmd,
             "reason": "Ostorlab OXO open-source multi-agent container scanner",
             "manual": None,
         }
@@ -507,6 +528,8 @@ def _pick_runtime(requested: str, tools: dict[str, bool]) -> Optional[str]:
         return "kiri"
     if tools.get("docker"):
         return "docker"
+    if tools.get("podman"):
+        return "podman"
     return None
 
 
@@ -606,8 +629,12 @@ def _cmd_mobsf_up(args: argparse.Namespace) -> int:
     env_path = Path(args.env_file).expanduser()
     env_info = _ensure_env_file(env_path, mobsf_url=args.mobsf_url or DEFAULT_MOBSF_URL)
     file_env = _load_env_file(env_path)
-    child_env = dict(os.environ)
-    child_env.update(file_env)
+    # Match check/verify precedence: explicit os.environ overrides .env defaults.
+    child_env = dict(file_env)
+    child_env.update(os.environ)
+    for k, v in file_env.items():
+        if not child_env.get(k):
+            child_env[k] = v
 
     # Start Kiri engine if stopped.
     if runtime == "kiri":
@@ -628,8 +655,8 @@ def _cmd_mobsf_up(args: argparse.Namespace) -> int:
                 return 1
 
     up_proc = _run_cmd(
-        [runtime, "compose", "-f", str(compose_path), "up", "-d"],
-        timeout=300,
+        _compose_cmd(runtime, compose_path, "--env-file", str(env_path), "up", "-d"),
+        timeout=600,
         env=child_env,
     )
     if up_proc.returncode != 0:
@@ -685,7 +712,13 @@ def _cmd_mobsf_down(args: argparse.Namespace) -> int:
     if not compose_path.is_file():
         print(json.dumps({"status": "error", "error": f"Compose file not found: {compose_path}"}, indent=2))
         return 2
-    proc = _run_cmd([runtime, "compose", "-f", str(compose_path), "down"], timeout=60)
+    env_path = Path(args.env_file).expanduser() if getattr(args, "env_file", None) else Path(".env")
+    child_env = _load_env_file(env_path) if env_path.is_file() else {}
+    child_env.update({k: v for k, v in os.environ.items() if v})
+    down_args = ["down"]
+    if env_path.is_file():
+        down_args = ["--env-file", str(env_path), "down"]
+    proc = _run_cmd(_compose_cmd(runtime, compose_path, *down_args), timeout=60, env=child_env)
     print(
         json.dumps(
             {
@@ -706,7 +739,8 @@ def _cmd_verify(args: argparse.Namespace) -> int:
     summary = {
         "os": report["os"],
         "ready_for_minimal_audit": report["readiness"]["minimal"],
-        "ready_for_deep_audit": report["readiness"]["standard"],
+        "ready_for_standard_audit": report["readiness"]["standard"],
+        "ready_for_deep_audit": report["readiness"]["full"],
         "mobsf_ready": report["readiness"]["mobsf_ready"],
         "pdf_ready": report["pdf_engine"]["ready"],
         "container_runtime": report["container_runtime"]["selected"] or "missing",
@@ -714,7 +748,7 @@ def _cmd_verify(args: argparse.Namespace) -> int:
         "missing_full": report["missing_by_profile"]["full"],
     }
     print(json.dumps(summary, indent=2))
-    return 0 if summary["ready_for_minimal_audit"] and summary["pdf_ready"] else 1
+    return 0 if (summary["ready_for_minimal_audit"] and summary["pdf_ready"] and summary["mobsf_ready"]) else 1
 
 
 def _build_parser() -> argparse.ArgumentParser:
@@ -740,14 +774,15 @@ def _build_parser() -> argparse.ArgumentParser:
     p_up = sub.add_parser("mobsf-up", help="Create .env if missing and start MobSF with Kiri or Docker.")
     p_up.add_argument("--env-file", default=".env", help="Path to .env file (chmod 600).")
     p_up.add_argument("--compose", default=None, help="Path to docker-compose.mobsf.yml.")
-    p_up.add_argument("--runtime", choices=("auto", "kiri", "docker"), default="auto")
+    p_up.add_argument("--runtime", choices=("auto", "kiri", "docker", "podman"), default="auto")
     p_up.add_argument("--mobsf-url", default=DEFAULT_MOBSF_URL)
     p_up.add_argument("--wait-seconds", type=int, default=90)
     p_up.set_defaults(func=_cmd_mobsf_up)
 
     p_down = sub.add_parser("mobsf-down", help="Stop the local MobSF container.")
+    p_down.add_argument("--env-file", default=".env", help="Path to .env file holding MOBSF_API_KEY.")
     p_down.add_argument("--compose", default=None, help="Path to docker-compose.mobsf.yml.")
-    p_down.add_argument("--runtime", choices=("auto", "kiri", "docker"), default="auto")
+    p_down.add_argument("--runtime", choices=("auto", "kiri", "docker", "podman"), default="auto")
     p_down.set_defaults(func=_cmd_mobsf_down)
 
     p_ver = sub.add_parser("verify", help="Print a short readiness summary after setup.")

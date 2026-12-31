@@ -17,7 +17,7 @@ Check the machine, install approved tools, and start local MobSF so `bullet-audi
 
 2. **Pick a container runtime for MobSF.**
    - If `kiri` or `docker` is already installed, use it as-is.
-   - If **neither** is installed on macOS, recommend **Kiri** (`brew install --cask kiri`, `https://runkiri.com/`), a lightweight Docker-compatible runtime that runs `assets/docker-compose.mobsf.yml` directly.
+   - If **neither** is installed on macOS, recommend **Kiri** (`brew install --cask libracoder/kiri/kiri`, `https://runkiri.com/`), a lightweight Docker-compatible runtime that runs `assets/docker-compose.mobsf.yml` directly.
    - On Linux without Docker, share the Docker Engine install link from [tool-matrix.md](references/tool-matrix.md).
 
 3. **Preview installs with `--dry-run` and ask first.**
@@ -60,7 +60,7 @@ python3 scripts/setup_env.py mobsf-down
 | Excuse | Reality |
 | --- | --- |
 | "Skip `--dry-run` and install everything now." | Always show planned commands and wait for approval before `--apply`. |
-| "Skip MobSF because Docker is missing." | Recommend Kiri on macOS (`brew install --cask kiri`) so users get full MobSF depth. |
+| "Skip MobSF because Docker is missing." | Recommend Kiri on macOS (`brew install --cask libracoder/kiri/kiri`) so users get full MobSF depth. |
 | "Print `.env` to confirm the API key." | Never print `MOBSF_API_KEY` in output or commit `.env`. |
 | "Run `sudo` without asking." | Print manual Linux commands and let the user run privileged steps. |
 

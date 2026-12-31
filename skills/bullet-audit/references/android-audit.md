@@ -70,6 +70,8 @@ python3 scripts/binary_inspect.py \
 - **Stack Canary:** Presence of `__stack_chk_fail` / `__stack_chk_guard`.
 - **RELRO:** Prefer **Full RELRO** (`GNU_RELRO` + `BIND_NOW`); flag missing RELRO or Partial RELRO on first-party security-sensitive native libraries.
 - **Stripped symbols:** Note unstripped debug symbols (`debug_info`) in release `.so` binaries.
+- **16KB ELF page alignment (Android 15/16):** Confirm every `PT_LOAD` segment has `p_align >= 0x4000` (16384 bytes). `binary_inspect.py` flags non-compliant libraries via `native_elf_not_16kb_aligned`.
+- **Credential Manager & Privacy Sandbox:** On Android 15/16 apps, review `androidx.credentials` passkey Relying Party ID verification (`assetlinks.json`) and Privacy Sandbox (`AdServices`, `TopicsManager`, `SdkSandboxManager`) data minimization boundaries.
 
 Also check `bundletool` availability when inspecting `.aab` archives; without `bundletool`, `binary_inspect.py` falls back to degraded zip/proto inspection and records a coverage gap. For Java/Kotlin bytecode review when source is unavailable, decompile locally into `.bullet/work/` with `jadx` or inspect resources with `apktool`.
 

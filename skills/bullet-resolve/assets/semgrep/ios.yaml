@@ -193,7 +193,7 @@ rules:
       - swift
     message: >-
       LAContext.evaluatePolicy performs boolean-only local authentication. On
-      instrumented devices, attackers can override the boolean callback without
+      instrumented devices, attackers can override the boolean result without
       passing biometrics. Protect sensitive secrets and actions using Keychain
       items guarded by SecAccessControl and biometryCurrentSet.
     metadata:
@@ -201,7 +201,10 @@ rules:
       maswe: MASWE-0020
       cwe: CWE-287
       fixability: tier-2-guided
-    pattern: '$CTX.evaluatePolicy($POLICY, localizedReason: $REASON, reply: $REPLY)'
+    pattern-either:
+      - pattern: '$CTX.evaluatePolicy($POLICY, localizedReason: $REASON, reply: $REPLY)'
+      - pattern: '$CTX.evaluatePolicy($POLICY, localizedReason: $REASON)'
+      - pattern: 'try await $CTX.evaluatePolicy($POLICY, localizedReason: $REASON)'
 
   - id: bullet-ios-url-scheme-to-webview-taint
     severity: ERROR
@@ -209,20 +212,24 @@ rules:
       - swift
     mode: taint
     message: >-
-      Incoming URL query item or URL flows into WKWebView.load or
-      evaluateJavaScript without host/scheme validation. Validate the URL
-      scheme (https only) and host against an explicit allowlist first.
+      Incoming URL query item or URL flows into WKWebView load or JavaScript
+      evaluation without host/scheme validation. Validate the URL scheme (https
+      only) and host against an explicit allowlist first.
     metadata:
-      masvs: MASVS-PLATFORM-2
-      maswe: MASWE-0031
+      masvs: MASVS-PLATFORM-3
+      maswe: MASWE-0029
       cwe: CWE-79
       fixability: tier-2-guided
     pattern-sources:
       - pattern: 'URLComponents(url: $U, resolvingAgainstBaseURL: $F)'
       - pattern: '$COMP.queryItems'
+      - pattern: '$UA.webpageURL'
+      - pattern: '$CTX.url'
     pattern-sinks:
       - pattern: '$WV.load($REQ)'
+      - pattern: '$WV.loadHTMLString($HTML, ...)'
       - pattern: '$WV.evaluateJavaScript($JS, ...)'
+      - pattern: '$WV.callAsyncJavaScript($JS, ...)'
 
   - id: bullet-ios-wkwebview-file-access-kvc
     severity: ERROR
@@ -281,7 +288,7 @@ rules:
       maswe: MASWE-0006
       cwe: CWE-312
       fixability: tier-1-auto
-    pattern-regex: 'kSecAttrSynchronizable["\s]*[:=]\s*(?:true|kCFBooleanTrue)'
+    pattern-regex: 'kSecAttrSynchronizable(?:\s+as\s+String)?["\s]*[:=]\s*(?:true|kCFBooleanTrue)'
 
   - id: bullet-ios-file-protection-none
     severity: ERROR
@@ -310,7 +317,7 @@ rules:
       Switch to CryptoKit SHA256/SHA512 and AES.GCM.
     metadata:
       masvs: MASVS-CRYPTO-1
-      maswe: MASWE-0014
+      maswe: MASWE-0007
       cwe: CWE-327
       fixability: tier-2-guided
     pattern-either:
@@ -319,6 +326,7 @@ rules:
       - pattern: CC_MD5(...)
       - pattern: CC_SHA1(...)
       - pattern: kCCAlgorithmDES
+      - pattern: kCCAlgorithm3DES
       - pattern: kCCOptionECBMode
 
   - id: bullet-ios-pasteboard-sensitive
@@ -341,14 +349,15 @@ rules:
     languages:
       - swift
     message: >-
-      Logging call prints sensitive terms or uses %{public} formatting. Redact
-      tokens, passwords, and secrets before calling NSLog, print, or os_log.
+      Logging call exposes sensitive terms with public formatting. Redact
+      tokens, passwords, and secrets before calling NSLog, print, os_log, or
+      os.Logger with privacy: .public.
     metadata:
       masvs: MASVS-STORAGE-2
-      maswe: MASWE-0007
+      maswe: MASWE-0005
       cwe: CWE-532
       fixability: tier-2-guided
-    pattern-regex: '(?i)\b(?:NSLog|print|os_log)\s*\([^;\n]*(?:%\{public\}|token|password|passwd|secret|api[_-]?key|jwt|bearer)[^;\n]*\)'
+    pattern-regex: '(?i)\b(?:NSLog|print|os_log|logger\.(?:debug|info|notice|warning|error))\s*\([^;\n]*\b(?:accessToken|refreshToken|authToken|password|passwd|clientSecret|apiKey|jwt|bearer|sessionId)\b[^;\n]*\)'
 
   - id: bullet-ios-plist-ui-file-sharing
     severity: WARNING
@@ -364,3 +373,75 @@ rules:
       cwe: CWE-200
       fixability: tier-1-auto
     pattern-regex: '<key>\s*UIFileSharingEnabled\s*</key>\s*<true\s*/>'
+
+  - id: bullet-ios-wkwebview-inspectable
+    severity: WARNING
+    languages:
+      - swift
+    message: >-
+      WKWebView enables isInspectable = true, allowing Safari Web Inspector to
+      attach on iOS 16.4+. Guard behind #if DEBUG.
+    metadata:
+      masvs: MASVS-CODE-2
+      maswe: MASWE-0063
+      cwe: CWE-489
+      fixability: tier-1-auto
+    pattern: $WV.isInspectable = true
+
+  - id: bullet-ios-alamofire-disabled-trust
+    severity: ERROR
+    languages:
+      - swift
+    message: >-
+      Alamofire DisabledTrustEvaluator or TrustKit kTSKEnforcePinning=false
+      disables TLS certificate verification. Remove the bypass in release builds.
+    metadata:
+      masvs: MASVS-NETWORK-1
+      maswe: MASWE-0027
+      cwe: CWE-295
+      fixability: tier-2-guided
+    pattern-either:
+      - pattern: DisabledTrustEvaluator(...)
+      - pattern-regex: 'kTSKEnforcePinning["\s]*[:=]\s*false'
+
+  - id: bullet-ios-appstorage-sensitive
+    severity: WARNING
+    languages:
+      - swift
+    message: >-
+      SwiftUI @AppStorage writes directly to unencrypted UserDefaults. Store
+      tokens and credentials in Keychain instead.
+    metadata:
+      masvs: MASVS-STORAGE-1
+      maswe: MASWE-0001
+      cwe: CWE-312
+      fixability: tier-2-guided
+    pattern-regex: '(?i)@AppStorage\s*\(\s*"[^"]*(?:token|password|passwd|secret|api_?key|jwt|session|credential)[^"]*"'
+
+  - id: bullet-ios-plist-exception-insecure-http
+    severity: WARNING
+    languages:
+      - xml
+    message: >-
+      Info.plist allows NSExceptionAllowsInsecureHTTPLoads or opens documents in
+      place (LSSupportsOpeningDocumentsInPlace). Restrict exceptions to HTTPS.
+    metadata:
+      masvs: MASVS-NETWORK-1
+      maswe: MASWE-0026
+      cwe: CWE-319
+      fixability: tier-2-guided
+    pattern-regex: '<key>\s*(?:NSExceptionAllowsInsecureHTTPLoads|LSSupportsOpeningDocumentsInPlace)\s*</key>\s*<true\s*/>'
+
+  - id: bullet-ios-objc-keychain-or-crypto
+    severity: WARNING
+    languages:
+      - objective-c
+    message: >-
+      Objective-C code uses insecure Keychain accessibility, UIWebView, or weak
+      CommonCrypto primitives (MD5, SHA-1, DES, 3DES, ECB).
+    metadata:
+      masvs: MASVS-CRYPTO-1
+      maswe: MASWE-0007
+      cwe: CWE-327
+      fixability: tier-2-guided
+    pattern-regex: '\b(?:kSecAttrAccessibleAlways(?:ThisDeviceOnly)?|UIWebView|CC_MD5|CC_SHA1|kCCAlgorithmDES|kCCAlgorithm3DES|kCCOptionECBMode)\b'

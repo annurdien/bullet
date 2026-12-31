@@ -82,7 +82,7 @@ struct SecureKeychainStore {
 }
 ```
 
-When migrating existing users from `UserDefaults` (or weaker `kSecAttrAccessible`), copy once, verify `read(account:)` returns the migrated bytes, and only then remove the old `UserDefaults` entry.
+When migrating existing users from `UserDefaults` (or weaker `kSecAttrAccessible`), copy once, verify `read(account:)` returns the migrated bytes, and only then remove the old `UserDefaults` entry. Handle `errSecInteractionNotAllowed` gracefully on iOS 15+ App Prewarming so locked-device background launches do not trigger forced logouts. When switching `kSecAttrSynchronizable` from `true` to `false`, delete the old synchronizable item explicitly so stale copies do not remain in iCloud Keychain.
 
 ## 2. Biometric-Bound Keychain Item with `SecAccessControl` (Tier 2)
 
@@ -108,23 +108,32 @@ func saveBiometricSecret(_ data: Data, service: String, account: String) throws 
         kSecAttrAccount as String: account,
         kSecAttrSynchronizable as String: false,
     ]
-    SecItemDelete(deleteQuery as CFDictionary)
-    let query: [String: Any] = [
-        kSecClass as String: kSecClassGenericPassword,
-        kSecAttrService as String: service,
-        kSecAttrAccount as String: account,
+    let status = SecItemUpdate(deleteQuery as CFDictionary, [
         kSecValueData as String: data,
         kSecAttrAccessControl as String: access,
-        kSecAttrSynchronizable as String: false,
-    ]
-    let status = SecItemAdd(query as CFDictionary, nil)
+    ] as CFDictionary)
+    if status == errSecItemNotFound {
+        let query: [String: Any] = [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: service,
+            kSecAttrAccount as String: account,
+            kSecValueData as String: data,
+            kSecAttrAccessControl as String: access,
+            kSecAttrSynchronizable as String: false,
+        ]
+        let addStatus = SecItemAdd(query as CFDictionary, nil)
+        guard addStatus == errSecSuccess else {
+            throw KeychainError.unexpectedStatus(addStatus)
+        }
+        return
+    }
     guard status == errSecSuccess else {
         throw KeychainError.unexpectedStatus(status)
     }
 }
 ```
 
-`kSecAttrAccessibleWhenPasscodeSetThisDeviceOnly` plus `.biometryCurrentSet` ensures the item disappears if the user removes the device passcode or enrolls new biometrics. Plan a clean fallback to password/SSO sign-in when `errSecAuthFailed` or `errSecItemNotFound` occurs.
+Ensure `NSFaceIDUsageDescription` is declared in `Info.plist` (missing it causes a SIGABRT crash on Face ID devices). Avoid calling `SecItemDelete` before `SecItemAdd`, because devices without a passcode will lose the previous item permanently. `kSecAttrAccessibleWhenPasscodeSetThisDeviceOnly` plus `.biometryCurrentSet` ensures the item disappears if the user removes the device passcode or enrolls new biometrics. Plan a clean fallback to password/SSO sign-in when `errSecAuthFailed` or `errSecItemNotFound` occurs.
 
 ## 3. Strict App Transport Security (`Info.plist`, Tier 1)
 

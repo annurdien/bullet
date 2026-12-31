@@ -4,30 +4,31 @@ Use these verified 2025-2026 Kotlin and XML fixes when resolving confirmed Andro
 
 ## 1. Replace Deprecated `EncryptedSharedPreferences` with Jetpack DataStore + Google Tink (Tier 2)
 
-`androidx.security:security-crypto` (`EncryptedSharedPreferences`, `EncryptedFile`, `MasterKey`) is deprecated. Migrate sensitive key-value or typed preferences to **Jetpack DataStore + Google Tink** (`androidx.datastore:datastore:1.3.0` and `androidx.datastore:datastore-tink:1.3.0`).
+`androidx.security:security-crypto` (`EncryptedSharedPreferences`, `EncryptedFile`, `MasterKey`) is deprecated. Migrate sensitive key-value or typed preferences to **Jetpack DataStore + Google Tink**. Note that `androidx.datastore:datastore-tink` is currently pre-release; teams requiring strictly stable artifacts can pair stable `androidx.datastore:datastore` with `com.google.crypto.tink:tink-android` and a custom `Serializer`.
 
 Add dependencies in `gradle/libs.versions.toml` or `build.gradle.kts`:
 
 ```kotlin
 dependencies {
     implementation("androidx.datastore:datastore:1.3.0")
-    implementation("androidx.datastore:datastore-tink:1.3.0")
-    implementation("com.google.crypto.tink:tink-android:<version>")
+    implementation("androidx.datastore:datastore-tink:1.3.0-alpha01") // verify latest stable/alpha
+    implementation("com.google.crypto.tink:tink-android:1.15.0")
 }
 ```
 
-Initialize an Android Keystore-backed `Aead` primitive via Tink and wrap your `Serializer<T>` with `AeadSerializer` (or serialize encrypted preferences/proto):
+Initialize an Android Keystore-backed `Aead` primitive via Tink (`KeyTemplates.get("AES256_GCM")`) and wrap your `Serializer<T>` with a singleton `DataStore` and `ReplaceFileCorruptionHandler`:
 
 ```kotlin
 import android.content.Context
 import androidx.datastore.core.DataStore
+import androidx.datastore.core.DataStoreFactory
 import androidx.datastore.core.Serializer
-import androidx.datastore.dataStore
+import androidx.datastore.core.handlers.ReplaceFileCorruptionHandler
 import androidx.datastore.tink.AeadSerializer
 import com.google.crypto.tink.Aead
+import com.google.crypto.tink.KeyTemplates
 import com.google.crypto.tink.RegistryConfiguration
 import com.google.crypto.tink.aead.AeadConfig
-import com.google.crypto.tink.aead.PredefinedAeadParameters
 import com.google.crypto.tink.integration.android.AndroidKeysetManager
 import java.io.InputStream
 import java.io.OutputStream
@@ -41,7 +42,7 @@ object SessionAeadProvider {
         AeadConfig.register()
         val handle = AndroidKeysetManager.Builder()
             .withSharedPref(context.applicationContext, KEYSET_NAME, PREF_FILE)
-            .withKeyTemplate(PredefinedAeadParameters.AES256_GCM)
+            .withKeyTemplate(KeyTemplates.get("AES256_GCM"))
             .withMasterKeyUri(MASTER_KEY_URI)
             .build()
             .keysetHandle
@@ -57,28 +58,30 @@ class SessionSerializer : Serializer<ByteArray> {
     }
 }
 
-fun createEncryptedSessionStore(
-    context: Context,
-    serializer: Serializer<ByteArray>,
-): DataStore<ByteArray> {
-    val aead = SessionAeadProvider.create(context)
-    val aeadSerializer = AeadSerializer(
-        aead = aead,
-        wrappedSerializer = serializer,
-        associatedData = "session_store_v1".toByteArray(Charsets.UTF_8),
-    )
-    return androidx.datastore.core.DataStoreFactory.create(
-        serializer = aeadSerializer,
-        produceFile = { context.applicationContext.filesDir.resolve("datastore/session.pb.enc") },
-    )
+// Keep exactly one DataStore instance per file path to prevent IllegalStateException.
+object SessionStoreHolder {
+    @Volatile private var instance: DataStore<ByteArray>? = null
+
+    fun get(context: Context, serializer: Serializer<ByteArray>): DataStore<ByteArray> =
+        instance ?: synchronized(this) {
+            instance ?: DataStoreFactory.create(
+                serializer = AeadSerializer(
+                    aead = SessionAeadProvider.create(context),
+                    delegate = serializer,
+                    associatedData = "session_store_v1".toByteArray(Charsets.UTF_8),
+                ),
+                corruptionHandler = ReplaceFileCorruptionHandler { ByteArray(0) },
+                produceFile = { context.applicationContext.filesDir.resolve("datastore/session.pb.enc") },
+            ).also { instance = it }
+        }
 }
 ```
 
 Migration notes to present before editing:
 
 - Do not delete legacy `EncryptedSharedPreferences` until a one-time read-copy-verify migration succeeds on real upgrade installs.
-- Exclude both `bullet_tink_keyset_prefs.xml` and `datastore/` from cloud backup and device transfer (`data_extraction_rules.xml`), because Keystore master keys do not transfer across devices.
-- Verify the exact `AeadSerializer` parameter signature against the resolved `androidx.datastore:datastore-tink:1.3.0` artifact during `./gradlew compileDebugKotlin`, as minor API signatures can differ across RC/stable builds.
+- Always configure `ReplaceFileCorruptionHandler` so a corrupt keyset or `AEADBadTagException` triggers a clean re-auth instead of a permanent launch crash loop.
+- Exclude both `bullet_tink_keyset_prefs.xml` and `datastore/` from cloud backup and device transfer (`data_extraction_rules.xml`), and add `tools:replace="android:allowBackup,android:dataExtractionRules"` if a dependency manifest overrides them.
 
 ## 2. Backups and Device Transfer Rules (Tier 1)
 
@@ -181,7 +184,9 @@ fun hardenWebView(webView: WebView, allowedHosts: Set<String>, isDebug: Boolean)
         javaScriptCanOpenWindowsAutomatically = false
         // Enable javaScriptEnabled only for trusted origins that require it.
         javaScriptEnabled = false
-        safeBrowsingEnabled = true
+        if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.O) {
+            safeBrowsingEnabled = true
+        }
     }
     webView.webViewClient = object : WebViewClient() {
         override fun shouldOverrideUrlLoading(view: WebView, request: WebResourceRequest): Boolean {
@@ -243,8 +248,13 @@ fun authenticateWithCrypto(
     onUnlocked: (Cipher) -> Unit,
     onError: (CharSequence) -> Unit,
 ) {
-    val cipher = Cipher.getInstance("AES/GCM/NoPadding").apply {
-        init(Cipher.ENCRYPT_MODE, getOrCreateBiometricKey())
+    val cipher = try {
+        Cipher.getInstance("AES/GCM/NoPadding").apply {
+            init(Cipher.ENCRYPT_MODE, getOrCreateBiometricKey())
+        }
+    } catch (_: android.security.keystore.KeyPermanentlyInvalidatedException) {
+        // Delete the invalidated key and force password/SSO re-authentication before regenerating.
+        return onError("Biometric enrollment changed. Please sign in again.")
     }
     val promptInfo = BiometricPrompt.PromptInfo.Builder()
         .setTitle("Verify identity")

@@ -291,9 +291,12 @@ class TestSchemaAndAssetSync(unittest.TestCase):
         self.assertTrue(env_example_path.is_file(), f"Missing {env_example_path}")
 
         compose_text = compose_path.read_text(encoding="utf-8")
-        self.assertIn("opensecurity/mobile-security-framework-mobsf:latest", compose_text)
+        self.assertIn("opensecurity/mobile-security-framework-mobsf:", compose_text)
+        self.assertNotIn("mobile-security-framework-mobsf:latest", compose_text)
         self.assertIn("127.0.0.1:8000:8000", compose_text)
         self.assertIn("${MOBSF_API_KEY", compose_text)
+        self.assertIn("MOBSF_ANALYZER_IDENTIFIER", compose_text)
+        self.assertIn("healthcheck:", compose_text)
         self.assertNotIn("0.0.0.0:8000:8000", compose_text)
         # Reject bare port mapping not prefixed by 127.0.0.1:
         bare_ports = re.findall(r"(?<!127\.0\.0\.1:)8000:8000", compose_text)

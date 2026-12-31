@@ -21,30 +21,31 @@ rules:
       - pattern: MasterKey.Builder(...)
 
   - id: bullet-android-pending-intent-mutable-or-unflagged
-    severity: ERROR
+    severity: WARNING
     languages:
       - java
       - kotlin
     message: >-
-      PendingIntent is created with FLAG_MUTABLE or without FLAG_IMMUTABLE.
-      Mutable or unflagged PendingIntents let receiving apps redirect intents
-      or inject extras. Set PendingIntent.FLAG_IMMUTABLE unless the receiving
-      API requires mutability with an explicit target component.
+      PendingIntent is created with FLAG_MUTABLE, FLAG_ALLOW_UNSAFE_IMPLICIT_INTENT,
+      or without FLAG_IMMUTABLE. Mutable or unflagged PendingIntents let receiving
+      apps redirect intents or inject extras. Set PendingIntent.FLAG_IMMUTABLE
+      unless mutability is required with an explicit target component.
     metadata:
       masvs: MASVS-PLATFORM-1
       maswe: MASWE-0032
       cwe: CWE-926
-      fixability: tier-1-auto
+      fixability: tier-2-guided
     pattern-either:
       - patterns:
           - pattern-either:
               - pattern: PendingIntent.getActivity($CTX, $REQ, $INTENT, $FLAGS, ...)
+              - pattern: PendingIntent.getActivities($CTX, $REQ, $INTENTS, $FLAGS, ...)
               - pattern: PendingIntent.getBroadcast($CTX, $REQ, $INTENT, $FLAGS, ...)
               - pattern: PendingIntent.getService($CTX, $REQ, $INTENT, $FLAGS, ...)
               - pattern: PendingIntent.getForegroundService($CTX, $REQ, $INTENT, $FLAGS, ...)
           - metavariable-regex:
               metavariable: $FLAGS
-              regex: '(?s).*FLAG_MUTABLE.*'
+              regex: '(?s).*(?:FLAG_MUTABLE|FLAG_ALLOW_UNSAFE_IMPLICIT_INTENT).*'
       - patterns:
           - pattern-either:
               - pattern: PendingIntent.getActivity($CTX, $REQ, $INTENT, $FLAGS, ...)
@@ -61,7 +62,7 @@ rules:
           - pattern-not: PendingIntent.getForegroundService($CTX, $REQ, $INTENT, <... PendingIntent.FLAG_IMMUTABLE ...>, ...)
           - metavariable-regex:
               metavariable: $FLAGS
-              regex: '(?s)^(?!.*FLAG_IMMUTABLE).*$'
+              regex: '(?s)^(?!.*(?:FLAG_IMMUTABLE|67108864)).*$'
 
   - id: bullet-android-webview-file-access
     severity: ERROR
@@ -86,6 +87,7 @@ rules:
       - pattern: $SETTINGS.allowFileAccess = true
       - pattern: $SETTINGS.allowFileAccessFromFileURLs = true
       - pattern: $SETTINGS.allowUniversalAccessFromFileURLs = true
+      - pattern-regex: '\b(?:allowFileAccess|allowFileAccessFromFileURLs|allowUniversalAccessFromFileURLs)\s*=\s*true'
 
   - id: bullet-android-webview-add-javascript-interface
     severity: WARNING
@@ -154,7 +156,7 @@ rules:
       maswe: MASWE-0027
       cwe: CWE-295
       fixability: tier-2-guided
-    pattern-regex: '(?:void|fun)\s+checkServerTrusted\s*\([^)]*\)\s*(?:throws\s+[^{]+)?\{\s*(?://[^\n]*\n\s*|/\*[\s\S]*?\*/\s*)?\}'
+    pattern-regex: '(?:void|fun)\s+checkServerTrusted\s*\([^)]*\)\s*(?::\s*Unit\s*)?(?:throws\s+[^{]+)?(?:\{\s*(?://[^\n]*\n\s*|/\*[\s\S]*?\*/\s*|(?:Log\.[a-z]+\([^;]*\)|return)\s*;?\s*)*\}|=\s*Unit\b)'
 
   - id: bullet-android-allow-all-hostname-verifier
     severity: ERROR
@@ -162,9 +164,10 @@ rules:
       - java
       - kotlin
     message: >-
-      Hostname verification is disabled via ALLOW_ALL_HOSTNAME_VERIFIER or
-      AllowAllHostnameVerifier. Attackers presenting a certificate for any
-      domain can intercept traffic. Use default strict hostname verification.
+      Hostname verification is disabled via ALLOW_ALL_HOSTNAME_VERIFIER,
+      AllowAllHostnameVerifier, or a lambda returning true. Attackers presenting
+      a certificate for any domain can intercept traffic. Use default strict
+      hostname verification.
     metadata:
       masvs: MASVS-NETWORK-1
       maswe: MASWE-0027
@@ -175,18 +178,25 @@ rules:
       - pattern: org.apache.http.conn.ssl.SSLSocketFactory.ALLOW_ALL_HOSTNAME_VERIFIER
       - pattern: new AllowAllHostnameVerifier(...)
       - pattern: AllowAllHostnameVerifier(...)
+      - pattern-regex: '\b(?:hostnameVerifier|HostnameVerifier)\s*\{[^}]*->\s*true\s*\}'
+      - pattern-regex: 'override\s+fun\s+verify\s*\([^)]*\)\s*(?::\s*Boolean\s*)?(?:=\s*true|\{\s*return\s+true\s*;?\s*\})'
 
   - id: bullet-android-manifest-debuggable
     severity: ERROR
     languages:
       - xml
+    paths:
+      exclude:
+        - "**/src/debug/**"
+        - "**/src/test/**"
+        - "**/src/androidTest/**"
     message: >-
       AndroidManifest.xml sets android:debuggable="true". Shipping a debuggable
       build lets local users attach debuggers and inspect app memory and
       private storage. Remove android:debuggable="true" or set it to "false"
       for release builds.
     metadata:
-      masvs: MASVS-RESILIENCE-4
+      masvs: MASVS-CODE-2
       maswe: MASWE-0063
       cwe: CWE-489
       fixability: tier-1-auto
@@ -196,6 +206,11 @@ rules:
     severity: WARNING
     languages:
       - xml
+    paths:
+      exclude:
+        - "**/src/debug/**"
+        - "**/src/test/**"
+        - "**/src/androidTest/**"
     message: >-
       AndroidManifest.xml sets android:allowBackup="true". App data can be
       copied through device backups unless sensitive directories are excluded.
@@ -212,6 +227,11 @@ rules:
     severity: ERROR
     languages:
       - xml
+    paths:
+      exclude:
+        - "**/src/debug/**"
+        - "**/src/test/**"
+        - "**/src/androidTest/**"
     message: >-
       AndroidManifest.xml sets android:usesCleartextTraffic="true". Plaintext
       HTTP exposes credentials and session tokens to interception on untrusted
@@ -244,16 +264,23 @@ rules:
       - pattern: getIntent().getParcelableExtra(...)
       - pattern: getIntent().getExtras()
       - pattern: $INTENT.getParcelableExtra(...)
+      - pattern: IntentCompat.getParcelableExtra(...)
+      - pattern: BundleCompat.getParcelable(...)
+      - pattern: Intent.parseUri(...)
       - pattern: intent.getParcelableExtra(...)
-      - pattern: intent.extras
     pattern-sinks:
       - pattern: startActivity($X, ...)
+      - pattern: $CTX.startActivity($X, ...)
       - pattern: startActivityForResult($X, ...)
+      - pattern: $CTX.startActivityForResult($X, ...)
       - pattern: startService($X, ...)
+      - pattern: $CTX.startService($X, ...)
       - pattern: startForegroundService($X, ...)
       - pattern: bindService($X, ...)
       - pattern: sendBroadcast($X, ...)
+      - pattern: $CTX.sendBroadcast($X, ...)
       - pattern: setResult($CODE, $X)
+      - pattern: $LAUNCHER.launch($X)
 
   - id: bullet-android-implicit-intent-sensitive
     severity: WARNING
@@ -314,8 +341,12 @@ rules:
       cwe: CWE-926
       fixability: tier-1-auto
     pattern-either:
-      - pattern: registerReceiver($RECV, $FILTER)
-      - pattern: ContextCompat.registerReceiver($CTX, $RECV, $FILTER)
+      - patterns:
+          - pattern: registerReceiver($RECV, $FILTER)
+          - pattern-not: registerReceiver(null, $FILTER)
+      - patterns:
+          - pattern: $CTX.registerReceiver($RECV, $FILTER)
+          - pattern-not: $CTX.registerReceiver(null, $FILTER)
 
   - id: bullet-android-deeplink-to-webview-taint
     severity: ERROR
@@ -329,8 +360,8 @@ rules:
       injection through deep links. Validate scheme (https only) and host
       against a strict allowlist before loading.
     metadata:
-      masvs: MASVS-PLATFORM-2
-      maswe: MASWE-0031
+      masvs: MASVS-PLATFORM-3
+      maswe: MASWE-0029
       cwe: CWE-79
       fixability: tier-2-guided
     pattern-sources:
@@ -344,6 +375,7 @@ rules:
       - pattern: $WV.loadUrl($URL, ...)
       - pattern: $WV.loadData($DATA, ...)
       - pattern: $WV.loadDataWithBaseURL($BASE, $DATA, ...)
+      - pattern: $WV.evaluateJavascript($SCRIPT, ...)
 
   - id: bullet-android-webview-ssl-error-proceed
     severity: ERROR
@@ -359,13 +391,15 @@ rules:
       maswe: MASWE-0027
       cwe: CWE-295
       fixability: tier-1-auto
-    patterns:
-      - pattern: $HANDLER.proceed()
-      - metavariable-type:
-          metavariable: $HANDLER
-          types:
-            - android.webkit.SslErrorHandler
-            - SslErrorHandler
+    pattern-either:
+      - patterns:
+          - pattern: $HANDLER.proceed()
+          - metavariable-type:
+              metavariable: $HANDLER
+              types:
+                - android.webkit.SslErrorHandler
+                - SslErrorHandler
+      - pattern-regex: '\bhandler\?\.\s*proceed\s*\(\s*\)'
 
   - id: bullet-android-webview-mixed-content-allow
     severity: WARNING
@@ -396,11 +430,14 @@ rules:
       debugging on WebViews. Gate this call behind BuildConfig.DEBUG or remove
       it from release builds.
     metadata:
-      masvs: MASVS-RESILIENCE-4
+      masvs: MASVS-CODE-2
       maswe: MASWE-0063
       cwe: CWE-489
       fixability: tier-1-auto
-    pattern: WebView.setWebContentsDebuggingEnabled(true)
+    patterns:
+      - pattern: WebView.setWebContentsDebuggingEnabled(true)
+      - pattern-not-inside: |
+          if (BuildConfig.DEBUG) { ... }
 
   - id: bullet-android-content-provider-sqli-taint
     severity: ERROR
@@ -409,12 +446,12 @@ rules:
       - kotlin
     mode: taint
     message: >-
-      External URI or selection input flows into rawQuery or execSQL. Use
-      parameterized selectionArgs (?) instead of building SQL strings from
-      caller input.
+      External URI or selection input flows into rawQuery, execSQL, or
+      SimpleSQLiteQuery. Use parameterized selectionArgs (?) instead of building
+      SQL strings from caller input.
     metadata:
-      masvs: MASVS-PLATFORM-1
-      maswe: MASWE-0032
+      masvs: MASVS-CODE-4
+      maswe: MASWE-0050
       cwe: CWE-89
       fixability: tier-2-guided
     pattern-sources:
@@ -423,8 +460,18 @@ rules:
       - pattern: $URI.getQueryParameter(...)
       - pattern: $URI.getPath()
     pattern-sinks:
-      - pattern: $DB.rawQuery($Q, ...)
-      - pattern: $DB.execSQL($Q, ...)
+      - patterns:
+          - pattern: $DB.rawQuery($Q, ...)
+          - focus-metavariable: $Q
+      - patterns:
+          - pattern: $DB.execSQL($Q, ...)
+          - focus-metavariable: $Q
+      - patterns:
+          - pattern: new SimpleSQLiteQuery($Q, ...)
+          - focus-metavariable: $Q
+      - patterns:
+          - pattern: SimpleSQLiteQuery($Q, ...)
+          - focus-metavariable: $Q
 
   - id: bullet-android-zip-slip-taint
     severity: ERROR
@@ -433,12 +480,11 @@ rules:
       - kotlin
     mode: taint
     message: >-
-      Archive entry name flows into a File or FileOutputStream without checking
-      getCanonicalPath() against the target directory prefix (Zip Slip). Verify
-      the resolved path stays inside the intended extraction folder.
+      Archive entry name flows into a file write without verifying
+      getCanonicalPath() stays inside the target extraction directory (Zip Slip).
     metadata:
       masvs: MASVS-CODE-4
-      maswe: MASWE-0032
+      maswe: MASWE-0050
       cwe: CWE-22
       fixability: tier-2-guided
     pattern-sources:
@@ -454,13 +500,16 @@ rules:
                 - java.util.jar.JarEntry
                 - JarEntry
     pattern-sanitizers:
-      - pattern: $FILE.getCanonicalPath()
-      - pattern: $FILE.canonicalPath
+      - patterns:
+          - pattern-inside: |
+              if (!$P.startsWith(...)) { ... }
+              ...
+          - pattern: $P
     pattern-sinks:
-      - pattern: new File($DIR, $NAME)
-      - pattern: File($DIR, $NAME)
       - pattern: new FileOutputStream($PATH, ...)
       - pattern: FileOutputStream($PATH, ...)
+      - pattern: new FileWriter($PATH, ...)
+      - pattern: Files.copy($SRC, $PATH, ...)
 
   - id: bullet-android-dynamic-dex-loading
     severity: ERROR
@@ -474,7 +523,7 @@ rules:
       verify cryptographic signatures before loading.
     metadata:
       masvs: MASVS-CODE-4
-      maswe: MASWE-0046
+      maswe: MASWE-0049
       cwe: CWE-470
       fixability: tier-3-human
     pattern-either:
@@ -489,15 +538,15 @@ rules:
       - java
       - kotlin
     message: >-
-      Weak encryption mode or hash algorithm detected (ECB, DES, RC4, MD5, or
-      SHA-1). Switch to AES/GCM/NoPadding with random IVs and SHA-256 or
-      SHA-512 for hashing.
+      Weak encryption mode or hash algorithm detected (ECB, bare AES, DES, RC4,
+      MD5, SHA-1, HmacMD5, HmacSHA1, or PBKDF2WithHmacSHA1). Switch to
+      AES/GCM/NoPadding with random IVs and SHA-256 or SHA-512.
     metadata:
       masvs: MASVS-CRYPTO-1
-      maswe: MASWE-0014
+      maswe: MASWE-0007
       cwe: CWE-327
       fixability: tier-2-guided
-    pattern-regex: '(?:Cipher\.getInstance\s*\(\s*"[^"]*(?:ECB|DES|RC4|Blowfish)[^"]*"|MessageDigest\.getInstance\s*\(\s*"(?:MD5|SHA-?1)"\s*\))'
+    pattern-regex: '(?i)(?:Cipher\.getInstance\s*\(\s*"(?:AES|DES|RC4|Blowfish|[^"]*DES[^"]*|[^"]*RC4[^"]*|[^"]*Blowfish[^"]*|AES/ECB[^"]*)"\s*\)|MessageDigest\.getInstance\s*\(\s*"(?:MD5|SHA-?1)"\s*\)|Mac\.getInstance\s*\(\s*"Hmac(?:MD5|SHA-?1)"\s*\)|SecretKeyFactory\.getInstance\s*\(\s*"PBKDF2WithHmacSHA1"\s*\))'
 
   - id: bullet-android-static-iv
     severity: WARNING
@@ -505,18 +554,20 @@ rules:
       - java
       - kotlin
     message: >-
-      IvParameterSpec is created with a hardcoded string or byte literal.
-      Reusing a static IV weakens symmetric encryption. Generate a fresh random
-      IV with SecureRandom for every encryption call.
+      IvParameterSpec is created with a hardcoded literal or zero-filled byte
+      array. Reusing a static IV weakens symmetric encryption. Generate a fresh
+      random IV with SecureRandom for every encryption call.
     metadata:
-      masvs: MASVS-CRYPTO-2
-      maswe: MASWE-0015
+      masvs: MASVS-CRYPTO-1
+      maswe: MASWE-0007
       cwe: CWE-329
       fixability: tier-2-guided
     pattern-either:
       - pattern: new IvParameterSpec("...".getBytes(...))
       - pattern: IvParameterSpec("...".getBytes(...))
       - pattern: IvParameterSpec("...".toByteArray(...))
+      - pattern: new IvParameterSpec(new byte[16])
+      - pattern-regex: 'IvParameterSpec\s*\(\s*ByteArray\s*\(\s*16\s*\)\s*\)'
 
   - id: bullet-android-world-readable-file
     severity: ERROR
@@ -544,15 +595,18 @@ rules:
       - java
       - kotlin
     message: >-
-      Android Log call prints a label or variable matching a token, password,
-      secret, or credential. Device logs can be read by debug tools and crash
-      reporters. Strip sensitive values before logging.
+      Android Log, Timber, or OkHttp logging call exposes a sensitive variable
+      or full HTTP body. Strip sensitive values and gate BODY logging behind
+      BuildConfig.DEBUG.
     metadata:
       masvs: MASVS-STORAGE-2
-      maswe: MASWE-0007
+      maswe: MASWE-0005
       cwe: CWE-532
       fixability: tier-2-guided
-    pattern-regex: '(?i)\bLog\.(?:v|d|i|w|e|wtf)\s*\([^;\n]*(?:token|password|passwd|secret|api[_-]?key|jwt|bearer|authorization|session_?id)[^;\n]*\)'
+    pattern-either:
+      - pattern-regex: '(?i)\b(?:Log\.(?:v|d|i|w|e|wtf)|Timber\.(?:v|d|i|w|e|wtf))\s*\([^;\n]*\b(?:accessToken|refreshToken|authToken|idToken|password|passwd|clientSecret|apiKey|jwt|bearer|sessionId)\b[^;\n]*\)'
+      - pattern: HttpLoggingInterceptor.Level.BODY
+      - pattern: HttpLoggingInterceptor.Level.HEADERS
 
   - id: bullet-android-fragment-injection
     severity: ERROR
@@ -583,19 +637,139 @@ rules:
       maswe: MASWE-0001
       cwe: CWE-22
       fixability: tier-2-guided
-    pattern-regex: '(?:<root-path\b[^>]*>|<(?:files|cache|external|external-files|external-cache)-path\b[^>]*path\s*=\s*"(?:\.|/|\./|)")'
+    pattern-regex: '(?:<root-path\b[^>]*>|<(?:files|cache|external|external-files|external-cache|external-media)-path\b[^>]*path\s*=\s*["''](?:\.|/|\./|)["''])'
 
   - id: bullet-android-manifest-task-reparenting
     severity: WARNING
     languages:
       - xml
+    paths:
+      exclude:
+        - "**/src/debug/**"
+        - "**/src/test/**"
+        - "**/src/androidTest/**"
     message: >-
       AndroidManifest.xml sets android:allowTaskReparenting="true", increasing
       exposure to task hijacking (StrandHogg). Remove allowTaskReparenting and
       set android:taskAffinity="" on sensitive or singleTask activities.
     metadata:
       masvs: MASVS-PLATFORM-1
-      maswe: MASWE-0039
+      maswe: MASWE-0032
       cwe: CWE-1021
       fixability: tier-1-auto
     pattern-regex: 'android:allowTaskReparenting\s*=\s*"true"'
+
+  - id: bullet-android-nsc-cleartext-or-user-ca
+    severity: ERROR
+    languages:
+      - xml
+    paths:
+      exclude:
+        - "**/src/debug/**"
+        - "**/src/test/**"
+    message: >-
+      network_security_config.xml enables cleartextTrafficPermitted="true" or
+      trusts user-installed CAs outside debug-overrides. Restrict user CAs to
+      debug-overrides and enforce HTTPS in base-config.
+    metadata:
+      masvs: MASVS-NETWORK-1
+      maswe: MASWE-0026
+      cwe: CWE-319
+      fixability: tier-1-auto
+    pattern-regex: '(?:cleartextTrafficPermitted\s*=\s*"true"|<(?:base|domain)-config[\s\S]{0,400}<certificates\s+src\s*=\s*"user")'
+
+  - id: bullet-android-sharedprefs-sensitive-key
+    severity: WARNING
+    languages:
+      - java
+      - kotlin
+    message: >-
+      Plaintext SharedPreferences stores a sensitive key name. Migrate tokens
+      and credentials to Jetpack DataStore encrypted with Google Tink.
+    metadata:
+      masvs: MASVS-STORAGE-1
+      maswe: MASWE-0001
+      cwe: CWE-312
+      fixability: tier-2-guided
+    pattern-regex: '(?i)\.putString\s*\(\s*"[^"]*(?:access_?token|refresh_?token|auth_?token|password|passwd|secret|api_?key|jwt|session_?id|bearer)[^"]*"'
+
+  - id: bullet-android-unsafe-deserialization
+    severity: ERROR
+    languages:
+      - java
+      - kotlin
+    message: >-
+      ObjectInputStream.readObject() deserializes arbitrary Java objects.
+      Avoid Java serialization on untrusted data and replace with strict JSON or
+      Protocol Buffers schemas.
+    metadata:
+      masvs: MASVS-CODE-4
+      maswe: MASWE-0050
+      cwe: CWE-502
+      fixability: tier-2-guided
+    pattern: $OIS.readObject()
+
+  - id: bullet-android-biometric-weak
+    severity: WARNING
+    languages:
+      - java
+      - kotlin
+    message: >-
+      BiometricPrompt allows BIOMETRIC_WEAK or disables key invalidation on
+      biometric enrollment. Prefer BIOMETRIC_STRONG and keep
+      setInvalidatedByBiometricEnrollment(true).
+    metadata:
+      masvs: MASVS-AUTH-2
+      maswe: MASWE-0020
+      cwe: CWE-287
+      fixability: tier-2-guided
+    pattern-either:
+      - pattern: BiometricManager.Authenticators.BIOMETRIC_WEAK
+      - pattern: $SPEC.setInvalidatedByBiometricEnrollment(false)
+
+  - id: bullet-android-deprecated-safetynet
+    severity: WARNING
+    languages:
+      - java
+      - kotlin
+    message: >-
+      SafetyNet Attestation API is deprecated and shut down. Migrate app
+      integrity checks to the Google Play Integrity API.
+    metadata:
+      masvs: MASVS-CODE-3
+      maswe: MASWE-0046
+      cwe: CWE-477
+      fixability: tier-3-human
+    pattern: SafetyNet.getClient(...)
+
+  - id: bullet-android-webmessage-wildcard-origin
+    severity: ERROR
+    languages:
+      - java
+      - kotlin
+    message: >-
+      WebViewCompat.addWebMessageListener uses wildcard origin "*", exposing
+      native callbacks to any loaded web page. Restrict allowedOriginRules to
+      explicit HTTPS origins.
+    metadata:
+      masvs: MASVS-PLATFORM-2
+      maswe: MASWE-0033
+      cwe: CWE-749
+      fixability: tier-2-guided
+    pattern-regex: 'addWebMessageListener\s*\([\s\S]{0,200}"\*"'
+
+  - id: bullet-android-clipboard-sensitive
+    severity: WARNING
+    languages:
+      - java
+      - kotlin
+    message: >-
+      ClipboardManager copies sensitive text without marking
+      ClipDescription.EXTRA_IS_SENSITIVE on Android 13+. Mark sensitive copies
+      so clipboard previews redact secrets.
+    metadata:
+      masvs: MASVS-STORAGE-2
+      maswe: MASWE-0030
+      cwe: CWE-200
+      fixability: tier-2-guided
+    pattern-regex: '(?i)ClipData\.newPlainText\s*\([^\n]*(?:token|password|passwd|otp|secret|pin|seed|mnemonic|apiKey)'

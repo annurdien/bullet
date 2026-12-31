@@ -26,20 +26,29 @@ The table below covers the MASWE v1.0.0 identifiers actively mapped by Bullet's 
 | `MASWE-0001` | Sensitive data stored unencrypted in private app storage | `MASVS-STORAGE-1` | `MASTG-TEST-0200` | `CWE-312` |
 | `MASWE-0002` | Sensitive data stored in shared or world-readable storage | `MASVS-STORAGE-2` | `MASTG-TEST-0206` | `CWE-276` |
 | `MASWE-0004` | Hardcoded cryptographic keys or credentials in app code/assets | `MASVS-STORAGE-1` | `MASTG-TEST-0209` | `CWE-798` |
-| `MASWE-0005` | Sensitive data leaked through UI or app switcher snapshots | `MASVS-STORAGE-2` | `MASTG-TEST-0205` | `CWE-200` |
-| `MASWE-0006` | Sensitive data exposed in backups or system logs | `MASVS-STORAGE-2` | `MASTG-TEST-0203` | `CWE-530` |
+| `MASWE-0005` | Insertion of sensitive data into logs | `MASVS-STORAGE-2` | `MASTG-TEST-0202` | `CWE-532` |
+| `MASWE-0006` | Sensitive data exposed in backups | `MASVS-STORAGE-2` | `MASTG-TEST-0203` | `CWE-530` |
+| `MASWE-0007` | Improper encryption (weak cipher, ECB, static IV) | `MASVS-CRYPTO-1` | `MASTG-TEST-0210` | `CWE-327` |
+| `MASWE-0008` | Improper hashing (MD5, SHA-1) | `MASVS-CRYPTO-1` | `MASTG-TEST-0211` | `CWE-328` |
+| `MASWE-0012` | Insecure random number generation | `MASVS-CRYPTO-2` | `MASTG-TEST-0212` | `CWE-338` |
 | `MASWE-0020` | Biometric prompt not bound to a cryptographic key or `CryptoObject` | `MASVS-AUTH-2` | `MASTG-TEST-0210` | `CWE-287` |
 | `MASWE-0026` | Cleartext network communication allowed or used | `MASVS-NETWORK-1` | `MASTG-TEST-0235` | `CWE-319` |
 | `MASWE-0027` | Improper TLS certificate or hostname validation | `MASVS-NETWORK-1` | `MASTG-TEST-0236` | `CWE-295` / `CWE-297` |
 | `MASWE-0028` | Missing, misconfigured, or bypassable certificate pinning | `MASVS-NETWORK-2` | `MASTG-TEST-0237` | `CWE-295` |
-| `MASWE-0030` | Improper use of the clipboard (pasteboard exposure of secrets or PII) | `MASVS-PLATFORM-1` / `MASVS-STORAGE-2` | See note below | `CWE-200` |
-| `MASWE-0032` | Improperly exported components, intents, or custom URL schemes | `MASVS-PLATFORM-1` | `MASTG-TEST-0228` | `CWE-926` / `CWE-939` |
-| `MASWE-0033` | Unsafe WebView configuration (file access, JS bridges, navigation) | `MASVS-PLATFORM-2` | `MASTG-TEST-0231` | `CWE-749` |
-| `MASWE-0034` | Sensitive data exposed through IPC or implicit intents | `MASVS-PLATFORM-2` | `MASTG-TEST-0230` | `CWE-200` |
-| `MASWE-0044` | Malformed platform configuration or manifest/policy parsing defect | `MASVS-CODE-1` | `MASTG-TEST-0244` | `CWE-710` |
-| `MASWE-0046` | Vulnerable, outdated, or deprecated platform components/APIs | `MASVS-CODE-3` | `MASTG-TEST-0245` | `CWE-477` |
-| `MASWE-0048` | Missing binary hardening (RELRO, NX, PIE, stack canary, ARC) | `MASVS-CODE-2` | `MASTG-TEST-0246` | `CWE-693` |
-| `MASWE-0063` | Debuggable build or debugging flags enabled in release artifacts | `MASVS-RESILIENCE-4` | `MASTG-TEST-0250` | `CWE-489` |
+| `MASWE-0029` | Insecure deep links or unverified URL schemes | `MASVS-PLATFORM-3` | `MASTG-TEST-0231` | `CWE-939` |
+| `MASWE-0030` | Improper use of the clipboard (pasteboard exposure of secrets or PII) | `MASVS-STORAGE-2` | See note below | `CWE-200` |
+| `MASWE-0032` | Improperly exported components, intents, or task hijacking | `MASVS-PLATFORM-1` | `MASTG-TEST-0228` | `CWE-926` / `CWE-1021` |
+| `MASWE-0033` | Unsafe WebView configuration (JS bridges, navigation) | `MASVS-PLATFORM-2` | `MASTG-TEST-0231` | `CWE-749` |
+| `MASWE-0034` | WebViews allow access to local resources | `MASVS-PLATFORM-2` | `MASTG-TEST-0230` | `CWE-200` |
+| `MASWE-0038` | Insufficient protection from screenshots or UI snapshots | `MASVS-STORAGE-2` | `MASTG-TEST-0205` | `CWE-200` |
+| `MASWE-0039` | App vulnerable to overlay attacks (tapjacking) | `MASVS-PLATFORM-1` | `MASTG-TEST-0228` | `CWE-1021` |
+| `MASWE-0044` | Dependencies with known vulnerabilities (CVEs) | `MASVS-CODE-3` | `MASTG-TEST-0273` | `CWE-1104` |
+| `MASWE-0045` | Compiler-provided security features not used (PIE, RELRO, canary, NX, 16KB ELF) | `MASVS-CODE-4` | `MASTG-TEST-0246` | `CWE-693` |
+| `MASWE-0046` | Outdated or deprecated platform components/APIs | `MASVS-CODE-3` | `MASTG-TEST-0245` | `CWE-477` |
+| `MASWE-0049` | Unsafe dynamic code loading | `MASVS-CODE-4` | `MASTG-TEST-0247` | `CWE-470` |
+| `MASWE-0050` | Unsafe handling of untrusted data (SQLi, Zip Slip, traversal, deserialization) | `MASVS-CODE-4` | `MASTG-TEST-0247` | `CWE-89` / `CWE-22` |
+| `MASWE-0061` | Debug artifacts not removed | `MASVS-CODE-2` | `MASTG-TEST-0244` | `CWE-710` |
+| `MASWE-0063` | Debuggable build or debugging flags enabled in release artifacts | `MASVS-CODE-2` | `MASTG-TEST-0250` | `CWE-489` |
 | `MASWE-0070` | Missing privacy manifest or undeclared Required Reason APIs | `MASVS-PRIVACY-1` | `MASTG-TEST-0260` | `CWE-359` |
 
 Do not confuse `MASWE-0030` with `MASWE-0061`:

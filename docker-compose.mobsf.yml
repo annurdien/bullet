@@ -1,14 +1,23 @@
 services:
   mobsf:
-    image: opensecurity/mobile-security-framework-mobsf:latest
+    image: opensecurity/mobile-security-framework-mobsf:${MOBSF_IMAGE_TAG:-v4.4.6}
     container_name: bullet-mobsf
     restart: unless-stopped
     ports:
       - "127.0.0.1:8000:8000"
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
     environment:
       - MOBSF_API_KEY=${MOBSF_API_KEY:?Set MOBSF_API_KEY in environment or .env}
+      - MOBSF_ANALYZER_IDENTIFIER=${MOBSF_ANALYZER_IDENTIFIER:-}
     volumes:
       - mobsf_data:/home/mobsf/.MobSF
+    healthcheck:
+      test: ["CMD-SHELL", "curl -sf http://127.0.0.1:8000/api/v1/scans -H \"Authorization: $$MOBSF_API_KEY\" >/dev/null || exit 1"]
+      interval: 15s
+      timeout: 5s
+      retries: 10
+      start_period: 30s
 
 volumes:
   mobsf_data:

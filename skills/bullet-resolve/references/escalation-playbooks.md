@@ -62,7 +62,7 @@ Use for `MASVS-NETWORK-2` requirements (fintech, healthcare, high-risk enterpris
 
 - Pin **SPKI (Subject Public Key Info) SHA-256 hashes**, not full leaf certificates, or pin the issuing CA/intermediate if your PKI rotates leaf keys frequently.
 - Ship **at least one primary pin plus one offline backup key pin** generated from a separately stored backup CSR/key.
-- Set a **pin expiration date** (`<pin-set expiration="YYYY-MM-DD">` on Android) so older app versions fail open rather than locking users out forever if a key compromise forces emergency rotation.
+- Set a **pin expiration date** (`<pin-set expiration="YYYY-MM-DD">` on Android) so older app versions fail open rather than locking users out forever if a key compromise forces emergency rotation. On iOS, `NSPinnedDomains` in `Info.plist` has **no built-in expiration field**, so pinning an unbacked leaf or short-lived CA risks permanently bricking older app versions until users update. Always pin long-lived SPKI/CA hashes with at least one offline backup pin on iOS.
 - Maintain a **remote kill-switch / minimum-version gate** (or staged rollout) so ops can diagnose failures quickly.
 - Remember **Flutter `dart:io` caveat:** Flutter's Dart HTTP stack uses BoringSSL inside `libflutter.so`/`Flutter.framework` and ignores Android `network_security_config.xml` and iOS `NSPinnedDomains` for Dart sockets. Pinning for Dart traffic must be configured inside the Dart `SecurityContext` or routed through a native pinned client plugin.
 
@@ -91,11 +91,11 @@ Client-side verdicts alone can be spoofed or ignored on a compromised device. Ge
 ### Android: Google Play Integrity API (replaces deprecated SafetyNet)
 
 1. Remove `SafetyNet.getClient` / `play-services-safetynet` dependencies and link your Google Cloud project in Play Console.
-2. Backend issues a fresh cryptographically random nonce per sensitive operation (bound to session/request hash).
-3. Client calls `StandardIntegrityManager` (or classic request for low-frequency checks) with the nonce and posts the integrity token to your backend.
+2. Backend issues a fresh cryptographically random challenge per sensitive operation.
+3. Client calls **`StandardIntegrityManager`** (passing `requestHash` bound to the HTTP request) or the legacy **Classic API** (`nonce` for low-frequency checks), then posts the integrity token to your backend.
 4. Backend verifies the token via Google's server API (or decrypts/verifies using Play Integrity keys), checking:
    - `requestDetails.requestPackageName` matches your exact package ID.
-   - `requestDetails.nonce` matches the issued nonce and is unexpired/unused.
+   - `requestDetails.requestHash` (Standard API) or `requestDetails.nonce` (Classic API) matches the issued challenge and is unexpired/unused.
    - `appIntegrity.appRecognitionVerdict == PLAY_RECOGNIZED`.
    - `deviceIntegrity.deviceRecognitionVerdict` matches your policy (`MEETS_DEVICE_INTEGRITY` at minimum; enforce stronger tiers only if your user base supports it).
 5. Define a grace/fallback path for legitimate users on custom ROMs, degraded Play Services, or transient network failures instead of hard-blocking without support recourse.

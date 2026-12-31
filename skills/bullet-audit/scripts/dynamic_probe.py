@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import argparse
+import base64
 import hashlib
 import json
 import os
@@ -1130,13 +1131,46 @@ def _parse_set_cookie(header_value: str) -> Optional[dict[str, Any]]:
     cookie_name = name.strip()
     if not cookie_name:
         return None
-    attrs = {seg.split("=", 1)[0].strip().lower() for seg in parts[1:]}
+    attrs: dict[str, str] = {}
+    for seg in parts[1:]:
+        if "=" in seg:
+            ak, av = seg.split("=", 1)
+            attrs[ak.strip().lower()] = av.strip().lower()
+        else:
+            attrs[seg.strip().lower()] = "true"
     return {
         "name": cookie_name,
         "value": value.strip(),
         "secure": "secure" in attrs,
         "httpOnly": "httponly" in attrs,
+        "sameSite": attrs.get("samesite"),
     }
+
+
+def _check_jwt_token_weaknesses(token: str) -> list[str]:
+    issues: list[str] = []
+    parts = token.split(".")
+    if len(parts) < 2:
+        return issues
+    try:
+        hdr_raw = parts[0] + "=" * (-len(parts[0]) % 4)
+        hdr = json.loads(base64.urlsafe_b64decode(hdr_raw).decode("utf-8", errors="ignore"))
+        if isinstance(hdr, dict) and str(hdr.get("alg") or "").lower() == "none":
+            issues.append("JWT uses alg=none (unsigned token).")
+    except Exception:
+        pass
+    try:
+        pay_raw = parts[1] + "=" * (-len(parts[1]) % 4)
+        pay = json.loads(base64.urlsafe_b64decode(pay_raw).decode("utf-8", errors="ignore"))
+        if isinstance(pay, dict):
+            if "exp" not in pay:
+                issues.append("JWT lacks expiration (exp) claim.")
+            for pii_key in ("password", "ssn", "secret", "card_number"):
+                if pii_key in {str(k).lower() for k in pay.keys()}:
+                    issues.append(f"JWT payload contains sensitive claim '{pii_key}'.")
+    except Exception:
+        pass
+    return issues
 
 
 def _inspect_json_body(
@@ -1311,14 +1345,16 @@ def analyze_har_file(har_path: Path) -> list[dict[str, Any]]:
                     extra_secrets=[qval],
                 )
 
-        if is_cleartext:
-            req_headers = req.get("headers") if isinstance(req.get("headers"), list) else []
-            for hitem in req_headers:
-                if not isinstance(hitem, dict):
-                    continue
-                hname = str(hitem.get("name") or "").strip()
-                hval = str(hitem.get("value") or "").strip()
-                if hname.lower() in _SENSITIVE_HTTP_HEADERS and hval:
+        # Inspect headers and bodies on ALL entries (both HTTP and HTTPS), not just cleartext.
+        req_headers = req.get("headers") if isinstance(req.get("headers"), list) else []
+        resp_headers = resp.get("headers") if isinstance(resp.get("headers"), list) else []
+        for hitem in req_headers:
+            if not isinstance(hitem, dict):
+                continue
+            hname = str(hitem.get("name") or "").strip()
+            hval = str(hitem.get("value") or "").strip()
+            if hname.lower() in _SENSITIVE_HTTP_HEADERS and hval:
+                if is_cleartext:
                     masked_h = _mask_value(hval)
                     digest = hashlib.sha256(hval.encode("utf-8", errors="replace")).hexdigest()[:12]
                     _emit(
@@ -1333,50 +1369,120 @@ def analyze_har_file(har_path: Path) -> list[dict[str, Any]]:
                         digest_seed=digest,
                         extra_secrets=[hval],
                     )
+                if hname.lower() == "authorization" and hval.lower().startswith("bearer "):
+                    tok = hval.split(None, 1)[1].strip()
+                    for jwt_issue in _check_jwt_token_weaknesses(tok):
+                        _emit(
+                            "dyn_har_jwt_weakness",
+                            "Weak JWT Token Detected in Authorization Header",
+                            "high" if "alg=none" in jwt_issue else "medium",
+                            "high",
+                            jwt_issue,
+                            f"{method} {scheme}://{endpoint} {jwt_issue}",
+                            endpoint,
+                            symbol="jwt",
+                            digest_seed=jwt_issue,
+                            extra_secrets=[tok],
+                        )
 
-            post_data = req.get("postData") if isinstance(req.get("postData"), dict) else {}
-            bodies_to_check: list[tuple[str, str]] = []
-            if post_data.get("text"):
-                bodies_to_check.append(("request_body", str(post_data["text"])[:MAX_HAR_BODY_CHARS]))
-            post_params = post_data.get("params")
-            if isinstance(post_params, list):
-                for pitem in post_params:
-                    if isinstance(pitem, dict) and pitem.get("name") and pitem.get("value") is not None:
-                        pname = str(pitem["name"])
-                        pval = str(pitem["value"])
-                        if _is_secret_key(pname) and not _is_ignorable_secret_value(pval):
-                            masked_p = _mask_value(pval)
-                            digest = hashlib.sha256(pval.encode("utf-8", errors="replace")).hexdigest()[:12]
-                            _emit(
-                                "dyn_har_http_body_secret",
-                                "Plaintext Secret Sent in Cleartext HTTP Body",
-                                "high",
-                                "high",
-                                f"Unencrypted HTTP form field '{pname}' transmits a secret (redacted).",
-                                f"{method} http://{endpoint} field={pname}={masked_p}",
-                                endpoint,
-                                symbol=pname,
-                                digest_seed=digest,
-                                extra_secrets=[pval],
-                            )
-            resp_content = resp.get("content") if isinstance(resp.get("content"), dict) else {}
-            resp_encoding = str(resp_content.get("encoding") or "").strip().lower()
-            if resp_content.get("text") and resp_encoding != "base64":
-                bodies_to_check.append(("response_body", str(resp_content["text"])[:MAX_HAR_BODY_CHARS]))
+        # Response security header checks (HSTS, CORS wildcard/credentials, Cache-Control on auth responses).
+        rh_map = {
+            str(h.get("name") or "").strip().lower(): str(h.get("value") or "").strip()
+            for h in resp_headers
+            if isinstance(h, dict) and h.get("name")
+        }
+        if not is_cleartext and resp_headers and "strict-transport-security" not in rh_map:
+            _emit(
+                "dyn_har_missing_hsts",
+                "HTTPS Response Missing Strict-Transport-Security Header",
+                "low",
+                "high",
+                "API endpoint responded over HTTPS without an HSTS header.",
+                f"{method} https://{endpoint} missing Strict-Transport-Security",
+                endpoint,
+                symbol="hsts",
+                digest_seed=host,
+            )
+        acao = rh_map.get("access-control-allow-origin", "")
+        acac = rh_map.get("access-control-allow-credentials", "").lower()
+        if acao == "*" and acac == "true":
+            _emit(
+                "dyn_har_insecure_cors",
+                "Wildcard CORS Combined With Allow-Credentials",
+                "high",
+                "high",
+                "Response reflects Access-Control-Allow-Origin: * alongside Access-Control-Allow-Credentials: true.",
+                f"{method} {scheme}://{endpoint} ACAO=* ACAC=true",
+                endpoint,
+                symbol="cors",
+                digest_seed=host,
+            )
+        if any(tok in path_part.lower() for tok in ("/login", "/auth", "/token", "/session", "/oauth")):
+            cc = rh_map.get("cache-control", "").lower()
+            if "no-store" not in cc:
+                _emit(
+                    "dyn_har_auth_cacheable",
+                    "Authentication Response Missing Cache-Control: no-store",
+                    "medium",
+                    "medium",
+                    "Auth or token endpoint response lacks Cache-Control: no-store.",
+                    f"{method} {scheme}://{endpoint} cache-control={cc or 'missing'}",
+                    endpoint,
+                    symbol="cache-control",
+                    digest_seed=host,
+                )
 
-            for body_label, body_text in bodies_to_check:
-                found_in_body = False
-                stripped_body = body_text.strip()
-                if stripped_body.startswith(("{", "[")):
-                    try:
-                        parsed_json = json.loads(stripped_body)
-                    except (json.JSONDecodeError, ValueError):
-                        parsed_json = None
-                    if parsed_json is not None:
-                        for jkey, jval in _inspect_json_body(parsed_json):
-                            found_in_body = True
-                            masked_j = _mask_value(jval)
-                            digest = hashlib.sha256(jval.encode("utf-8", errors="replace")).hexdigest()[:12]
+        post_data = req.get("postData") if isinstance(req.get("postData"), dict) else {}
+        bodies_to_check: list[tuple[str, str]] = []
+        if post_data.get("text"):
+            bodies_to_check.append(("request_body", str(post_data["text"])[:MAX_HAR_BODY_CHARS]))
+        post_params = post_data.get("params")
+        if isinstance(post_params, list):
+            for pitem in post_params:
+                if isinstance(pitem, dict) and pitem.get("name") and pitem.get("value") is not None:
+                    pname = str(pitem["name"])
+                    pval = str(pitem["value"])
+                    if _is_secret_key(pname) and not _is_ignorable_secret_value(pval):
+                        masked_p = _mask_value(pval)
+                        digest = hashlib.sha256(pval.encode("utf-8", errors="replace")).hexdigest()[:12]
+                        _emit(
+                            "dyn_har_http_body_secret" if is_cleartext else "dyn_har_https_body_secret",
+                            "Plaintext Secret Sent in Cleartext HTTP Body" if is_cleartext else "Sensitive Secret Sent in HTTPS Request Body",
+                            "high" if is_cleartext else "info",
+                            "high" if is_cleartext else "medium",
+                            f"{'Unencrypted HTTP' if is_cleartext else 'HTTPS'} form field '{pname}' transmits a secret (redacted).",
+                            f"{method} {scheme}://{endpoint} field={pname}={masked_p}",
+                            endpoint,
+                            symbol=pname,
+                            digest_seed=digest,
+                            extra_secrets=[pval],
+                        )
+        resp_content = resp.get("content") if isinstance(resp.get("content"), dict) else {}
+        resp_encoding = str(resp_content.get("encoding") or "").strip().lower()
+        if resp_content.get("text"):
+            raw_resp_text = str(resp_content["text"])
+            if resp_encoding == "base64":
+                try:
+                    raw_resp_text = base64.b64decode(raw_resp_text).decode("utf-8", errors="replace")
+                except Exception:
+                    raw_resp_text = ""
+            if raw_resp_text:
+                bodies_to_check.append(("response_body", raw_resp_text[:MAX_HAR_BODY_CHARS]))
+
+        for body_label, body_text in bodies_to_check:
+            found_in_body = False
+            stripped_body = body_text.strip()
+            if stripped_body.startswith(("{", "[")):
+                try:
+                    parsed_json = json.loads(stripped_body)
+                except (json.JSONDecodeError, ValueError):
+                    parsed_json = None
+                if parsed_json is not None:
+                    for jkey, jval in _inspect_json_body(parsed_json):
+                        found_in_body = True
+                        masked_j = _mask_value(jval)
+                        digest = hashlib.sha256(jval.encode("utf-8", errors="replace")).hexdigest()[:12]
+                        if is_cleartext:
                             _emit(
                                 "dyn_har_http_body_secret",
                                 "Plaintext Secret in Cleartext HTTP Body",
@@ -1389,40 +1495,53 @@ def analyze_har_file(har_path: Path) -> list[dict[str, Any]]:
                                 digest_seed=digest,
                                 extra_secrets=[jval],
                             )
-                if not found_in_body and "=" in stripped_body and "&" in stripped_body:
-                    for fname, fval in urllib.parse.parse_qsl(stripped_body, keep_blank_values=False):
-                        if (_is_secret_key(fname) or _detect_text_categories(fval)) and not _is_ignorable_secret_value(fval):
-                            found_in_body = True
-                            masked_f = _mask_value(fval)
-                            digest = hashlib.sha256(fval.encode("utf-8", errors="replace")).hexdigest()[:12]
+                        elif _detect_text_categories(jval):
                             _emit(
-                                "dyn_har_http_body_secret",
-                                "Plaintext Secret in Cleartext HTTP Body",
-                                "high",
-                                "high",
-                                f"Unencrypted {body_label} form field '{fname}' exposed a secret (redacted).",
-                                f"{method} http://{endpoint} {body_label}.{fname}={masked_f}",
+                                "dyn_har_https_body_secret",
+                                "Sensitive Token or Secret Exposed in HTTPS Body",
+                                "low",
+                                "medium",
+                                f"HTTPS {body_label} field '{jkey}' contained a sensitive pattern (redacted).",
+                                f"{method} https://{endpoint} {body_label}.{jkey}={masked_j}",
                                 endpoint,
-                                symbol=fname,
+                                symbol=jkey,
                                 digest_seed=digest,
-                                extra_secrets=[fval],
+                                extra_secrets=[jval],
                             )
-                if not found_in_body:
-                    for cat, severity, confidence, vals in _detect_text_categories(stripped_body):
-                        masked_b = _mask_value(vals[0])
-                        digest = hashlib.sha256(vals[0].encode("utf-8", errors="replace")).hexdigest()[:12]
+            if not found_in_body and is_cleartext and "=" in stripped_body and "&" in stripped_body:
+                for fname, fval in urllib.parse.parse_qsl(stripped_body, keep_blank_values=False):
+                    if (_is_secret_key(fname) or _detect_text_categories(fval)) and not _is_ignorable_secret_value(fval):
+                        found_in_body = True
+                        masked_f = _mask_value(fval)
+                        digest = hashlib.sha256(fval.encode("utf-8", errors="replace")).hexdigest()[:12]
                         _emit(
                             "dyn_har_http_body_secret",
                             "Plaintext Secret in Cleartext HTTP Body",
-                            "high" if cat != "pii_email" else "medium",
-                            confidence,
-                            f"Unencrypted {body_label} contained a sensitive pattern ({cat}, redacted).",
-                            f"{method} http://{endpoint} {body_label}={masked_b}",
+                            "high",
+                            "high",
+                            f"Unencrypted {body_label} form field '{fname}' exposed a secret (redacted).",
+                            f"{method} http://{endpoint} {body_label}.{fname}={masked_f}",
                             endpoint,
-                            symbol=body_label,
+                            symbol=fname,
                             digest_seed=digest,
-                            extra_secrets=vals,
+                            extra_secrets=[fval],
                         )
+            if not found_in_body and is_cleartext:
+                for cat, severity, confidence, vals in _detect_text_categories(stripped_body):
+                    masked_b = _mask_value(vals[0])
+                    digest = hashlib.sha256(vals[0].encode("utf-8", errors="replace")).hexdigest()[:12]
+                    _emit(
+                        "dyn_har_http_body_secret",
+                        "Plaintext Secret in Cleartext HTTP Body",
+                        "high" if cat != "pii_email" else "medium",
+                        confidence,
+                        f"Unencrypted {body_label} contained a sensitive pattern ({cat}, redacted).",
+                        f"{method} http://{endpoint} {body_label}={masked_b}",
+                        endpoint,
+                        symbol=body_label,
+                        digest_seed=digest,
+                        extra_secrets=vals,
+                    )
 
         cookie_map: dict[str, dict[str, Any]] = {}
         raw_cookies = resp.get("cookies")
@@ -1535,6 +1654,11 @@ def _run_mobsf_mode(kwargs: dict[str, Any]) -> tuple[list[dict[str, Any]], list[
 
     gaps: list[str] = []
     tls_data: Optional[dict[str, Any]] = None
+    dwell_seconds = max(0, int(kwargs.get("dwell_seconds") or 0))
+    try:
+        client.dynamic_get_apps()
+    except Exception:
+        pass
     try:
         client.dynamic_start(file_hash)
     except mobsf_client.MobSFError as exc:
@@ -1542,6 +1666,9 @@ def _run_mobsf_mode(kwargs: dict[str, Any]) -> tuple[list[dict[str, Any]], list[
         return [], [f"MobSF dynamic start failed: {safe}"]
 
     try:
+        if dwell_seconds > 0:
+            import time as _time
+            _time.sleep(dwell_seconds)
         if not skip_tls_tests:
             try:
                 tls_data = client.dynamic_tls_tests(file_hash)
@@ -1641,6 +1768,27 @@ def _run_android_adb_mode(kwargs: dict[str, Any]) -> tuple[list[dict[str, Any]],
             )
         findings.extend(analyze_log_lines(log_lines, platform="android"))
 
+    # Check FLAG_SECURE / dumpsys package on connected device.
+    win_rc, win_out, _, _ = _run_bounded_command(
+        [adb_bin, *serial_args, "shell", "dumpsys", "window", "windows"],
+        timeout,
+    )
+    if win_rc == 0 and win_out:
+        win_txt = win_out.decode("utf-8", errors="replace")
+        if package in win_txt and "FLAG_SECURE" not in win_txt:
+            findings.append(
+                _make_finding(
+                    rule_id="dyn_android_missing_flag_secure",
+                    title="Active Android window lacks FLAG_SECURE",
+                    severity="low",
+                    confidence="medium",
+                    platform="android",
+                    description="App window was inspected via dumpsys without FLAG_SECURE; sensitive screens may appear in recents snapshots.",
+                    evidence=f"package={package}; FLAG_SECURE absent in dumpsys window",
+                    component=package,
+                )
+            )
+
     ls_rc, ls_out, ls_err, ls_run_err = _run_bounded_command(
         [adb_bin, *serial_args, "shell", "run-as", package, "ls", "shared_prefs"],
         timeout,
@@ -1657,19 +1805,37 @@ def _run_android_adb_mode(kwargs: dict[str, Any]) -> tuple[list[dict[str, Any]],
         for name in ls_out.decode("utf-8", errors="replace").splitlines()
         if _XML_FILENAME_RE.match(name.strip())
     ][:MAX_ADB_PREFS_PULL]
-    if xml_names:
-        with tempfile.TemporaryDirectory(prefix="bullet-adb-") as tmp:
-            tmp_root = Path(tmp)
-            prefs_root = tmp_root / "shared_prefs"
-            prefs_root.mkdir(parents=True, exist_ok=True)
-            for fname in xml_names:
-                cat_rc, cat_out, _, cat_err = _run_bounded_command(
-                    [adb_bin, *serial_args, "shell", "run-as", package, "cat", f"shared_prefs/{fname}"],
+    with tempfile.TemporaryDirectory(prefix="bullet-adb-") as tmp:
+        tmp_root = Path(tmp)
+        prefs_root = tmp_root / "shared_prefs"
+        prefs_root.mkdir(parents=True, exist_ok=True)
+        for fname in xml_names:
+            cat_rc, cat_out, _, cat_err = _run_bounded_command(
+                [adb_bin, *serial_args, "exec-out", "run-as", package, "cat", f"shared_prefs/{fname}"],
+                timeout,
+            )
+            if not cat_err and cat_rc == 0 and cat_out:
+                (prefs_root / fname).write_bytes(cat_out[:MAX_SANDBOX_FILE_BYTES])
+        # Pull databases via exec-out to avoid PTY newline corruption on SQLite binaries.
+        db_rc, db_out, _, _ = _run_bounded_command(
+            [adb_bin, *serial_args, "shell", "run-as", package, "ls", "databases"],
+            timeout,
+        )
+        if db_rc == 0 and db_out:
+            db_root = tmp_root / "databases"
+            db_root.mkdir(parents=True, exist_ok=True)
+            for db_name in [
+                n.strip()
+                for n in db_out.decode("utf-8", errors="replace").splitlines()
+                if re.fullmatch(r"[A-Za-z0-9_.-]+\.(?:db|sqlite|sqlite3)", n.strip())
+            ][:15]:
+                b_rc, b_out, _, b_err = _run_bounded_command(
+                    [adb_bin, *serial_args, "exec-out", "run-as", package, "cat", f"databases/{db_name}"],
                     timeout,
                 )
-                if not cat_err and cat_rc == 0 and cat_out:
-                    (prefs_root / fname).write_bytes(cat_out[:MAX_SANDBOX_FILE_BYTES])
-            findings.extend(analyze_sandbox_directory(tmp_root, platform="android"))
+                if not b_err and b_rc == 0 and b_out:
+                    (db_root / db_name).write_bytes(b_out[:MAX_SANDBOX_FILE_BYTES])
+        findings.extend(analyze_sandbox_directory(tmp_root, platform="android"))
 
     return findings, gaps
 
@@ -1717,8 +1883,7 @@ def _run_ios_simctl_mode(kwargs: dict[str, Any]) -> tuple[list[dict[str, Any]], 
             else:
                 gaps.append(f"Reported iOS Simulator container path does not exist: {candidate}")
 
-    process_hint = bundle_id.split(".")[-1]
-    predicate = f'subsystem BEGINSWITH "{bundle_id}" OR process CONTAINS[c] "{process_hint}"'
+    predicate = f'subsystem BEGINSWITH "{bundle_id}"'
     l_rc, l_out, l_err, l_run_err = _run_bounded_command(
         [xcrun_bin, "simctl", "spawn", device, "log", "show", "--last", "5m", "--style", "compact", "--predicate", predicate],
         timeout,

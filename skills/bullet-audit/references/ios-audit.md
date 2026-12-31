@@ -9,7 +9,8 @@ Use this playbook when `preflight.py` detects `ios` (native Swift/Objective-C, o
   - Default target for interactive secrets: **`kSecAttrAccessibleWhenUnlockedThisDeviceOnly`**.
   - **Background-fetch caveat:** If silent push notifications, `BGAppRefreshTask`, or background uploads legitimately read a token while the screen is locked, `WhenUnlockedThisDeviceOnly` returns `errSecInteractionNotAllowed` (`-25308`). In that case, document the background requirement and scope only the background-needed token to **`kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly`**.
   - Verify `kSecAttrSynchronizable` is `false` for device-bound tokens, and verify Keychain items are cleared on explicit logout (Keychain survives app uninstall on iOS; consider clearing stale items on first fresh launch using a `UserDefaults` marker if required by the threat model).
-- **Plaintext storage:** Flag tokens, session cookies, credentials, or PII stored in `UserDefaults.standard`, plist files, unencrypted SQLite/CoreData/Realm stores, `Caches/`, or `Documents/`.
+- **Plaintext storage:** Flag tokens, session cookies, credentials, or PII stored in `UserDefaults.standard`, SwiftUI `@AppStorage`, plist files, unencrypted SQLite/SwiftData (`ModelConfiguration`)/CoreData/Realm stores, `Caches/`, or `Documents/`.
+- **iOS 18 Locked and Hidden Apps:** Confirm sensitive data is not leaked via Home Screen Widgets, Live Activities, Spotlight indexes, or App Intents while the app is locked or hidden.
 - **Data protection class and backup exclusion:** Check `FileProtectionType.complete` (or `completeUnlessOpen` for background writes) and verify sensitive cached files set `URLResourceValues.isExcludedFromBackup = true`.
 - **Keyboard, pasteboard, and snapshots:**
   - Flag sensitive text fields missing `isSecureTextEntry = true` (or SwiftUI `SecureField`) and check whether autocomplete/autocorrection should be disabled (`autocorrectionType = .no`) on OTP/recovery fields.

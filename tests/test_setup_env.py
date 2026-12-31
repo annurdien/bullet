@@ -37,7 +37,7 @@ class TestSetupEnv(unittest.TestCase):
         rec = self.mod._recommend_container_runtime("macos", tools)
         self.assertEqual(rec["recommended"], "kiri")
         self.assertFalse(rec["installed"])
-        self.assertEqual(rec["install_command"], ["brew", "install", "--cask", "kiri"])
+        self.assertEqual(rec["install_command"], ["brew", "install", "--cask", "libracoder/kiri/kiri"])
 
     def test_recommend_docker_when_present_or_on_linux(self) -> None:
         rec_mac_docker = self.mod._recommend_container_runtime(
@@ -98,7 +98,7 @@ class TestSetupEnv(unittest.TestCase):
                     self.assertEqual(code, 0)
                     self.assertEqual(
                         calls,
-                        [["brew", "install", "--cask", "kiri"], ["brew", "install", "gitleaks"]],
+                        [["brew", "install", "--cask", "libracoder/kiri/kiri"], ["brew", "install", "gitleaks"]],
                     )
                     payload = json.loads(buf.getvalue())
                     self.assertEqual(payload["mode"], "apply")
@@ -140,7 +140,10 @@ class TestSetupEnv(unittest.TestCase):
                         self.assertNotIn(key, out)
                         mode = stat.S_IMODE(os.stat(env_path).st_mode)
                         self.assertEqual(mode, 0o600)
-                        self.assertIn(["kiri", "compose", "-f", str(compose_path), "up", "-d"], seen_cmds)
+                        self.assertIn(
+                ["kiri", "compose", "-f", str(compose_path), "--env-file", str(env_path), "up", "-d"],
+                seen_cmds,
+            )
 
     def test_cli_help_and_standalone_isolation(self) -> None:
         proc = subprocess.run([sys.executable, str(SCRIPT_PATH), "--help"], capture_output=True, text=True, check=False)

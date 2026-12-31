@@ -13,7 +13,7 @@ rules:
       maswe: MASWE-0001
       cwe: CWE-312
       fixability: tier-2-guided
-    pattern-regex: '(?i)\b(?:AsyncStorage|localStorage)\.(?:setItem|multiSet)\s*\(\s*[''"`][^''"`]*(?:token|password|passwd|secret|api_?key|jwt|session|bearer|credential)[^''"`]*[''"`]'
+    pattern-regex: '(?i)\b(?:AsyncStorage|localStorage|Preferences)\.(?:setItem|set|multiSet)\s*\(\s*(?:\[\s*\[\s*)?[''"`][^''"`]*(?:token|password|passwd|secret|api_?key|jwt|session|bearer|credential)[^''"`]*[''"`]'
 
   - id: bullet-rn-webview-file-access
     severity: ERROR
@@ -29,7 +29,7 @@ rules:
       maswe: MASWE-0034
       cwe: CWE-200
       fixability: tier-1-auto
-    pattern-regex: '(?:allowFileAccess|allowFileAccessFromFileURLs|allowUniversalAccessFromFileURLs)\s*=\s*\{\s*true\s*\}'
+    pattern-regex: '(?:allowFileAccess|allowFileAccessFromFileURLs|allowUniversalAccessFromFileURLs)(?:\s*=\s*\{\s*true\s*\}|(?=\s|/|(?:\r?\n)))'
 
   - id: bullet-rn-webview-wildcard-origin
     severity: WARNING
@@ -45,7 +45,7 @@ rules:
       maswe: MASWE-0033
       cwe: CWE-749
       fixability: tier-1-auto
-    pattern-regex: '(?:originWhitelist\s*=\s*\{\s*\[\s*[''"]\*[''"]\s*\]\s*\}|mixedContentMode\s*=\s*[''"]always[''"])'
+    pattern-regex: '(?:originWhitelist\s*=\s*\{\s*\[[^\]]*[''"]\*[''"][^\]]*\]\s*\}|mixedContentMode\s*=\s*[''"]always[''"])'
 
   - id: bullet-rn-deeplink-unvalidated-taint
     severity: ERROR
@@ -58,32 +58,23 @@ rules:
       into eval, WebView source, or navigation without origin validation. Check
       the scheme (https only) and host allowlist before use.
     metadata:
-      masvs: MASVS-PLATFORM-2
-      maswe: MASWE-0031
+      masvs: MASVS-PLATFORM-3
+      maswe: MASWE-0029
       cwe: CWE-79
       fixability: tier-2-guided
     pattern-sources:
       - pattern: Linking.getInitialURL()
-      - pattern: 'Linking.addEventListener("url", $CB)'
-      - pattern: 'App.addListener("appUrlOpen", $CB)'
+      - patterns:
+          - pattern: 'Linking.addEventListener("url", ($EVT) => { ... })'
+          - focus-metavariable: $EVT
+      - patterns:
+          - pattern: 'App.addListener("appUrlOpen", ($EVT) => { ... })'
+          - focus-metavariable: $EVT
     pattern-sinks:
       - pattern: eval($X)
       - pattern: Linking.openURL($X)
-
-  - id: bullet-rn-tls-reject-unauthorized-disabled
-    severity: ERROR
-    languages:
-      - javascript
-      - typescript
-    message: >-
-      NODE_TLS_REJECT_UNAUTHORIZED is set to "0", disabling TLS certificate
-      verification. Remove this setting and use valid TLS certificates.
-    metadata:
-      masvs: MASVS-NETWORK-1
-      maswe: MASWE-0027
-      cwe: CWE-295
-      fixability: tier-1-auto
-    pattern-regex: 'NODE_TLS_REJECT_UNAUTHORIZED["'']?\s*[:=]\s*[''"]?0[''"]?'
+      - pattern: $WV.injectJavaScript($X)
+      - pattern: window.location = $X
 
   - id: bullet-rn-cleartext-http-url
     severity: WARNING
@@ -98,7 +89,7 @@ rules:
       maswe: MASWE-0026
       cwe: CWE-319
       fixability: tier-2-guided
-    pattern-regex: '[''"`]http://(?!localhost|127\.0\.0\.1|10\.0\.2\.2)[^''"`]+[''"`]'
+    pattern-regex: '[''"`]http://(?!localhost|127\.0\.0\.1|10\.0\.2\.2|www\.w3\.org|schemas\.android\.com|ns\.adobe\.com)[^''"`]+[''"`]'
 
   - id: bullet-rn-eval-or-dangerous-html
     severity: ERROR
@@ -106,9 +97,8 @@ rules:
       - javascript
       - typescript
     message: >-
-      eval, new Function, or dangerouslySetInnerHTML executes or injects
-      untrusted code/HTML, risking XSS and WebView compromise. Replace with safe
-      rendering and strict sanitization.
+      eval, new Function, or unsanitized dangerouslySetInnerHTML executes or
+      injects untrusted code/HTML, risking XSS and WebView compromise.
     metadata:
       masvs: MASVS-PLATFORM-2
       maswe: MASWE-0033
@@ -117,7 +107,7 @@ rules:
     pattern-either:
       - pattern: eval($X)
       - pattern: new Function(...)
-      - pattern: dangerouslySetInnerHTML
+      - pattern-regex: 'dangerouslySetInnerHTML\s*=\s*\{\{\s*__html\s*:(?!\s*DOMPurify\.sanitize\()'
 
   - id: bullet-rn-hardcoded-secret
     severity: ERROR
@@ -133,7 +123,22 @@ rules:
       maswe: MASWE-0004
       cwe: CWE-798
       fixability: tier-3-human
-    pattern-regex: '(?:AKIA[0-9A-Z]{16}|AIza[0-9A-Za-z_-]{35}|sk_live_[0-9A-Za-z]{16,}|gh[po]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,})'
+    pattern-regex: '(?:AKIA[0-9A-Z]{16}|ASIA[0-9A-Z]{16}|sk_live_[0-9A-Za-z]{16,}|gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,})'
+
+  - id: bullet-rn-firebase-client-api-key
+    severity: INFO
+    languages:
+      - javascript
+      - typescript
+    message: >-
+      Google/Firebase client API key (AIza...) detected. Confirm API key
+      restrictions in Google Cloud Console and Firebase Security Rules.
+    metadata:
+      masvs: MASVS-STORAGE-1
+      maswe: MASWE-0004
+      cwe: CWE-798
+      fixability: tier-3-human
+    pattern-regex: 'AIza[0-9A-Za-z_-]{35}'
 
   - id: bullet-rn-sensitive-console-log
     severity: WARNING
@@ -145,10 +150,10 @@ rules:
       secret. Strip sensitive logs before release builds.
     metadata:
       masvs: MASVS-STORAGE-2
-      maswe: MASWE-0007
+      maswe: MASWE-0005
       cwe: CWE-532
       fixability: tier-2-guided
-    pattern-regex: '(?i)\bconsole\.(?:log|debug|info|warn|error)\s*\([^;\n]*(?:token|password|passwd|secret|api_?key|jwt|bearer)[^;\n]*\)'
+    pattern-regex: '(?i)\bconsole\.(?:log|debug|info|warn|error)\s*\([^;\n]*\b(?:accessToken|refreshToken|authToken|password|passwd|clientSecret|apiKey|jwt|bearer|sessionId)\b[^;\n]*\)'
 
   - id: bullet-capacitor-cleartext-or-wildcard-nav
     severity: ERROR
@@ -157,12 +162,58 @@ rules:
       - javascript
       - typescript
     message: >-
-      Capacitor config enables cleartext traffic or wildcard allowNavigation.
-      Set server.cleartext to false and restrict allowNavigation to explicit
-      HTTPS hostnames you own.
+      Capacitor config enables cleartext traffic, dev server.url, mixed content,
+      webContentsDebuggingEnabled, or wildcard allowNavigation.
     metadata:
       masvs: MASVS-NETWORK-1
       maswe: MASWE-0026
       cwe: CWE-319
       fixability: tier-1-auto
-    pattern-regex: '(?:"cleartext"\s*:\s*true|cleartext\s*:\s*true|"allowNavigation"\s*:\s*\[\s*"\*"|allowNavigation\s*:\s*\[\s*[''"]\*[''"])'
+    pattern-regex: '(?:"(?:cleartext|allowMixedContent|webContentsDebuggingEnabled)"\s*:\s*true|(?:cleartext|allowMixedContent|webContentsDebuggingEnabled)\s*:\s*true|"allowNavigation"\s*:\s*\[\s*"\*"|allowNavigation\s*:\s*\[\s*[''"]\*[''"]|"url"\s*:\s*"http://(?!localhost|127\.0\.0\.1))'
+
+  - id: bullet-rn-mmkv-unencrypted
+    severity: WARNING
+    languages:
+      - javascript
+      - typescript
+    message: >-
+      MMKV instance created without encryptionKey. Encrypt sensitive local data
+      using a key stored in Keystore/Keychain or expo-secure-store.
+    metadata:
+      masvs: MASVS-STORAGE-1
+      maswe: MASWE-0001
+      cwe: CWE-312
+      fixability: tier-2-guided
+    patterns:
+      - pattern: new MMKV(...)
+      - pattern-not: 'new MMKV({ ..., encryptionKey: $KEY, ... })'
+
+  - id: bullet-rn-secure-store-always-accessible
+    severity: WARNING
+    languages:
+      - javascript
+      - typescript
+    message: >-
+      expo-secure-store or react-native-keychain uses ALWAYS accessibility.
+      Prefer WHEN_UNLOCKED_THIS_DEVICE_ONLY or AFTER_FIRST_UNLOCK_THIS_DEVICE_ONLY.
+    metadata:
+      masvs: MASVS-STORAGE-1
+      maswe: MASWE-0001
+      cwe: CWE-311
+      fixability: tier-1-auto
+    pattern-regex: '\b(?:SecureStore\.ALWAYS(?:_THIS_DEVICE_ONLY)?|ACCESSIBLE\.ALWAYS(?:_THIS_DEVICE_ONLY)?)\b'
+
+  - id: bullet-rn-webview-debugging-enabled
+    severity: WARNING
+    languages:
+      - javascript
+      - typescript
+    message: >-
+      react-native-webview enables webviewDebuggingEnabled. Disable debugging in
+      production release builds.
+    metadata:
+      masvs: MASVS-CODE-2
+      maswe: MASWE-0063
+      cwe: CWE-489
+      fixability: tier-1-auto
+    pattern-regex: 'webviewDebuggingEnabled(?:\s*=\s*\{\s*true\s*\}|(?=\s|/|(?:\r?\n)))'

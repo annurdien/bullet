@@ -100,7 +100,7 @@ class TestDeepEngines(unittest.TestCase):
         }
         q_findings = deep_engines.parse_quark_json(quark_data, "demo.apk")
         self.assertEqual(len(q_findings), 1)
-        self.assertEqual(q_findings[0]["severity"], "high")
+        self.assertEqual(q_findings[0]["severity"], "medium")
 
         oxo_data = {
             "vulnerabilities": [

@@ -7,7 +7,7 @@ MobSF (Mobile Security Framework) is Bullet's primary static and Android dynamic
 If Docker Desktop is not installed on macOS, use **Kiri** (`https://runkiri.com/`), a lightweight Docker-compatible container runtime (or run the `bullet-setup` skill to install it with your approval):
 
 ```bash
-brew install --cask kiri
+brew install --cask libracoder/kiri/kiri
 kiri start
 export MOBSF_API_KEY="$(openssl rand -hex 32)"
 kiri compose -f docker-compose.mobsf.yml up -d
@@ -23,7 +23,7 @@ docker run -d --name bullet-mobsf \
   -p 127.0.0.1:8000:8000 \
   -e MOBSF_API_KEY="$MOBSF_API_KEY" \
   -v mobsf_data:/home/mobsf/.MobSF \
-  opensecurity/mobile-security-framework-mobsf:latest
+  opensecurity/mobile-security-framework-mobsf:${MOBSF_IMAGE_TAG:-v4.4.6}
 ```
 
 Never publish MobSF with `-p 8000:8000` on an untrusted network. Binding to `127.0.0.1:8000:8000` blocks external interfaces from reaching the REST API or uploaded APKs and IPAs.
@@ -35,7 +35,7 @@ Bullet ships `docker-compose.mobsf.yml` at the repository root with the same loo
 ```yaml
 services:
   mobsf:
-    image: opensecurity/mobile-security-framework-mobsf:latest
+    image: opensecurity/mobile-security-framework-mobsf:${MOBSF_IMAGE_TAG:-v4.4.6}
     container_name: bullet-mobsf
     restart: unless-stopped
     ports:
@@ -101,7 +101,7 @@ python3 scripts/mobsf_client.py cleanup --hash <md5-scan-hash>
 
 MobSF Dynamic Analyzer tests Android runtime behavior against a connected emulator or dedicated test device. Use only non-production devices and test accounts covered by written authorization.
 
-1. Start an Android emulator (API 29 to 34 x86_64 image without production personal data; a writable system or userdebug image is needed for MobSF instrumentation and root CA setup).
+1. Start an Android emulator (API 29 to 34 `arm64-v8a` image on Apple Silicon Macs, or `x86_64` on Intel/Linux, without production personal data; a writable system or userdebug image is needed for MobSF instrumentation and root CA setup).
 2. Confirm `adb` sees the emulator on the host:
 
 ```bash
