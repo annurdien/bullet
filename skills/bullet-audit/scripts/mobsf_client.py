@@ -20,6 +20,12 @@ import urllib.request
 import uuid
 import zipfile
 
+_SCRIPT_DIR = Path(__file__).resolve().parent
+if str(_SCRIPT_DIR) not in sys.path:
+    sys.path.insert(0, str(_SCRIPT_DIR))
+
+import _bullet_security as _bsec  # noqa: E402
+
 DEFAULT_MOBSF_URL = "http://127.0.0.1:8000"
 DEFAULT_TIMEOUT = 120.0
 DEFAULT_MAX_FINDINGS = 200
@@ -53,6 +59,8 @@ ZIP_EXCLUDE_DIRS = frozenset(
         "__pycache__",
     }
 )
+ZIP_EXCLUDE_NAMES = frozenset({".env", ".env.local", ".env.production", "local.properties", "key.properties"})
+ZIP_EXCLUDE_SUFFIXES = frozenset({".keystore", ".jks", ".p12", ".pfx", ".pem", ".key", ".apk", ".ipa", ".aab", ".xapk", ".apks"})
 
 SEVERITY_ORDER = ("critical", "high", "medium", "low", "info")
 SEVERITY_RANK = {name: idx for idx, name in enumerate(SEVERITY_ORDER)}
@@ -145,51 +153,7 @@ def redact_secrets(text: str) -> str:
     """Redact credentials, tokens, JWTs, PEM blocks, and secret key-value fields."""
     if not text:
         return ""
-
-    result = _PEM_RE.sub(lambda m: _mask_secret(m.group(0)), text)
-
-    for pattern in _PREFIX_SECRET_RES:
-        def _replace_prefix(match: re.Match[str]) -> str:
-            val = match.group(0)
-            if _is_already_redacted(match.string, match.end(), val):
-                return val
-            return _mask_secret(val)
-
-        result = pattern.sub(_replace_prefix, result)
-
-    def _replace_bearer(match: re.Match[str]) -> str:
-        prefix, val = match.group(1), match.group(2)
-        if _is_already_redacted(match.string, match.end(), val):
-            return match.group(0)
-        return f"{prefix}{_mask_secret(val)}"
-
-    result = _BEARER_RE.sub(_replace_bearer, result)
-
-    def _replace_kv(match: re.Match[str]) -> str:
-        key, sep, dq_val, dq_close, sq_val, sq_close, uq_val = match.groups()
-        if dq_val is not None:
-            quote, val, close_quote = '"', dq_val, dq_close
-        elif sq_val is not None:
-            quote, val, close_quote = "'", sq_val, sq_close
-        else:
-            quote, val, close_quote = "", uq_val, ""
-        stripped = val.strip()
-        if not stripped:
-            return match.group(0)
-        if _EXACT_REDACTED_RE.match(stripped) or (
-            not quote and _is_already_redacted(match.string, match.end(), stripped)
-        ):
-            return match.group(0)
-        if close_quote and _is_already_redacted(match.string, match.end(), stripped):
-            return match.group(0)
-        if stripped.lower() in _IGNORED_KV_VALUES:
-            return match.group(0)
-        if stripped.startswith("${") or stripped.startswith("$"):
-            return match.group(0)
-        return f"{key}{sep}{quote}{_mask_secret(val)}{close_quote}"
-
-    result = _KV_SECRET_RE.sub(_replace_kv, result)
-    return result
+    return _bsec.redact_secrets(text)
 
 
 def _scrub_extra_secrets(text: str, extra_secrets: Sequence[str]) -> str:
@@ -233,6 +197,7 @@ def _clean_text(
         text = json.dumps(value, ensure_ascii=True, sort_keys=True)
     else:
         text = str(value)
+    text = _bsec.sanitize_untrusted_text(text)
     text = _HTML_TAG_RE.sub(" ", text)
     text = _WHITESPACE_RE.sub(" ", text).strip()
     text = redact_secrets(text)
@@ -477,12 +442,10 @@ class MobSFClient:
             method=method,
         )
 
-        opener = urllib.request.build_opener(
-            _RejectCrossOriginRedirectHandler(_origin_tuple(url))
-        )
+        opener = _bsec.build_safe_opener(url, respect_proxy=False)
         try:
             with opener.open(request, timeout=self.timeout) as response:
-                raw_bytes = response.read()
+                raw_bytes = _bsec.read_capped_response(response, max_bytes=128 * 1024 * 1024)
         except urllib.error.HTTPError as exc:
             detail = self._extract_http_error(exc)
             if exc.code in (401, 403):
@@ -637,6 +600,10 @@ def zip_source_directory(source_dir: Path, out_zip: Path) -> Path:
                 if fpath.resolve() == zip_target:
                     continue
                 if not fpath.is_file():
+                    continue
+                if fname.lower() in ZIP_EXCLUDE_NAMES or fname.lower().startswith(".env."):
+                    continue
+                if fpath.suffix.lower() in ZIP_EXCLUDE_SUFFIXES:
                     continue
                 arcname = fpath.relative_to(src_root).as_posix()
                 zf.write(fpath, arcname=arcname)
@@ -813,6 +780,12 @@ _PASSING_HARDENING_PHRASES = (
     "not applicable for dart/flutter",
     "no rpath set",
     "no runpath set",
+    "does not have run-time search path",
+    "does not have runpath set",
+    "symbols are stripped",
+    "fortified functions:",
+    "has a code signature",
+    "associated domains",
 )
 
 
@@ -1048,7 +1021,12 @@ def _extract_binary_analysis_findings(
             if _is_passing_hardening_note(check_name, check_val, severity):
                 _record_pass(f"{title_prefix} {check_name.replace('_', ' ')} enabled ({Path(target_file).name})")
                 continue
-            desc = check_val.get("description") or f"Binary hardening issue: {check_name}"
+            desc = (
+                check_val.get("detailed_desc")
+                or check_val.get("description")
+                or f"Binary hardening issue: {check_name}"
+            )
+            slug_check = re.sub(r"[^a-z0-9]+", "_", str(check_name).strip().lower()).strip("_") or "check"
             clean_check = check_name.replace("_", " ").strip()
             if clean_check.lower() == title_prefix.lower() or clean_check.lower().startswith(title_prefix.lower() + " "):
                 item_title = clean_check
@@ -1058,7 +1036,7 @@ def _extract_binary_analysis_findings(
                 item_title = f"{title_prefix} {clean_check} check"
             findings.append(
                 _make_finding(
-                    rule_id=f"{rule_prefix}_{check_name}",
+                    rule_id=f"{rule_prefix}_{slug_check}",
                     title=item_title,
                     severity=severity,
                     confidence="high",
@@ -1391,7 +1369,7 @@ def _extract_network_exposure_findings(
                 severity="high",
                 confidence="medium",
                 platform=platform,
-                layer="network",
+                layer="config",
                 description="MobSF reported an open Firebase Realtime Database endpoint. Review Firebase security rules immediately.",
                 evidence=", ".join(unique_fb[:5]),
                 file_path=str(raw_report.get("file_name") or "") or None,
@@ -1414,7 +1392,7 @@ def _extract_browsable_findings(
             continue
         schemes = info.get("schemes") or []
         for s in schemes:
-            sl = str(s).strip().lower()
+            sl = str(s).strip().lower().rstrip(":/")
             if sl and sl not in ("http", "https"):
                 custom_schemes.append(f"{sl}:// ({activity})")
     if not custom_schemes:
@@ -1667,6 +1645,13 @@ def distill_static_report(
                 file_path=file_path,
             )
         )
+
+    artifact_name = str(app_info.get("file_name") or "").strip() or None
+    if artifact_name:
+        for item in findings:
+            loc = item.get("location")
+            if isinstance(loc, dict) and not loc.get("artifact"):
+                loc["artifact"] = artifact_name
 
     return _finalize_envelope(
         mode="static",
@@ -2055,6 +2040,13 @@ def distill_dynamic_report(
                 file_path=file_path,
             )
         )
+
+    artifact_name = str(app_info.get("file_name") or "").strip() or None
+    if artifact_name:
+        for item in findings:
+            loc = item.get("location")
+            if isinstance(loc, dict) and not loc.get("artifact"):
+                loc["artifact"] = artifact_name
 
     return _finalize_envelope(
         mode="dynamic",

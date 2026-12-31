@@ -24,6 +24,7 @@ if str(_SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(_SCRIPT_DIR))
 
 import mobsf_client  # noqa: E402
+import _bullet_security as _bsec  # noqa: E402
 
 VALID_MODES = ("mobsf", "android-adb", "ios-simctl", "proxy-check")
 IGNORED_LOOPBACK_HOSTS = frozenset({"localhost", "127.0.0.1", "::1", "10.0.2.2"})
@@ -72,6 +73,7 @@ TEXT_EXTENSIONS = frozenset(
 )
 
 _PACKAGE_RE = re.compile(r"^[A-Za-z][A-Za-z0-9_]*(\.[A-Za-z0-9_]+)+$")
+_ENV_PLACEHOLDER_RE_SAFE = _bsec._ENV_PLACEHOLDER_RE.fullmatch
 _BUNDLE_ID_RE = re.compile(r"^[A-Za-z0-9-]+(\.[A-Za-z0-9-]+)+$")
 _SERIAL_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9.:_-]*$")
 _DEVICE_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]*$")
@@ -246,7 +248,7 @@ def _is_ignorable_secret_value(val: str) -> bool:
         return True
     if stripped.lower() in _IGNORED_SECRET_VALUES:
         return True
-    if stripped.startswith("${") or stripped.startswith("$"):
+    if _ENV_PLACEHOLDER_RE_SAFE(stripped):
         return True
     if mobsf_client._EXACT_REDACTED_RE.match(stripped):
         return True
@@ -271,8 +273,7 @@ def _redact_text(text: str, extra_secrets: Sequence[str] = ()) -> str:
     if not text:
         return ""
 
-    result = mobsf_client.redact_secrets(text)
-    result = mobsf_client._redact_xml_secrets(result)
+    result = _bsec.redact_secrets(text)
 
     def _replace_pem_header(match: re.Match[str]) -> str:
         val = match.group(0)
@@ -607,7 +608,7 @@ def _inspect_android_shared_prefs(
     text = raw.decode("utf-8", errors="replace")
     parsed_ok = False
     try:
-        elem_root = ET.fromstring(raw)
+        elem_root = _bsec.safe_parse_xml(raw, max_bytes=MAX_SANDBOX_FILE_BYTES)
         parsed_ok = True
         for elem in elem_root.iter():
             tag = elem.tag.split("}")[-1].lower()

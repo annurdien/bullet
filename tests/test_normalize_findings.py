@@ -434,7 +434,7 @@ class TestRedactionAndMapping(unittest.TestCase):
             "weak_cipher", "DES cipher used for payload encryption", "source", "android"
         )
         self.assertEqual(m_des["masvs"], "MASVS-CRYPTO-1")
-        self.assertEqual(m_des["maswe"], "MASWE-0009")
+        self.assertEqual(m_des["maswe"], "MASWE-0007")
 
         m_ats = normalize_findings.map_to_masvs_maswe(
             "ios_ats_exception", "ATS exception configured broadly", "config", "ios"
@@ -445,7 +445,7 @@ class TestRedactionAndMapping(unittest.TestCase):
         m_clipboard = normalize_findings.map_to_masvs_maswe(
             "android_clipboard_leak", "Sensitive value copied to clipboard", "source", "android"
         )
-        self.assertEqual(m_clipboard["masvs"], "MASVS-PLATFORM-1")
+        self.assertEqual(m_clipboard["masvs"], "MASVS-STORAGE-2")
         self.assertEqual(m_clipboard["maswe"], "MASWE-0030")
         self.assertEqual(m_clipboard["mastg"], [])
 

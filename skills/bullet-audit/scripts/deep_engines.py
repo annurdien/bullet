@@ -19,6 +19,12 @@ import sys
 import tempfile
 from typing import Any, Optional, Sequence
 
+_SCRIPT_DIR = Path(__file__).resolve().parent
+if str(_SCRIPT_DIR) not in sys.path:
+    sys.path.insert(0, str(_SCRIPT_DIR))
+
+import _bullet_security as _bsec  # noqa: E402
+
 DEFAULT_TIMEOUT = 300
 SEMGREP_DIR = Path(__file__).resolve().parents[1] / "assets" / "semgrep"
 ANDROID_EXTS = {".apk", ".aab"}
@@ -408,12 +414,22 @@ def run_mariana_trench(
             cmd.append(f"--system-jar-configuration-path={android_jar}")
         proc = _run_cmd(cmd, timeout=timeout)
     elif container_image and runtime:
+        input_stage = mt_out / "_input_stage"
+        input_stage.mkdir(parents=True, exist_ok=True)
+        staged_apk = input_stage / apk_path.name
+        shutil.copy2(apk_path, staged_apk)
         cmd = [
             runtime,
             "run",
             "--rm",
+            "--network=none",
+            "--cap-drop=ALL",
+            "--security-opt=no-new-privileges",
+            "--read-only",
+            "--tmpfs",
+            "/tmp",
             "-v",
-            f"{apk_path.resolve().parent}:/input:ro",
+            f"{input_stage.resolve()}:/input:ro",
             "-v",
             f"{mt_out.resolve()}:/output",
             container_image,
@@ -421,7 +437,10 @@ def run_mariana_trench(
             "--rules-paths=/output/mt_rules.json",
             "--output-directory=/output",
         ]
-        proc = _run_cmd(cmd, timeout=timeout)
+        try:
+            proc = _run_cmd(cmd, timeout=timeout)
+        finally:
+            shutil.rmtree(input_stage, ignore_errors=True)
     else:
         return (
             [],
@@ -658,8 +677,8 @@ def run_deep_engines(
         "tool": "deep_engines",
         "depth": depth,
         "engines_run": engines_run,
-        "gaps": gaps,
-        "findings": findings,
+        "gaps": [_bsec.clean_and_redact(g) for g in gaps],
+        "findings": _bsec.redact_recursive(findings),
     }
 
 

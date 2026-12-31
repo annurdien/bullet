@@ -19,6 +19,12 @@ import urllib.parse
 import urllib.request
 import zipfile
 
+_SCRIPT_DIR = Path(__file__).resolve().parent
+if str(_SCRIPT_DIR) not in sys.path:
+    sys.path.insert(0, str(_SCRIPT_DIR))
+
+import _bullet_security as _bsec  # noqa: E402
+
 DEFAULT_MOBSF_URL = "http://127.0.0.1:8000"
 PLATFORM_ORDER = ("android", "ios", "flutter", "react-native", "capacitor")
 CROSS_PLATFORMS = ("flutter", "react-native", "capacitor")
@@ -607,8 +613,10 @@ def check_mobsf_health(
     )
 
     try:
-        with urllib.request.urlopen(request, timeout=timeout) as response:
-            body = response.read().decode("utf-8", errors="replace").strip()
+        opener = _bsec.build_safe_opener(normalized_url, respect_proxy=False)
+        with opener.open(request, timeout=timeout) as response:
+            raw = _bsec.read_capped_response(response, max_bytes=4 * 1024 * 1024)
+            body = raw.decode("utf-8", errors="replace").strip()
             if body:
                 try:
                     json.loads(body)

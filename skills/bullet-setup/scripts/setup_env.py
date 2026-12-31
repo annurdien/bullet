@@ -18,6 +18,12 @@ import urllib.error
 import urllib.parse
 import urllib.request
 
+_SCRIPT_DIR = Path(__file__).resolve().parent
+if str(_SCRIPT_DIR) not in sys.path:
+    sys.path.insert(0, str(_SCRIPT_DIR))
+
+import _bullet_security as _bsec  # noqa: E402
+
 DEFAULT_MOBSF_URL = "http://127.0.0.1:8000"
 DEFAULT_COMPOSE_PATH = Path(__file__).resolve().parents[1] / "assets" / "docker-compose.mobsf.yml"
 COMMAND_TIMEOUT = 15
@@ -199,13 +205,8 @@ def _ensure_env_file(env_path: Path, mobsf_url: str = DEFAULT_MOBSF_URL) -> dict
     if not env_path.exists():
         created = True
     if created or updated:
-        env_path.parent.mkdir(parents=True, exist_ok=True)
         lines = [f"{k}={v}" for k, v in existing.items()]
-        env_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
-        try:
-            os.chmod(env_path, 0o600)
-        except OSError:
-            pass
+        _bsec.atomic_write_secret_file(env_path, "\n".join(lines) + "\n")
     return {
         "env_file": str(env_path),
         "created": created,
@@ -226,15 +227,28 @@ def _check_mobsf_health(url: str, api_key: Optional[str], timeout: float = 5.0) 
         headers["X-Mobsf-Api-Key"] = api_key
     req = urllib.request.Request(endpoint, headers=headers, method="GET")
     try:
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
+        opener = _bsec.build_safe_opener(url, respect_proxy=False)
+        with opener.open(req, timeout=timeout) as resp:
             status_code = getattr(resp, "status", 200)
-            body = resp.read().decode("utf-8", errors="replace")
+            body = _bsec.read_capped_response(resp, max_bytes=4 * 1024 * 1024).decode("utf-8", errors="replace")
             if 200 <= status_code < 300:
                 try:
                     data = json.loads(body)
                 except json.JSONDecodeError:
-                    data = {}
-                content = data.get("content") if isinstance(data, dict) else None
+                    return {
+                        "url": url,
+                        "reachable": True,
+                        "authenticated": False,
+                        "status": "unexpected_response",
+                    }
+                if not isinstance(data, dict):
+                    return {
+                        "url": url,
+                        "reachable": True,
+                        "authenticated": False,
+                        "status": "unexpected_response",
+                    }
+                content = data.get("content")
                 return {
                     "url": url,
                     "reachable": True,

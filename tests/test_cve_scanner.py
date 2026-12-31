@@ -70,7 +70,7 @@ class TestCveScanner(unittest.TestCase):
                 zf.writestr("Payload/Demo.app/Frameworks/Alamofire.framework/Alamofire", b"\xfe\xed\xfa\xcf")
             bom, _native, gaps = cve_scanner.extract_binary_sbom(ipa, Path(tmp) / "work")
             purls = {c["purl"] for c in bom["components"]}
-            self.assertIn("pkg:cocoapods/org.alamofire.Alamofire@5.6.4", purls)
+            self.assertIn("pkg:cocoapods/Alamofire@5.6.4", purls)
             self.assertEqual(gaps, [])
 
     def test_parse_and_deduplicate_cves(self) -> None:

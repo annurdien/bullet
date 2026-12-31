@@ -19,8 +19,9 @@ if str(_SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(_SCRIPT_DIR))
 
 import mobsf_client  # noqa: E402
+import _bullet_security as _bsec  # noqa: E402
 
-SCHEMA_VERSION = "1.0.0"
+SCHEMA_VERSION = "1.1.0"
 DEFAULT_SCHEMA_PATH = (
     Path(__file__).resolve().parent.parent / "assets" / "bullet-findings.schema.json"
 )
@@ -313,17 +314,13 @@ def redact_secrets(text: str) -> str:
     """Mask known credentials, JWTs, Bearer tokens, PEM blocks, and secret assignments."""
     if not text:
         return ""
-    result = mobsf_client.redact_secrets(str(text))
-    result = mobsf_client._redact_xml_secrets(result)
-    if "PRIVATE KEY" in result:
-        result = _PEM_HEADER_RE.sub(lambda m: mobsf_client._mask_secret(m.group(0)), result)
-    return result
+    return _bsec.redact_secrets(str(text))
 
 
 def _clean_text(value: Any, limit: int = MAX_TEXT_CHARS) -> str:
     if value is None:
         return ""
-    text = redact_secrets(str(value))
+    text = redact_secrets(_bsec.sanitize_untrusted_text(str(value)))
     text = _WHITESPACE_RE.sub(" ", text).strip()
     if len(text) > limit:
         return text[: max(0, limit - 3)] + "..."
@@ -333,7 +330,7 @@ def _clean_text(value: Any, limit: int = MAX_TEXT_CHARS) -> str:
 def _clean_multiline(value: Any, limit: int = MAX_EVIDENCE_CHARS) -> str:
     if value is None:
         return ""
-    text = redact_secrets(str(value).replace("\r\n", "\n").strip())
+    text = redact_secrets(_bsec.sanitize_untrusted_text(str(value)).replace("\r\n", "\n").strip())
     if len(text) > limit:
         return text[: max(0, limit - 3)] + "..."
     return text
@@ -373,18 +370,28 @@ def _normalize_severity(raw: Any, default: str = "info") -> str:
     return default
 
 
+def _parse_cvss_score_safe(score: Any) -> Optional[float]:
+    if score is None:
+        return None
+    if isinstance(score, (int, float)) and not isinstance(score, bool):
+        return float(score)
+    raw = str(score).strip()
+    if not raw or raw.startswith("CVSS:"):
+        return None
+    try:
+        return float(raw)
+    except (TypeError, ValueError):
+        return None
+
+
 def _severity_from_cvss_entries(entries: Any) -> Optional[str]:
     if not isinstance(entries, list):
         return None
     for item in entries:
         if not isinstance(item, dict):
             continue
-        score = item.get("score")
-        if score is None:
-            continue
-        try:
-            num = float(score)
-        except (TypeError, ValueError):
+        num = _parse_cvss_score_safe(item.get("score"))
+        if num is None:
             continue
         if num >= 9.0:
             return "critical"
@@ -529,7 +536,7 @@ def map_to_masvs_maswe(
     if norm_rule == "android_manifest_strandhogg_task_hijacking":
         return _entry(
             "MASVS-PLATFORM-1",
-            "MASWE-0039",
+            "MASWE-0032",
             ["MASTG-TEST-0228"],
             "CWE-1021",
             "binary-only-advisory" if norm_layer == "binary" else "tier-1-auto",
@@ -537,8 +544,8 @@ def map_to_masvs_maswe(
         )
     if norm_rule == "android_manifest_unverified_deeplink":
         return _entry(
-            "MASVS-PLATFORM-1",
-            "MASWE-0031",
+            "MASVS-PLATFORM-3",
+            "MASWE-0029",
             ["MASTG-TEST-0231"],
             "CWE-939",
             "binary-only-advisory" if norm_layer == "binary" else "tier-2-guided",
@@ -573,8 +580,8 @@ def map_to_masvs_maswe(
         )
     if norm_rule == "ios_url_scheme_without_universal_links":
         return _entry(
-            "MASVS-PLATFORM-1",
-            "MASWE-0031",
+            "MASVS-PLATFORM-3",
+            "MASWE-0029",
             ["MASTG-TEST-0231"],
             "CWE-939",
             "binary-only-advisory" if norm_layer == "binary" else "tier-2-guided",
@@ -582,8 +589,8 @@ def map_to_masvs_maswe(
         )
     if norm_rule.startswith("attack_chain_"):
         return _entry(
-            "MASVS-PLATFORM-1",
-            "MASWE-0031" if "deeplink" in norm_rule or "url_scheme" in norm_rule else "MASWE-0032",
+            "MASVS-PLATFORM-3" if "deeplink" in norm_rule or "url_scheme" in norm_rule else "MASVS-PLATFORM-1",
+            "MASWE-0029" if "deeplink" in norm_rule or "url_scheme" in norm_rule else "MASWE-0032",
             ["MASTG-TEST-0228", "MASTG-TEST-0231"],
             "CWE-926",
             "tier-2-guided",
@@ -595,15 +602,15 @@ def map_to_masvs_maswe(
     if norm_layer == "dependency" or norm_rule.startswith(("cve:", "cve-", "ghsa-", "osv-")):
         mapped = _entry(
             "MASVS-CODE-3",
-            "MASWE-0046",
-            ["MASTG-TEST-0245"],
+            "MASWE-0044",
+            ["MASTG-TEST-0273"],
             "CWE-1104",
             "tier-3-human",
             ref,
         )
     elif any(k in haystack for k in ("debuggable", "get-task-allow", "get_task_allow", "debug mode")):
         mapped = _entry(
-            "MASVS-RESILIENCE-4",
+            "MASVS-CODE-2",
             "MASWE-0063",
             ["MASTG-TEST-0250"],
             "CWE-489",
@@ -622,7 +629,7 @@ def map_to_masvs_maswe(
     elif any(k in haystack for k in ("snapshot", "screenshot", "flag_secure")):
         mapped = _entry(
             "MASVS-STORAGE-2",
-            "MASWE-0005",
+            "MASWE-0038",
             ["MASTG-TEST-0205"],
             "CWE-200",
             "tier-2-guided",
@@ -630,17 +637,17 @@ def map_to_masvs_maswe(
         )
     elif any(k in haystack for k in ("clipboard", "pasteboard")):
         mapped = _entry(
-            "MASVS-PLATFORM-1",
+            "MASVS-STORAGE-2",
             "MASWE-0030",
             [],
             "CWE-200",
             "tier-2-guided",
             ref,
         )
-    elif any(k in haystack for k in ("logcat", "os_log", "nslog", "sensitive data in log", "logged secret")):
+    elif any(k in haystack for k in ("logcat", "os_log", "nslog", "sensitive data in log", "logged secret", "sensitive_log", "print_log")):
         mapped = _entry(
             "MASVS-STORAGE-2",
-            "MASWE-0003",
+            "MASWE-0005",
             ["MASTG-TEST-0202"],
             "CWE-532",
             "tier-2-guided",
@@ -785,17 +792,17 @@ def map_to_masvs_maswe(
             "tier-2-guided",
             ref,
         )
-    elif any(k in haystack for k in ("no_pie", "execstack", "executable_stack", "relro", "stack_canary")):
+    elif any(k in haystack for k in ("no_pie", "execstack", "executable_stack", "relro", "stack_canary", "fortify", "16kb", "rpath", "runpath", "fairplay")):
         mapped = _entry(
-            "MASVS-CODE-2",
-            "MASWE-0048",
+            "MASVS-CODE-4",
+            "MASWE-0045",
             ["MASTG-TEST-0246"],
             "CWE-693",
             "binary-only-advisory",
             ref,
         )
     elif _CODE_INJECTION_WORD_RE.search(haystack) or any(
-        k in haystack for k in ("injection", "traversal", "deserial")
+        k in haystack for k in ("injection", "traversal", "deserial", "zip-slip", "zip_slip")
     ):
         mapped = _entry(
             "MASVS-CODE-4",
@@ -805,13 +812,31 @@ def map_to_masvs_maswe(
             "tier-2-guided",
             ref,
         )
+    elif any(k in haystack for k in ("weak_hash", "weak-hash", "md5", "sha1", "sha-1")):
+        mapped = _entry(
+            "MASVS-CRYPTO-1",
+            "MASWE-0008",
+            ["MASTG-TEST-0211"],
+            "CWE-328",
+            "tier-2-guided",
+            ref,
+        )
+    elif any(k in haystack for k in ("insecure_random", "insecure-random", "prng", "random()")):
+        mapped = _entry(
+            "MASVS-CRYPTO-2",
+            "MASWE-0012",
+            ["MASTG-TEST-0212"],
+            "CWE-338",
+            "tier-2-guided",
+            ref,
+        )
     elif _CRYPTO_WORD_RE.search(haystack) or any(
-        k in haystack for k in ("weak hash", "weak cipher", "random")
+        k in haystack for k in ("weak hash", "weak cipher", "static_iv", "static-iv", "ecb")
     ):
         mapped = _entry(
             "MASVS-CRYPTO-1",
-            "MASWE-0009",
-            ["MASTG-TEST-0209"],
+            "MASWE-0007",
+            ["MASTG-TEST-0210"],
             "CWE-327",
             "tier-2-guided",
             ref,
@@ -819,7 +844,7 @@ def map_to_masvs_maswe(
     else:
         mapped = _entry(
             "MASVS-CODE-1",
-            "MASWE-0044",
+            "MASWE-0061",
             ["MASTG-TEST-0244"],
             "CWE-710",
             "tier-2-guided",
@@ -848,21 +873,52 @@ def _layer_group(layer: str) -> str:
     return "static"
 
 
-def _compute_finding_id(finding: dict[str, Any]) -> str:
+_VER_FILENAME_RE = re.compile(r"-\d+\.\d+(?:\.\d+)*(?:[-+][A-Za-z0-9._-]+)?(?=\.(?:apk|ipa|aab|xapk|apks)$)", re.IGNORECASE)
+_ABI_PATH_RE = re.compile(r"^(?:lib/)?(arm64-v8a|armeabi-v7a|armeabi|x86_64|x86|mips64|mips)/(.+)$", re.IGNORECASE)
+
+
+def _strip_artifact_version(name: str) -> str:
+    return _VER_FILENAME_RE.sub("", name.strip())
+
+
+def _extract_abi_and_basename(path: Optional[str]) -> tuple[Optional[str], str]:
+    norm = _norm_path(path)
+    m = _ABI_PATH_RE.match(norm)
+    if m:
+        return m.group(1), m.group(2)
+    return None, norm
+
+
+def _compute_fingerprint(finding: dict[str, Any]) -> str:
     loc = finding.get("location") or {}
+    rule_id = str(finding.get("rule_id") or "")
+    _, base_file = _extract_abi_and_basename(loc.get("file"))
+    cve_obj = finding.get("cve") if isinstance(finding.get("cve"), dict) else {}
+    cve_key = str(cve_obj.get("id") or "")
+    # Include sha256 marker when present on secret findings so distinct secrets never collide.
+    ev = str(finding.get("evidence") or "")
+    sec_hash = ""
+    if "secret" in rule_id.lower():
+        mh = re.search(r"sha256:([0-9a-f]{12})", ev)
+        if mh:
+            sec_hash = mh.group(1)
     parts = (
+        rule_id,
         str(finding.get("masvs") or ""),
-        str(finding.get("maswe") or finding.get("rule_id") or ""),
-        _norm_path(loc.get("file")),
-        str(loc.get("start_line") or 0),
-        str(loc.get("symbol") or ""),
-        str(loc.get("component") or ""),
-        str(loc.get("artifact") or ""),
         str(finding.get("platform") or ""),
         _layer_group(str(finding.get("layer") or "source")),
+        base_file,
+        str(loc.get("component") or ""),
+        str(loc.get("symbol") or cve_key),
+        _strip_artifact_version(str(loc.get("artifact") or "")),
+        sec_hash,
     )
-    digest = hashlib.sha256("|".join(parts).encode("utf-8", errors="replace")).hexdigest()[:8].upper()
-    return f"BLT-{digest}"
+    return hashlib.sha256("|".join(parts).encode("utf-8", errors="replace")).hexdigest()[:16]
+
+
+def _compute_finding_id(finding: dict[str, Any]) -> str:
+    fp = finding.get("fingerprint") or _compute_fingerprint(finding)
+    return f"BLT-{fp[:8].upper()}"
 
 
 def _build_finding(
@@ -1076,26 +1132,28 @@ def _ingest_envelope_findings(data: dict[str, Any], default_tool: str) -> list[d
             rem_override = raw_rem
         else:
             rem_override = None
-        items.append(
-            _build_finding(
-                rule_id=str(raw.get("rule_id") or f"{default_tool}_finding"),
-                title=str(raw.get("title") or raw.get("rule_id") or default_tool),
-                severity=str(raw.get("severity") or "info"),
-                confidence=str(raw.get("confidence") or "medium"),
-                platform=str(raw.get("platform") or "cross-platform"),
-                layer=layer,
-                source_tools=[tool],
-                location=loc,
-                evidence=str(raw.get("evidence") or ""),
-                description=str(raw.get("description") or ""),
-                masvs_override=raw.get("masvs"),
-                maswe_override=raw.get("maswe"),
-                mastg_override=raw.get("mastg"),
-                cwe_override=raw.get("cwe"),
-                fixability_override=raw.get("fixability"),
-                remediation_override=rem_override,
-            )
+        built = _build_finding(
+            rule_id=str(raw.get("rule_id") or f"{default_tool}_finding"),
+            title=str(raw.get("title") or raw.get("rule_id") or default_tool),
+            severity=str(raw.get("severity") or "info"),
+            confidence=str(raw.get("confidence") or "medium"),
+            platform=str(raw.get("platform") or "cross-platform"),
+            layer=layer,
+            source_tools=[tool],
+            location=loc,
+            evidence=str(raw.get("evidence") or ""),
+            description=str(raw.get("description") or ""),
+            masvs_override=raw.get("masvs"),
+            maswe_override=raw.get("maswe"),
+            mastg_override=raw.get("mastg"),
+            cwe_override=raw.get("cwe"),
+            fixability_override=raw.get("fixability"),
+            remediation_override=rem_override,
         )
+        for opt_key in ("cve", "cvss", "affected_abis"):
+            if raw.get(opt_key) is not None:
+                built[opt_key] = copy.deepcopy(raw[opt_key])
+        items.append(built)
     return items
 
 
@@ -1707,25 +1765,180 @@ def _component_tokens(finding: dict[str, Any]) -> set[str]:
     return tokens
 
 
+def _build_attack_chains_summary(findings: Sequence[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Build structured attack_chains[] entries post-triage (ignoring false positives)."""
+    active = [f for f in findings if (f.get("triage") or {}).get("status") != "false_positive"]
+    if not active:
+        return []
+
+    def _same_scope(a: dict[str, Any], b: dict[str, Any]) -> bool:
+        art_a = str((a.get("location") or {}).get("artifact") or "")
+        art_b = str((b.get("location") or {}).get("artifact") or "")
+        if art_a and art_b and art_a != art_b:
+            return False
+        return True
+
+    def _has_rule(item: dict[str, Any], *needles: str) -> bool:
+        rid = str(item.get("rule_id") or "").lower()
+        return any(n in rid for n in needles)
+
+    def _find_pair(
+        left_pred: Any,
+        right_pred: Any,
+        *,
+        prefer_component: bool = False,
+    ) -> Optional[tuple[dict[str, Any], dict[str, Any]]]:
+        lefts = [f for f in active if left_pred(f)]
+        rights = [f for f in active if right_pred(f)]
+        if not lefts or not rights:
+            return None
+        for l_item in lefts:
+            for r_item in rights:
+                if l_item.get("id") == r_item.get("id") or not _same_scope(l_item, r_item):
+                    continue
+                if prefer_component and (_component_tokens(l_item) & _component_tokens(r_item)):
+                    return (l_item, r_item)
+        for l_item in lefts:
+            for r_item in rights:
+                if l_item.get("id") != r_item.get("id") and _same_scope(l_item, r_item):
+                    return (l_item, r_item)
+        return None
+
+    specs: list[tuple[str, str, str, list[str], str, Optional[tuple[dict[str, Any], dict[str, Any]]]]] = [
+        (
+            "CHAIN-INTENT-HIJACK",
+            "Exported component enables Intent redirection",
+            "critical",
+            ["External app invokes exported component", "Unvalidated nested Intent extra is launched"],
+            "An exported Android component without permission protection coexists with Intent redirection taint.",
+            _find_pair(
+                lambda f: _has_rule(f, "android_manifest_exported_", "mobsf_manifest_exported"),
+                lambda f: _has_rule(f, "intent-redirection", "mariana_trench_1001"),
+                prefer_component=True,
+            ),
+        ),
+        (
+            "CHAIN-DEEPLINK-WEBVIEW",
+            "Unverified deep link reaches risky WebView",
+            "high",
+            ["Attacker hijacks unverified URL scheme or deep link", "URL or data flows into WebView JS bridge or file access"],
+            "An unverified deep link or custom scheme pairs with a risky WebView load, JS bridge, or SSL bypass.",
+            _find_pair(
+                lambda f: _has_rule(f, "unverified_deeplink", "browsable_custom_scheme", "ios_url_scheme_without_universal"),
+                lambda f: _has_rule(f, "deeplink-to-webview", "url-scheme-to-webview", "webview-file-access", "webview-add-javascript-interface", "webview-ssl-error-proceed", "wkwebview-js-bridge", "mariana_trench_1002"),
+                prefer_component=True,
+            ),
+        ),
+        (
+            "CHAIN-TLS-AUTH-LEAK",
+            "Transport bypass exposes auth tokens",
+            "high",
+            ["Cleartext traffic or TLS validation bypass enables MITM", "Session tokens or credentials travel over the bypassed channel"],
+            "Cleartext HTTP or disabled TLS validation pairs with auth token handling, logging, or dynamic capture.",
+            _find_pair(
+                lambda f: _has_rule(f, "cleartext", "nsallowsarbitraryloads", "trustmanager", "hostnameverifier", "badcertificate", "trust_bypass", "ssl_error_proceed", "trust_user_certs"),
+                lambda f: _has_rule(f, "bearer", "token", "jwt", "auth", "shared_prefs", "userdefaults", "logcat", "sensitive_log", "dyn_"),
+            ),
+        ),
+        (
+            "CHAIN-SECRET-BACKEND",
+            "Hardcoded secret paired with exposed backend or storage",
+            "high",
+            ["Attacker extracts hardcoded key or token from app package", "Key grants access to exposed endpoint or unencrypted storage"],
+            "A hardcoded credential coexists with an open Firebase DB, cleartext API, or insecure storage control.",
+            _find_pair(
+                lambda f: _has_rule(f, "hardcoded", "gitleaks", "mobsf_secret", "bundled_secret_file"),
+                lambda f: _has_rule(f, "firebase_open_db", "cleartext", "shared_prefs", "userdefaults", "allow_backup"),
+            ),
+        ),
+        (
+            "CHAIN-DEBUG-BACKUP-EXFIL",
+            "Debuggable build and backups enable sandbox extraction",
+            "high",
+            ["Debuggable flag or backup flag exposes app sandbox", "Local attacker extracts tokens and databases without root"],
+            "Debuggable configuration combined with enabled backup allows direct extraction of app private data.",
+            _find_pair(
+                lambda f: _has_rule(f, "debuggable", "get-task-allow", "get_task_allow"),
+                lambda f: _has_rule(f, "allow_backup", "backup", "ui_file_sharing"),
+            ),
+        ),
+        (
+            "CHAIN-FILEPROVIDER-TRAVERSAL",
+            "Broad FileProvider enables path traversal or data leak",
+            "high",
+            ["Exported provider or broad FileProvider path exposed", "Attacker reads arbitrary private app files via URI"],
+            "An exported provider or broad FileProvider path is paired with SQLi or path traversal exposure.",
+            _find_pair(
+                lambda f: _has_rule(f, "fileprovider_broad_path", "exported_provider"),
+                lambda f: _has_rule(f, "content-provider-sqli", "path-traversal", "zip-slip", "mariana_trench_1003", "exported_provider"),
+            ),
+        ),
+        (
+            "CHAIN-STORAGE-LOG-THEFT",
+            "Unencrypted storage paired with backup or sensitive logs",
+            "medium",
+            ["Sensitive token saved to plaintext storage", "Backup or device logs expose stored credentials"],
+            "Plaintext credential storage coexists with enabled backups or sensitive logging.",
+            _find_pair(
+                lambda f: _has_rule(f, "sharedpreferences", "shared_prefs", "userdefaults", "async-storage", "hive"),
+                lambda f: _has_rule(f, "allow_backup", "logcat", "sensitive_log", "print_log", "console_log"),
+            ),
+        ),
+        (
+            "CHAIN-BIOMETRIC-BYPASS",
+            "Weak biometric check paired with plaintext token storage",
+            "medium",
+            ["Biometric prompt omits hardware CryptoObject binding", "Runtime hook flips boolean result to read stored token"],
+            "Boolean-only biometric auth paired with unencrypted local storage permits straightforward local bypass.",
+            _find_pair(
+                lambda f: _has_rule(f, "biometric", "lacontext", "local_auth"),
+                lambda f: _has_rule(f, "sharedpreferences", "shared_prefs", "userdefaults", "async-storage", "keychain_accessible_always"),
+            ),
+        ),
+    ]
+
+    chains_out: list[dict[str, Any]] = []
+    for cid, title, sev, steps, summary, pair in specs:
+        if pair is None:
+            continue
+        left, right = pair
+        chains_out.append(
+            {
+                "id": cid,
+                "title": title,
+                "severity": sev,
+                "steps": steps,
+                "finding_ids": [str(left.get("id") or ""), str(right.get("id") or "")],
+                "artifact": (right.get("location") or {}).get("artifact") or (left.get("location") or {}).get("artifact"),
+                "component": (right.get("location") or {}).get("component") or (left.get("location") or {}).get("component"),
+                "summary": summary,
+            }
+        )
+    return chains_out
+
+
 def correlate_attack_chains(findings: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    """Synthesize high-confidence attack-chain findings from related config and code hits."""
+    """Synthesize high-confidence attack-chain findings from related active config and code hits."""
     if not findings:
         return []
+    active = [f for f in findings if (f.get("triage") or {}).get("status") != "false_positive"]
+    if not active:
+        return []
     chains: list[dict[str, Any]] = []
-    existing_rules = {str(f.get("rule_id") or "") for f in findings}
+    existing_rules = {str(f.get("rule_id") or "") for f in active}
 
     exported_android = [
-        f for f in findings if str(f.get("rule_id") or "").startswith("android_manifest_exported_")
+        f for f in active if str(f.get("rule_id") or "").startswith(("android_manifest_exported_", "mobsf_manifest_exported"))
     ]
     unverified_dl = [
-        f for f in findings if str(f.get("rule_id") or "") == "android_manifest_unverified_deeplink"
+        f for f in active if str(f.get("rule_id") or "") in ("android_manifest_unverified_deeplink", "mobsf_browsable_custom_scheme")
     ]
     intent_taint = [
-        f for f in findings
+        f for f in active
         if any(k in str(f.get("rule_id") or "").lower() for k in ("intent-redirection", "mariana_trench_1001"))
     ]
     webview_issues = [
-        f for f in findings
+        f for f in active
         if any(
             k in str(f.get("rule_id") or "").lower()
             for k in (
@@ -1738,17 +1951,17 @@ def correlate_attack_chains(findings: list[dict[str, Any]]) -> list[dict[str, An
         )
     ]
     file_provider_broad = [
-        f for f in findings if str(f.get("rule_id") or "") == "android_fileprovider_broad_path"
+        f for f in active if str(f.get("rule_id") or "") == "android_fileprovider_broad_path"
     ]
     sqli_issues = [
-        f for f in findings
+        f for f in active
         if any(k in str(f.get("rule_id") or "").lower() for k in ("content-provider-sqli", "mariana_trench_1003"))
     ]
     ios_custom_no_ul = [
-        f for f in findings if str(f.get("rule_id") or "") == "ios_url_scheme_without_universal_links"
+        f for f in active if str(f.get("rule_id") or "") == "ios_url_scheme_without_universal_links"
     ]
     ios_url_webview = [
-        f for f in findings if "url-scheme-to-webview" in str(f.get("rule_id") or "").lower()
+        f for f in active if "url-scheme-to-webview" in str(f.get("rule_id") or "").lower()
     ]
 
     def _add_chain(
@@ -1883,6 +2096,8 @@ def _ingest_with_metadata(path: Path, tool_hint: Optional[str] = None) -> tuple[
             p for p in (data.get("platforms_detected") or []) if p in VALID_PLATFORM_SET
         ]
         meta["gaps"] = [_clean_text(g, limit=400) for g in (data.get("gaps") or []) if g]
+        if isinstance(data.get("artifact_metadata"), dict):
+            meta["artifacts"] = [data["artifact_metadata"]]
         findings = _ingest_envelope_findings(data, "binary_inspect")
     elif fmt == "dynamic_probe":
         meta["local_dynamic_tools"].append("dynamic_probe")
@@ -2002,6 +2217,38 @@ def _merge_two_findings(base: dict[str, Any], incoming: dict[str, Any]) -> dict[
     if merged["resolution"]["status"] == "open" and incoming["resolution"]["status"] != "open":
         merged["resolution"] = copy.deepcopy(incoming["resolution"])
 
+    # Preserve specific remediation (e.g. "Fixed in x.y.z") over generic text.
+    rem_a = (merged.get("remediation") or {}).get("summary") or ""
+    rem_b = (incoming.get("remediation") or {}).get("summary") or ""
+    if rem_b and (
+        ("fixed in" in rem_b.lower() and "fixed in" not in rem_a.lower())
+        or ("upgrade" in rem_b.lower() and "upgrade" not in rem_a.lower())
+        or len(rem_b) > len(rem_a) + 20
+    ):
+        merged["remediation"]["summary"] = rem_b
+
+    # Merge affected_abis lists for cross-ABI collapsed native ELF findings.
+    abis_a = list(merged.get("affected_abis") or [])
+    abis_b = list(incoming.get("affected_abis") or [])
+    abi_from_a, _ = _extract_abi_and_basename((base.get("location") or {}).get("file"))
+    abi_from_b, _ = _extract_abi_and_basename((incoming.get("location") or {}).get("file"))
+    if abi_from_a and abi_from_a not in abis_a:
+        abis_a.append(abi_from_a)
+    if abi_from_b and abi_from_b not in abis_b:
+        abis_b.append(abi_from_b)
+    all_abis = sorted(set(abis_a) | set(abis_b))
+    if all_abis:
+        merged["affected_abis"] = all_abis
+
+    # Merge structured CVE metadata if present.
+    if isinstance(incoming.get("cve"), dict):
+        cur_cve = dict(merged.get("cve") or {})
+        for k, v in incoming["cve"].items():
+            if v is not None and not cur_cve.get(k):
+                cur_cve[k] = v
+        if cur_cve:
+            merged["cve"] = cur_cve
+
     if merged["layer"] == "binary" or incoming["layer"] == "binary":
         merged["fixability"] = "binary-only-advisory"
     merged["id"] = ""
@@ -2020,8 +2267,52 @@ def _sort_key(finding: dict[str, Any]) -> tuple[Any, ...]:
     )
 
 
+def _dedup_topic_for_finding(rec: dict[str, Any]) -> str:
+    """Compute a safe dedup topic key preventing CVE, secret, and distinct-rule collapse."""
+    rid = str(rec.get("rule_id") or "")
+    rid_low = rid.lower()
+    loc = rec.get("location") or {}
+    # Never collapse distinct CVEs or distinct pkg@ver entries sharing MASWE-0044.
+    cve_obj = rec.get("cve") if isinstance(rec.get("cve"), dict) else {}
+    if rid_low.startswith(("cve:", "cve-", "ghsa-", "osv-")) or cve_obj.get("id"):
+        cid = str(cve_obj.get("id") or rid).upper()
+        pkg = str(cve_obj.get("package") or loc.get("component") or "").lower()
+        ver = str(cve_obj.get("installed_version") or "").lower()
+        return f"cve:{cid}:{pkg}@{ver}"
+    # Never collapse distinct unlined secrets sharing MASWE-0004 (keep each secret hash separate).
+    # Lined secrets (e.g. Semgrep + Gitleaks on the same file:line) keep MASWE-0004 so they merge cleanly.
+    if (
+        loc.get("start_line") is None
+        and ("secret" in rid_low or rid_low in ("mobsf_secret", "gitleaks", "trufflehog"))
+    ):
+        ev = str(rec.get("evidence") or "")
+        mh = re.search(r"sha256:([0-9a-f]{12})", ev)
+        if mh:
+            return f"secret:{mh.group(1)}"
+    # Keep distinct native ELF/Mach-O checks separate (e.g. no_relro vs no_stack_canary vs no_fortify).
+    if rid_low.startswith(("native_elf_", "native_macho_", "mobsf_binary_", "mobsf_dylib_")):
+        return f"bin:{rid_low}"
+    # Keep distinct MobSF manifest/browsable rules separate so unrelated rules never collapse.
+    if rid_low.startswith(("mobsf_browsable_", "mobsf_manifest_")):
+        return f"mobsf:{rid_low}"
+    return str(rec.get("maswe") or rid)
+
+
+def _compatible_locations(eloc: dict[str, Any], loc: dict[str, Any], *, strict_component: bool = False) -> bool:
+    if strict_component:
+        if (eloc.get("component") or "") != (loc.get("component") or ""):
+            return False
+    else:
+        if not _compatible_opt(eloc.get("component"), loc.get("component")):
+            return False
+    return (
+        _compatible_opt(eloc.get("symbol"), loc.get("symbol"))
+        and _compatible_opt(eloc.get("artifact"), loc.get("artifact"))
+    )
+
+
 def deduplicate_findings(findings: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    """Merge duplicate findings across tools while preserving distinct locations."""
+    """Merge duplicate findings across tools while preserving distinct locations, CVEs, secrets, and rules."""
     if not findings:
         return []
 
@@ -2032,28 +2323,24 @@ def deduplicate_findings(findings: list[dict[str, Any]]) -> list[dict[str, Any]]
         rec = copy.deepcopy(item)
         loc = rec.get("location") or {}
         group = _layer_group(str(rec.get("layer") or "source"))
-        norm_file = _norm_path(loc.get("file"))
-        topic = str(rec.get("maswe") or rec.get("rule_id") or "")
+        abi, base_file = _extract_abi_and_basename(loc.get("file"))
+        if abi and group == "binary":
+            rec_abis = list(rec.get("affected_abis") or [])
+            if abi not in rec_abis:
+                rec_abis.append(abi)
+            rec["affected_abis"] = sorted(set(rec_abis))
+        norm_file = base_file if (abi and group == "binary") else _norm_path(loc.get("file"))
+        topic = _dedup_topic_for_finding(rec)
         masvs = str(rec.get("masvs") or "")
         start_line = loc.get("start_line")
-
-        # Unlined MobSF binary/dylib checks on the same artifact represent distinct
-        # protections (encrypted, rpath, malloc, insecure APIs); key them by rule_id
-        # unless they share a well-known cross-tool canonical check.
-        if start_line is None and str(rec.get("rule_id") or "").startswith(("mobsf_binary_", "mobsf_dylib_")):
-            topic = str(rec.get("rule_id") or topic)
+        strict_comp = topic.startswith(("mobsf:", "bin:"))
 
         if start_line is not None:
             key = (group, norm_file, int(start_line), masvs, topic)
             bucket = lined_clusters.setdefault(key, [])
             merged = False
             for idx, existing in enumerate(bucket):
-                eloc = existing["location"]
-                if (
-                    _compatible_opt(eloc.get("symbol"), loc.get("symbol"))
-                    and _compatible_opt(eloc.get("component"), loc.get("component"))
-                    and _compatible_opt(eloc.get("artifact"), loc.get("artifact"))
-                ):
+                if _compatible_locations(existing["location"], loc, strict_component=strict_comp):
                     bucket[idx] = _merge_two_findings(existing, rec)
                     merged = True
                     break
@@ -2064,34 +2351,24 @@ def deduplicate_findings(findings: list[dict[str, Any]]) -> list[dict[str, Any]]
             bucket_u = unlined_clusters.setdefault(key_u, [])
             merged = False
             for idx, existing in enumerate(bucket_u):
-                eloc = existing["location"]
-                if (
-                    _compatible_opt(eloc.get("symbol"), loc.get("symbol"))
-                    and _compatible_opt(eloc.get("component"), loc.get("component"))
-                    and _compatible_opt(eloc.get("artifact"), loc.get("artifact"))
-                ):
+                if _compatible_locations(existing["location"], loc, strict_component=strict_comp):
                     bucket_u[idx] = _merge_two_findings(existing, rec)
                     merged = True
                     break
             if not merged:
                 bucket_u.append(rec)
 
-    # Fold unlined findings into a unique matching lined finding on the same file and MASWE.
+    # Fold unlined findings into a unique matching lined finding on the same file and topic.
     leftover_unlined: list[dict[str, Any]] = []
     for (group, norm_file, masvs, topic), items_u in unlined_clusters.items():
         for rec in items_u:
             loc = rec["location"]
             candidates: list[tuple[tuple[str, str, int, str, str], int]] = []
-            if topic and rec.get("maswe"):
+            if topic and rec.get("maswe") and not topic.startswith(("cve:", "bin:", "mobsf:")):
                 for lkey, lbucket in lined_clusters.items():
                     if lkey[0] == group and lkey[1] == norm_file and lkey[3] == masvs and lkey[4] == topic:
                         for idx, existing in enumerate(lbucket):
-                            eloc = existing["location"]
-                            if (
-                                _compatible_opt(eloc.get("symbol"), loc.get("symbol"))
-                                and _compatible_opt(eloc.get("component"), loc.get("component"))
-                                and _compatible_opt(eloc.get("artifact"), loc.get("artifact"))
-                            ):
+                            if _compatible_locations(existing["location"], loc):
                                 candidates.append((lkey, idx))
             if len(candidates) == 1:
                 ckey, cidx = candidates[0]
@@ -2107,6 +2384,7 @@ def deduplicate_findings(findings: list[dict[str, Any]]) -> list[dict[str, Any]]
 
     used_ids: set[str] = set()
     for rec in combined:
+        rec["fingerprint"] = _compute_fingerprint(rec)
         fid = rec.get("id") or _compute_finding_id(rec)
         if not re.match(r"^BLT-[A-Za-z0-9_-]{4,32}$", fid) or fid in used_ids:
             base_fid = _compute_finding_id(rec)
@@ -2315,6 +2593,8 @@ def _validate_node(
     if isinstance(value, (int, float)) and not isinstance(value, bool):
         if "minimum" in schema and value < schema["minimum"]:
             errors.append(f"{path}: value {value} < minimum {schema['minimum']}")
+        if "maximum" in schema and value > schema["maximum"]:
+            errors.append(f"{path}: value {value} > maximum {schema['maximum']}")
 
     if isinstance(value, list):
         if "minItems" in schema and len(value) < schema["minItems"]:
@@ -2354,14 +2634,27 @@ def validate_document(document: dict[str, Any], schema_path: Path) -> list[str]:
     return errors
 
 
+def _severity_to_sec_score(sev: str, finding: dict[str, Any]) -> str:
+    cve_obj = finding.get("cve") if isinstance(finding.get("cve"), dict) else {}
+    if isinstance(cve_obj.get("cvss_score"), (int, float)):
+        return f"{float(cve_obj['cvss_score']):.1f}"
+    cvss_obj = finding.get("cvss") if isinstance(finding.get("cvss"), dict) else {}
+    if isinstance(cvss_obj.get("score"), (int, float)):
+        return f"{float(cvss_obj['score']):.1f}"
+    return {"critical": "9.5", "high": "7.5", "medium": "5.3", "low": "3.1", "info": "0.0"}.get(sev, "5.0")
+
+
 def to_sarif(document: dict[str, Any]) -> dict[str, Any]:
-    """Convert a redacted Bullet findings document to SARIF 2.1.0 with suppressions."""
+    """Convert a redacted Bullet findings document to GitHub Code Scanning SARIF 2.1.0."""
     doc = _redact_document(document)
     rules_map: dict[str, dict[str, Any]] = {}
     results: list[dict[str, Any]] = []
 
     for finding in doc.get("findings") or []:
         rule_id = finding["rule_id"]
+        sev = finding["severity"]
+        conf = finding["confidence"]
+        precision = "very-high" if conf == "high" else ("medium" if conf == "medium" else "low")
         if rule_id not in rules_map:
             rules_map[rule_id] = {
                 "id": rule_id,
@@ -2374,11 +2667,12 @@ def to_sarif(document: dict[str, Any]) -> dict[str, Any]:
                     "mastg": finding["mastg"],
                     "cwe": finding["cwe"],
                     "fixability": finding["fixability"],
-                    "tags": [finding["masvs"], finding["platform"], finding["layer"]],
+                    "security-severity": _severity_to_sec_score(sev, finding),
+                    "precision": precision,
+                    "tags": ["security", finding["masvs"], finding["platform"], finding["layer"]],
                 },
             }
 
-        sev = finding["severity"]
         level = "error" if sev in ("critical", "high") else ("warning" if sev == "medium" else "note")
         evidence = finding.get("evidence") or ""
         msg_text = (
@@ -2387,15 +2681,19 @@ def to_sarif(document: dict[str, Any]) -> dict[str, Any]:
             else f"{finding['title']} ({finding['id']})"
         )
 
+        fp = str(finding.get("fingerprint") or _compute_fingerprint(finding))
         result_obj: dict[str, Any] = {
             "ruleId": rule_id,
             "level": level,
             "message": {"text": redact_secrets(msg_text)},
-            "partialFingerprints": {"bulletId": finding["id"]},
+            "partialFingerprints": {
+                "bulletId": finding["id"],
+                "primaryLocationLineHash": fp,
+            },
             "properties": {
                 "bulletId": finding["id"],
                 "severity": sev,
-                "confidence": finding["confidence"],
+                "confidence": conf,
                 "platform": finding["platform"],
                 "layer": finding["layer"],
                 "masvs": finding["masvs"],
@@ -2414,7 +2712,13 @@ def to_sarif(document: dict[str, Any]) -> dict[str, Any]:
         location_entry: dict[str, Any] = {}
         uri = loc.get("file") or loc.get("artifact")
         if uri:
-            phys: dict[str, Any] = {"artifactLocation": {"uri": redact_secrets(str(uri))}}
+            norm_uri = _norm_path(redact_secrets(str(uri))).lstrip("/")
+            phys: dict[str, Any] = {
+                "artifactLocation": {
+                    "uri": norm_uri,
+                    "uriBaseId": "%SRCROOT%",
+                }
+            }
             if loc.get("start_line") or evidence:
                 region: dict[str, Any] = {}
                 if loc.get("start_line"):
@@ -2440,9 +2744,17 @@ def to_sarif(document: dict[str, Any]) -> dict[str, Any]:
             rationale = finding["triage"]["rationale"] or "Dismissed as false positive during triage."
             result_obj["suppressions"] = [
                 {
-                    "kind": "inSource",
+                    "kind": "external",
                     "status": "accepted",
                     "justification": redact_secrets(rationale),
+                }
+            ]
+        elif (finding.get("waiver") or {}).get("active") is True:
+            result_obj["suppressions"] = [
+                {
+                    "kind": "external",
+                    "status": "accepted",
+                    "justification": redact_secrets(str(finding["waiver"].get("reason") or "Waived via .bulletignore.")),
                 }
             ]
         results.append(result_obj)
@@ -2645,13 +2957,17 @@ def to_markdown_report(document: dict[str, Any]) -> str:
 
 
 def _infer_input_mode(findings: Sequence[dict[str, Any]], tool_metas: Sequence[dict[str, Any]]) -> str:
-    has_binary = any(m["format"] == "binary_inspect" for m in tool_metas) or any(
+    binary_formats = {"binary_inspect", "mobsf", "cve_scanner", "deep_engines"}
+    source_formats = {"semgrep", "mobsfscan", "gitleaks", "trivy", "osv", "sarif"}
+    has_binary = any(m["format"] in binary_formats for m in tool_metas) or any(
         f["layer"] == "binary" for f in findings
     )
-    has_source = any(
-        m["format"] in ("semgrep", "mobsfscan", "gitleaks", "trivy", "osv", "sarif")
-        for m in tool_metas
-    ) or any(f["layer"] in ("source", "dependency") for f in findings)
+    has_explicit_source_tool = any(m["format"] in source_formats for m in tool_metas)
+    has_source_findings = any(
+        f["layer"] == "source" and not set(f.get("source_tools") or []).issubset({"mobsf", "binary_inspect", "deep_engines", "jadx-semgrep", "quark", "mariana-trench", "oxo"})
+        for f in findings
+    )
+    has_source = has_explicit_source_tool or has_source_findings
     if has_binary and has_source:
         return "hybrid"
     if has_binary:
@@ -2738,6 +3054,16 @@ def build_draft(
     chain_findings = correlate_attack_chains(deduped)
     if chain_findings:
         deduped = deduplicate_findings(deduped + chain_findings)
+    artifacts: list[dict[str, Any]] = []
+    seen_arts: set[str] = set()
+    for meta in tool_metas:
+        for art in meta.get("artifacts") or []:
+            if isinstance(art, dict) and art.get("name"):
+                akey = str(art.get("sha256") or art.get("path") or art["name"])
+                if akey not in seen_arts:
+                    seen_arts.add(akey)
+                    artifacts.append(art)
+
     for item in deduped:
         if item["platform"] in VALID_PLATFORM_SET:
             platforms_set.add(item["platform"])
@@ -2754,18 +3080,28 @@ def build_draft(
         if quick_gap not in merged_coverage["gaps"]:
             merged_coverage["gaps"].append(quick_gap)
 
-    doc = _redact_document(
-        {
-            "schema_version": SCHEMA_VERSION,
-            "generated_at": _now_utc_iso(),
-            "target": str(target),
-            "platforms_detected": ordered_platforms,
-            "input_mode": _infer_input_mode(deduped, tool_metas),
-            "coverage": merged_coverage,
-            "summary": _compute_summary(deduped),
-            "findings": deduped,
-        }
-    )
+    inferred_mode = _infer_input_mode(deduped, tool_metas)
+    if inferred_mode == "binary":
+        for item in deduped:
+            if item.get("fixability") in ("tier-1-auto", "tier-2-guided"):
+                item["fixability"] = "binary-only-advisory"
+
+    doc_payload: dict[str, Any] = {
+        "schema_version": SCHEMA_VERSION,
+        "generated_at": _now_utc_iso(),
+        "target": str(target),
+        "platforms_detected": ordered_platforms,
+        "input_mode": inferred_mode,
+        "coverage": merged_coverage,
+        "summary": _compute_summary(deduped),
+        "findings": deduped,
+    }
+    if artifacts:
+        doc_payload["artifacts"] = artifacts
+    attack_chains = _build_attack_chains_summary(deduped)
+    if attack_chains:
+        doc_payload["attack_chains"] = attack_chains
+    doc = _redact_document(doc_payload)
 
     errors = validate_document(doc, schema_path)
     if errors:
@@ -2809,14 +3145,100 @@ def _cleanup_raw_artifacts(targets: Sequence[Path]) -> list[str]:
     return removed
 
 
+def _apply_waivers(doc: dict[str, Any], ignore_path: Optional[Path]) -> int:
+    if ignore_path is None or not ignore_path.is_file():
+        return 0
+    try:
+        raw = json.loads(ignore_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as exc:
+        doc.setdefault("coverage", {}).setdefault("gaps", []).append(
+            f"Failed to parse waiver file {ignore_path.name}: {exc}"
+        )
+        return 0
+    waivers = raw if isinstance(raw, list) else raw.get("waivers", [])
+    if not isinstance(waivers, list):
+        return 0
+    today = datetime.now(timezone.utc).date().isoformat()
+    applied = 0
+    for item in doc.get("findings") or []:
+        fid = str(item.get("id") or "")
+        rid = str(item.get("rule_id") or "")
+        fp = str(item.get("fingerprint") or "")
+        for w in waivers:
+            if not isinstance(w, dict):
+                continue
+            matched = (
+                (w.get("id") and str(w["id"]) == fid)
+                or (w.get("rule_id") and str(w["rule_id"]) == rid)
+                or (w.get("fingerprint") and str(w["fingerprint"]) == fp)
+            )
+            if not matched:
+                continue
+            expires = str(w.get("expires_on") or "").strip()
+            is_expired = bool(expires and expires < today)
+            item["waiver"] = {
+                "reason": _clean_text(w.get("reason") or "Accepted risk", limit=400),
+                "approved_by": _clean_text(w.get("approved_by") or "unspecified", limit=120),
+                "expires_on": expires or "9999-12-31",
+                "active": not is_expired,
+            }
+            if is_expired:
+                gap_msg = f"Waiver expired ({expires}) for {fid} ({rid}); finding remains active."
+                gaps = doc.setdefault("coverage", {}).setdefault("gaps", [])
+                if gap_msg not in gaps:
+                    gaps.append(gap_msg)
+            else:
+                item["resolution"]["status"] = "wont_fix"
+                applied += 1
+            break
+    doc["waivers_applied"] = applied
+    return applied
+
+
+def _apply_baseline_diff(doc: dict[str, Any], baseline_path: Optional[Path]) -> None:
+    if baseline_path is None or not baseline_path.is_file():
+        return
+    try:
+        base_doc = json.loads(baseline_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return
+    base_fps = {
+        str(f.get("fingerprint") or _compute_fingerprint(f))
+        for f in (base_doc.get("findings") or [])
+        if isinstance(f, dict)
+    }
+    base_ids = {str(f.get("id") or "") for f in (base_doc.get("findings") or []) if isinstance(f, dict)}
+    for item in doc.get("findings") or []:
+        fp = str(item.get("fingerprint") or _compute_fingerprint(item))
+        item["baseline_status"] = "existing" if (fp in base_fps or str(item.get("id") or "") in base_ids) else "new"
+
+
+def _check_fail_on(doc: dict[str, Any], threshold: Optional[str]) -> bool:
+    if not threshold:
+        return False
+    t_rank = SEVERITY_RANK.get(threshold.lower(), 99)
+    for item in doc.get("findings") or []:
+        if (item.get("triage") or {}).get("status") != "confirmed":
+            continue
+        if (item.get("resolution") or {}).get("status") in ("verified_fixed", "wont_fix"):
+            continue
+        if (item.get("waiver") or {}).get("active") is True:
+            continue
+        if SEVERITY_RANK.get(str(item.get("severity") or "info"), 99) <= t_rank:
+            return True
+    return False
+
+
 def finalize_audit(
     draft_path: Path,
     out_dir: Path,
     triage_path: Optional[Path] = None,
     keep_raw: bool = False,
     schema_path: Path = DEFAULT_SCHEMA_PATH,
+    ignore_path: Optional[Path] = None,
+    baseline_path: Optional[Path] = None,
 ) -> dict[str, Any]:
-    """Run Pass 2: overlay triage, redact, validate, write JSON/SARIF/MD, and clean raw files."""
+    """Run Pass 2: overlay triage, correlate attack chains post-triage, apply waivers/baseline, validate, write JSON/SARIF/MD, and clean raw files."""
     draft = json.loads(Path(draft_path).read_text(encoding="utf-8"))
     triage_overlay: dict[str, Any] = {}
     if triage_path is not None:
@@ -2824,6 +3246,35 @@ def finalize_audit(
 
     final_doc = apply_triage_overlay(draft, triage_overlay)
     final_doc["generated_at"] = _now_utc_iso()
+    final_doc["schema_version"] = SCHEMA_VERSION
+
+    # Post-triage attack-chain correlation: strip stale Pass 1 chains and rebuild
+    # strictly from non-false_positive findings so zombie chains never persist.
+    base_findings = [
+        f
+        for f in (final_doc.get("findings") or [])
+        if not str(f.get("rule_id") or "").startswith("attack_chain_")
+    ]
+    rebuilt_chains = correlate_attack_chains(base_findings)
+    if rebuilt_chains:
+        final_doc["findings"] = deduplicate_findings(base_findings + rebuilt_chains)
+    else:
+        final_doc["findings"] = base_findings
+
+    chains_summary = _build_attack_chains_summary(final_doc.get("findings") or [])
+    if chains_summary:
+        final_doc["attack_chains"] = chains_summary
+    elif "attack_chains" in final_doc:
+        final_doc.pop("attack_chains", None)
+
+    auto_ignore = ignore_path
+    if auto_ignore is None:
+        tgt = Path(str(final_doc.get("target") or ""))
+        if tgt.is_dir() and (tgt / ".bulletignore").is_file():
+            auto_ignore = tgt / ".bulletignore"
+    waivers_applied = _apply_waivers(final_doc, auto_ignore)
+    _apply_baseline_diff(final_doc, baseline_path)
+    final_doc["summary"] = _compute_summary(final_doc.get("findings") or [])
 
     errors = validate_document(final_doc, schema_path)
     if errors:
@@ -2852,7 +3303,9 @@ def finalize_audit(
         "cleaned_paths": cleaned_paths,
         "kept_raw": keep_raw,
         "total_findings": len(final_doc["findings"]),
+        "waivers_applied": waivers_applied,
         "summary": final_doc["summary"],
+        "_doc": final_doc,
     }
 
 
@@ -2905,6 +3358,22 @@ def _parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
         default=str(DEFAULT_SCHEMA_PATH),
         help="Path to bullet-findings.schema.json.",
     )
+    parser.add_argument(
+        "--ignore-file",
+        default=None,
+        help="Optional .bulletignore JSON waiver file (finalize phase).",
+    )
+    parser.add_argument(
+        "--baseline",
+        default=None,
+        help="Optional previous bullet-findings.json for new/existing tagging (finalize phase).",
+    )
+    parser.add_argument(
+        "--fail-on",
+        choices=SEVERITY_ORDER,
+        default=None,
+        help="Exit with code 2 if any open confirmed non-waived finding meets or exceeds this severity.",
+    )
     return parser.parse_args(argv)
 
 
@@ -2954,8 +3423,13 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             triage_path=Path(args.triage) if args.triage else None,
             keep_raw=bool(args.keep_raw),
             schema_path=schema_path,
+            ignore_path=Path(args.ignore_file) if args.ignore_file else None,
+            baseline_path=Path(args.baseline) if args.baseline else None,
         )
+        final_doc = result.pop("_doc", {})
         print(json.dumps({"phase": "finalize", **result}, indent=2))
+        if _check_fail_on(final_doc, args.fail_on):
+            return 2
         return 0
     except Exception as exc:  # pragma: no cover - surfaced clearly on CLI
         print(f"Error: {redact_secrets(str(exc))}", file=sys.stderr)

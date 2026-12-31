@@ -30,7 +30,13 @@ import urllib.parse
 import urllib.request
 import xml.etree.ElementTree as ET
 
-SCHEMA_VERSION = "1.0.0"
+_SCRIPT_DIR = Path(__file__).resolve().parent
+if str(_SCRIPT_DIR) not in sys.path:
+    sys.path.insert(0, str(_SCRIPT_DIR))
+
+import _bullet_security as _bsec  # noqa: E402
+
+SCHEMA_VERSION = "1.1.0"
 SEVERITY_ORDER = ("critical", "high", "medium", "low", "info")
 VALID_FIXABILITY = (
     "tier-1-auto",
@@ -98,6 +104,12 @@ RULE_ALIASES: dict[str, str] = {
     "keychain_accessible_always": "bullet-ios-keychain-accessible-always",
     "ksecattraccessiblealways": "bullet-ios-keychain-accessible-always",
     "ios_uiwebview": "bullet-ios-deprecated-uiwebview",
+    "android_manifest_debuggable": "bullet-android-manifest-debuggable",
+    "android_manifest_allow_backup": "bullet-android-manifest-allow-backup",
+    "android_manifest_cleartext_traffic": "bullet-android-manifest-cleartext-traffic",
+    "android_manifest_task_reparenting": "bullet-android-manifest-task-reparenting",
+    "ios_missing_privacy_manifest": "ios_privacy_manifest_empty",
+    "ios_ui_file_sharing_enabled": "bullet-ios-plist-ui-file-sharing",
     "android_manifest_strandhogg_task_hijacking": "android_manifest_strandhogg_task_hijacking",
     "android_manifest_unverified_deeplink": "android_manifest_unverified_deeplink",
     "android_fileprovider_broad_path": "bullet-android-fileprovider-broad-path",
@@ -133,10 +145,7 @@ def _now_utc_iso() -> str:
 
 
 def _redact_secrets(text: str) -> str:
-    redacted = text
-    for label, pattern in SECRET_PATTERNS:
-        redacted = pattern.sub(f"[REDACTED:{label}]", redacted)
-    return redacted
+    return _bsec.redact_secrets(text)
 
 
 def _truncate(text: str, limit: int = MAX_EVIDENCE_CHARS) -> str:
@@ -414,6 +423,17 @@ def restore_snapshot(project_dir: Path, snapshot_dir: Path) -> list[str]:
     if not isinstance(entries, list):
         raise ValueError("Snapshot manifest 'entries' must be a list.")
 
+    recorded_project = manifest.get("project_dir")
+    if recorded_project:
+        try:
+            if Path(str(recorded_project)).resolve() != project_path.resolve():
+                raise ValueError(
+                    f"Snapshot project_dir mismatch: manifest belongs to '{recorded_project}', "
+                    f"refusing to restore into '{project_path.resolve()}'."
+                )
+        except OSError as exc:
+            raise ValueError(f"Unable to verify snapshot project_dir: {exc}") from exc
+
     blobs_dir = snap_path / "blobs"
     planned: list[tuple[Path, str, bool, Optional[bytes], Optional[int]]] = []
     for entry in entries:
@@ -444,6 +464,8 @@ def restore_snapshot(project_dir: Path, snapshot_dir: Path) -> list[str]:
     restored: list[str] = []
     for target, rel_posix, existed, payload, mode_int in planned:
         if existed and payload is not None:
+            if target.is_dir():
+                shutil.rmtree(target)
             _atomic_write_bytes(target, payload)
             if mode_int is not None:
                 try:
@@ -451,7 +473,9 @@ def restore_snapshot(project_dir: Path, snapshot_dir: Path) -> list[str]:
                 except OSError:
                     pass
         else:
-            if target.exists():
+            if target.is_dir():
+                shutil.rmtree(target)
+            elif target.exists():
                 target.unlink()
         restored.append(rel_posix)
     return restored
@@ -760,16 +784,51 @@ def _split_and_segments(tokens: Sequence[str]) -> list[list[str]]:
     return segments
 
 
+_DANGEROUS_SHELL_RE = re.compile(r"[;|`<>]|\$\(")
+_UNSAFE_BUILD_BINS = frozenset({"sh", "bash", "zsh", "dash", "fish", "cmd", "powershell", "curl", "wget", "rm", "eval"})
+
+
+def _validate_build_command_safety(command: str, allow_unsafe: bool = False) -> Optional[str]:
+    if allow_unsafe:
+        return None
+    try:
+        tokens = shlex.split(command)
+    except ValueError as exc:
+        return f"Invalid custom build command syntax: {exc}"
+    if not tokens:
+        return "Empty custom build command."
+    for seg in _split_and_segments(tokens):
+        exe = Path(seg[0]).name.lower()
+        if exe in _UNSAFE_BUILD_BINS:
+            return (
+                f"Refusing --build-cmd invoking '{exe}'. "
+                "Pass --allow-unsafe-build-cmd only if explicitly intended."
+            )
+        is_python_c = exe.startswith("python") and "-c" in seg[1:]
+        for tok in seg:
+            if is_python_c and tok == seg[seg.index("-c") + 1]:
+                continue
+            if _DANGEROUS_SHELL_RE.search(tok):
+                return (
+                    "Refusing --build-cmd containing shell metacharacters. "
+                    "Pass --allow-unsafe-build-cmd only if explicitly intended."
+                )
+    return None
+
+
 def _run_build_command(project_dir: Path, command: str) -> dict[str, Any]:
     tokens = shlex.split(command)
     segments = _split_and_segments(tokens)
     outputs: list[str] = []
+    build_env = dict(os.environ)
+    build_env["CI"] = "true"
     for seg in segments:
         try:
             proc = subprocess.run(
                 seg,
                 cwd=str(project_dir),
                 shell=False,
+                env=build_env,
                 capture_output=True,
                 text=True,
                 timeout=BUILD_TIMEOUT_SEC,
@@ -792,18 +851,23 @@ def _run_build_command(project_dir: Path, command: str) -> dict[str, Any]:
         if combined:
             outputs.append(combined)
         if proc.returncode != 0:
+            full_out = "\n".join(outputs) or f"Command exited with status {proc.returncode}."
+            # Preserve the tail of build logs where compiler/test errors appear.
+            if len(full_out) > 4000:
+                full_out = "...\n" + full_out[-3996:]
             return {
                 "passed": False,
                 "returncode": proc.returncode,
-                "output": _truncate(
-                    "\n".join(outputs) or f"Command exited with status {proc.returncode}."
-                ),
+                "output": _truncate(full_out, limit=4000),
             }
 
+    full_ok = "\n".join(outputs)
+    if len(full_ok) > 4000:
+        full_ok = "...\n" + full_ok[-3996:]
     return {
         "passed": True,
         "returncode": 0,
-        "output": _truncate("\n".join(outputs)),
+        "output": _truncate(full_ok, limit=4000),
     }
 
 
@@ -962,37 +1026,55 @@ def _parse_plist_safe(path: Path) -> Optional[dict[str, Any]]:
 def _check_android_manifest_attr(files: Sequence[Path], attr_name: str, label: str) -> list[str]:
     issues: list[str] = []
     attr_regex = re.compile(rf"android:{re.escape(attr_name)}\s*=\s*\"true\"", re.IGNORECASE)
+    checked_any = False
     for path in files:
         if path.name != "AndroidManifest.xml" or not path.is_file():
             continue
         text = _read_text_safe(path)
         if text is None:
             continue
+        checked_any = True
         flagged = False
         try:
-            root = ET.fromstring(text)
+            root = _bsec.safe_parse_xml(text)
             for app in root.findall(".//application"):
-                if str(app.attrib.get(f"{ANDROID_NS}{attr_name}", "")).lower() == "true":
+                val = app.attrib.get(f"{ANDROID_NS}{attr_name}")
+                if attr_name == "allowBackup" and val is None:
+                    # Android defaults allowBackup to true when omitted.
                     flagged = True
                     break
-        except ET.ParseError:
+                if str(val or "").lower() == "true":
+                    flagged = True
+                    break
+        except ValueError:
             flagged = bool(attr_regex.search(text))
+            if attr_name == "allowBackup" and "android:allowBackup" not in text:
+                flagged = True
         if flagged:
-            issues.append(f"{path.name} still sets {label}=\"true\".")
+            msg = (
+                f"{path.name} omits {label} (defaults to \"true\"); set {label}=\"false\" explicitly."
+                if attr_name == "allowBackup" and "android:allowBackup" not in text
+                else f"{path.name} still sets {label}=\"true\"."
+            )
+            issues.append(msg)
+    if not checked_any:
+        issues.append(f"No AndroidManifest.xml file was provided to verify {label}.")
     return issues
 
 
-def _check_android_nsc(files: Sequence[Path]) -> list[str]:
+def _check_android_nsc(files: Sequence[Path], *, check_pin_expiration: bool = False) -> list[str]:
     issues: list[str] = []
+    checked_any = False
     for path in files:
         if path.suffix.lower() != ".xml" or not path.is_file():
             continue
         text = _read_text_safe(path)
         if text is None or "<network-security-config" not in text:
             continue
+        checked_any = True
         try:
-            root = ET.fromstring(text)
-        except ET.ParseError as exc:
+            root = _bsec.safe_parse_xml(text)
+        except ValueError as exc:
             issues.append(f"{path.name} is invalid XML: {exc}")
             continue
         for base in root.findall(".//base-config"):
@@ -1007,6 +1089,12 @@ def _check_android_nsc(files: Sequence[Path]) -> list[str]:
             for cert in dom_cfg.findall(".//trust-anchors/certificates"):
                 if str(cert.attrib.get("src", "")).lower() == "user":
                     issues.append(f"{path.name} trusts user certificates in domain-config.")
+        if check_pin_expiration:
+            for pin_set in root.findall(".//pin-set"):
+                if not str(pin_set.attrib.get("expiration") or "").strip():
+                    issues.append(f"{path.name} defines <pin-set> without an expiration attribute.")
+    if not checked_any:
+        issues.append("No network_security_config XML file was provided to verify.")
     return issues
 
 
@@ -1121,7 +1209,7 @@ def _check_pending_intent(files: Sequence[Path]) -> list[str]:
 def _check_webview_file_access(files: Sequence[Path]) -> list[str]:
     pattern = re.compile(
         r"(?:\.setAllow(?:FileAccess|FileAccessFromFileURLs|UniversalAccessFromFileURLs)\s*\(\s*true\s*\)"
-        r"|\.allow(?:FileAccess|FileAccessFromFileURLs|UniversalAccessFromFileURLs)\s*=\s*true)"
+        r"|\ballow(?:FileAccess|FileAccessFromFileURLs|UniversalAccessFromFileURLs)\s*=\s*true)"
     )
     return _regex_check_source(
         files,
@@ -1160,18 +1248,23 @@ def _check_biometric_no_crypto(files: Sequence[Path]) -> list[str]:
 
 def _check_permissive_trust_manager(files: Sequence[Path]) -> list[str]:
     pattern = re.compile(
-        r"(?:void|fun)\s+checkServerTrusted\s*\([^)]*\)\s*(?:throws\s+[^{]+)?\{\s*\}"
+        r"(?:void|fun)\s+checkServerTrusted\s*\([^)]*\)\s*(?::\s*Unit\s*)?(?:throws\s+[^{]+)?(?:\{\s*(?:(?:Log\.[a-z]+\([^;]*\)|return)\s*;?\s*)*\}|=\s*Unit\b)"
     )
     return _regex_check_source(
         files,
         (".java", ".kt"),
         pattern,
-        "still contains an empty checkServerTrusted implementation.",
+        "still contains a no-op checkServerTrusted implementation.",
     )
 
 
 def _check_allow_all_hostname(files: Sequence[Path]) -> list[str]:
-    pattern = re.compile(r"\b(?:ALLOW_ALL_HOSTNAME_VERIFIER|AllowAllHostnameVerifier)\b")
+    pattern = re.compile(
+        r"(?:\b(?:ALLOW_ALL_HOSTNAME_VERIFIER|AllowAllHostnameVerifier)\b"
+        r"|\bhostnameVerifier\s*\{[^}]*->\s*true\s*\}"
+        r"|\bHostnameVerifier\s*\{[^}]*->\s*true\s*\}"
+        r"|override\s+fun\s+verify\s*\([^)]*\)\s*(?::\s*Boolean\s*)?=\s*true)"
+    )
     return _regex_check_source(
         files,
         (".java", ".kt"),
@@ -1211,9 +1304,11 @@ def _check_ios_ats_key(files: Sequence[Path], key_name: str) -> list[str]:
 
 def _check_ios_privacy_info(files: Sequence[Path]) -> list[str]:
     issues: list[str] = []
+    checked_any = False
     for path in files:
         if path.name != "PrivacyInfo.xcprivacy" or not path.is_file():
             continue
+        checked_any = True
         data = _parse_plist_safe(path)
         if data is None:
             issues.append(f"{path.name} is not a valid plist dictionary.")
@@ -1225,8 +1320,13 @@ def _check_ios_privacy_info(files: Sequence[Path]) -> list[str]:
             "NSPrivacyCollectedDataTypes",
             "NSPrivacyTrackingDomains",
         )
-        if not any(key in data for key in required_any):
+        present_lists = [data.get(k) for k in required_any if isinstance(data.get(k), list)]
+        if not present_lists:
             issues.append(f"{path.name} is missing privacy declaration keys.")
+        elif all(len(lst) == 0 for lst in present_lists) and data.get("NSPrivacyTracking") is False:
+            issues.append(f"{path.name} appears to be an empty stub with no API, data, or tracking declarations.")
+    if not checked_any:
+        issues.append("No PrivacyInfo.xcprivacy file was provided to verify.")
     return issues
 
 
@@ -1242,17 +1342,23 @@ def _check_ios_keychain_always(files: Sequence[Path]) -> list[str]:
 
 def _check_ios_userdefaults_sensitive(files: Sequence[Path]) -> list[str]:
     issues: list[str] = []
-    pattern = re.compile(r"\.set\s*\([^,\n]+,\s*forKey:\s*\"([^\"]+)\"")
+    pattern = re.compile(r"\.set\s*\([^,]+,\s*forKey:\s*\"([^\"]+)\"", re.DOTALL)
+    app_storage_re = re.compile(r"@AppStorage\s*\(\s*\"([^\"]+)\"\s*\)")
     for path in files:
         if path.suffix.lower() not in (".swift", ".m", ".mm") or not path.is_file():
             continue
         text = _read_text_safe(path)
-        if text is None or "UserDefaults" not in text:
+        if text is None:
             continue
         cleaned = _strip_code_comments(text)
-        for match in pattern.finditer(cleaned):
+        if "UserDefaults" in cleaned:
+            for match in pattern.finditer(cleaned):
+                if _SENSITIVE_KEY_RE.search(match.group(1)):
+                    issues.append(f"{path.name} still writes a sensitive key to UserDefaults.")
+                    break
+        for match in app_storage_re.finditer(cleaned):
             if _SENSITIVE_KEY_RE.search(match.group(1)):
-                issues.append(f"{path.name} still writes a sensitive key to UserDefaults.")
+                issues.append(f"{path.name} still stores a sensitive key in SwiftUI @AppStorage.")
                 break
     return issues
 
@@ -1269,13 +1375,14 @@ def _check_ios_uiwebview(files: Sequence[Path]) -> list[str]:
 
 def _check_ios_urlsession_trust_bypass(files: Sequence[Path]) -> list[str]:
     issues: list[str] = []
-    cred_re = re.compile(r"\.useCredential\s*,\s*URLCredential\s*\(\s*trust:")
+    cred_re = re.compile(r"URLCredential\s*\(\s*trust:")
+    ignored_eval_re = re.compile(r"\blet\s+_\s*=\s*SecTrustEvaluateWithError\s*\(")
     guard_bypass_re = re.compile(
         r"guard\s+[^{]*SecTrustEvaluateWithError\s*\([^)]*\)\s*else\s*\{[^}]*URLCredential\s*\(\s*trust:",
         re.DOTALL,
     )
     for path in files:
-        if path.suffix.lower() not in (".swift",) or not path.is_file():
+        if path.suffix.lower() not in (".swift", ".m", ".mm") or not path.is_file():
             continue
         text = _read_text_safe(path)
         if text is None:
@@ -1283,7 +1390,11 @@ def _check_ios_urlsession_trust_bypass(files: Sequence[Path]) -> list[str]:
         cleaned = _strip_code_comments(text)
         if not cred_re.search(cleaned):
             continue
-        if "SecTrustEvaluateWithError" not in cleaned or guard_bypass_re.search(cleaned):
+        if (
+            "SecTrustEvaluateWithError" not in cleaned
+            or ignored_eval_re.search(cleaned)
+            or guard_bypass_re.search(cleaned)
+        ):
             issues.append(f"{path.name} still accepts URLCredential(trust:) without valid evaluation.")
     return issues
 
@@ -1359,12 +1470,26 @@ def _check_flutter_migrate_with_backup(files: Sequence[Path]) -> list[str]:
 
 
 def _check_flutter_reset_on_error(files: Sequence[Path]) -> list[str]:
-    return _regex_check_source(
-        files,
-        (".dart",),
-        re.compile(r"resetOnError\s*:\s*true"),
-        "still sets resetOnError: true.",
-    )
+    issues: list[str] = []
+    marker = re.compile(r"\bAndroidOptions\s*\(")
+    for path in files:
+        if path.suffix.lower() != ".dart" or not path.is_file():
+            continue
+        text = _read_text_safe(path)
+        if text is None:
+            continue
+        cleaned = _strip_code_comments(text)
+        for call_args in _extract_balanced_calls(cleaned, marker):
+            if re.search(r"resetOnError\s*:\s*true", call_args):
+                issues.append(f"{path.name} still sets resetOnError: true.")
+                break
+            # flutter_secure_storage v10/v11 defaults resetOnError to true when omitted.
+            if not re.search(r"resetOnError\s*:\s*false", call_args):
+                issues.append(
+                    f"{path.name} omits resetOnError: false in AndroidOptions (defaults to true in v10/v11)."
+                )
+                break
+    return issues
 
 
 def _check_flutter_obfuscate(files: Sequence[Path]) -> list[str]:
@@ -1489,7 +1614,9 @@ def _run_semgrep_rule(
         str(yaml_path),
         "--json",
         "--quiet",
+        "--metrics=off",
         "--no-git-ignore",
+        "--",
         *targets,
     ]
     try:
@@ -1511,6 +1638,10 @@ def _run_semgrep_rule(
     except json.JSONDecodeError:
         return False, [], ["semgrep returned invalid JSON output."]
 
+    parse_errors = payload.get("errors") or []
+    if parse_errors:
+        return False, [], [f"semgrep reported {len(parse_errors)} parse/runtime error(s); refusing false pass."]
+
     issues: list[str] = []
     for item in payload.get("results") or []:
         if not isinstance(item, dict):
@@ -1531,12 +1662,26 @@ def _extract_dep_markers(finding: dict[str, Any]) -> tuple[list[str], list[tuple
     )
     cves = sorted({m.group(0).upper() for m in _CVE_RE.finditer(haystack)})
     pairs: list[tuple[str, str]] = []
-    for m in _SEMVER_RE.finditer(str(finding.get("evidence") or "")):
-        pkg, ver = m.group(1), m.group(2)
-        if pkg.lower() in ("http", "https", "tls", "ssl", "cve", "masvs", "cwe", "api", "v"):
-            continue
-        pairs.append((pkg, ver))
-    return cves, pairs
+    # Prefer structured finding.cve metadata when present (schema v1.1.0).
+    cve_obj = finding.get("cve")
+    if isinstance(cve_obj, dict):
+        if cve_obj.get("id"):
+            cid = str(cve_obj["id"]).upper()
+            if cid not in cves:
+                cves.append(cid)
+        pkg = str(cve_obj.get("package") or "").strip()
+        ver = str(cve_obj.get("installed_version") or "").strip()
+        if pkg and ver and ver.lower() != "unknown":
+            pairs.append((pkg, ver))
+    if not pairs:
+        # Strip "(CVSS ...)" and "(fixed in ...)" annotations before regex extraction.
+        ev_clean = re.sub(r"\(\s*(?:CVSS|fixed\s+in)[^)]*\)", " ", str(finding.get("evidence") or ""), flags=re.IGNORECASE)
+        for m in _SEMVER_RE.finditer(ev_clean):
+            pkg, ver = m.group(1), m.group(2)
+            if pkg.lower() in ("http", "https", "tls", "ssl", "cve", "masvs", "cwe", "api", "v", "cvss", "in", "fixed"):
+                continue
+            pairs.append((pkg, ver))
+    return sorted(set(cves)), pairs
 
 
 def _run_dependency_verifiers(
@@ -1547,6 +1692,11 @@ def _run_dependency_verifiers(
     verifiers: list[str] = []
     issues: list[str] = []
     gaps: list[str] = []
+    source_tools = {str(t).lower() for t in (finding.get("source_tools") or [])}
+    if "cve-bin-tool" in source_tools and finding.get("layer") == "binary":
+        gaps.append("Native binary cve-bin-tool finding cannot be verified via trivy fs; rebuild native library and re-run cve-bin-tool.")
+        return verifiers, issues, gaps
+
     cves, pkg_versions = _extract_dep_markers(finding)
     rule_id_upper = str(finding.get("rule_id") or "").upper()
 
@@ -1578,7 +1728,7 @@ def _run_dependency_verifiers(
     elif shutil.which("osv-scanner") is not None:
         try:
             proc = subprocess.run(
-                ["osv-scanner", "--format", "json", str(project_dir)],
+                ["osv-scanner", "scan", "source", "--format", "json", str(project_dir)],
                 capture_output=True,
                 text=True,
                 timeout=VERIFIER_TIMEOUT_SEC,
@@ -1603,7 +1753,12 @@ def _run_dependency_verifiers(
     else:
         gaps.append("trivy and osv-scanner not installed.")
 
-    dep_files = [p for p in files if p.is_file() and (p.name in _DEP_FILENAMES or p.suffix in (".gradle", ".kts", ".lock"))]
+    dep_files = [
+        p
+        for p in files
+        if p.is_file()
+        and (p.name in _DEP_FILENAMES or p.suffix in (".gradle", ".kts", ".lock", ".toml", ".resolved"))
+    ]
     checked_builtin = False
     if dep_files and pkg_versions:
         for path in dep_files:
@@ -1612,9 +1767,10 @@ def _run_dependency_verifiers(
                 continue
             for pkg, ver in pkg_versions:
                 checked_builtin = True
+                # Support both single-line specs and multi-line lockfile entries (pubspec.lock, package-lock.json, Package.resolved).
                 pattern = re.compile(
                     rf"(?<![A-Za-z0-9_.-]){re.escape(pkg)}(?![A-Za-z0-9_.-])"
-                    rf"[^\n]{{0,40}}"
+                    rf"[\s\S]{{0,180}}?"
                     rf"(?<![0-9A-Za-z.-]){re.escape(ver)}(?![0-9A-Za-z.-])"
                 )
                 if pattern.search(text):
@@ -1804,7 +1960,8 @@ def run_security_verifier(
     if "network_security_config" in rule_lower or "network-security-config" in rule_lower or "nsc" in rule_lower:
         verifiers_run.append("builtin:android-nsc")
         targeted_verifier_ran = True
-        findings_remaining.extend(_check_android_nsc(target_paths))
+        need_pin_exp = "pin" in rule_lower and "expir" in rule_lower
+        findings_remaining.extend(_check_android_nsc(target_paths, check_pin_expiration=need_pin_exp))
     if "data_extraction_rules" in rule_lower or "data-extraction-rules" in rule_lower or "backup_rules" in rule_lower:
         verifiers_run.append("builtin:android-data-extraction-rules")
         targeted_verifier_ran = True
@@ -1856,11 +2013,13 @@ def run_security_verifier(
         verifiers_run.append("builtin:android-webview-ssl-proceed")
         targeted_verifier_ran = True
         for path in target_paths:
-            txt = _strip_code_comments(_read_text_safe(path))
+            raw_txt = _read_text_safe(path)
+            if not raw_txt:
+                continue
+            txt = _strip_code_comments(raw_txt)
             if (
-                txt
-                and ("SslErrorHandler" in txt or "onReceivedSslError" in txt)
-                and re.search(r"\bhandler\.proceed\s*\(\s*\)|\b[A-Za-z_][A-Za-z0-9_]*\.proceed\s*\(\s*\)", txt)
+                ("SslErrorHandler" in txt or "onReceivedSslError" in txt)
+                and re.search(r"\bhandler\??\.proceed\s*\(\s*\)|\b[A-Za-z_][A-Za-z0-9_]*\??\.proceed\s*\(\s*\)", txt)
             ):
                 findings_remaining.append(f"{path.name}: handler.proceed() still present.")
     if "obfuscate" in rule_lower:
@@ -2236,6 +2395,7 @@ def verify_and_update(
     build_cmd: Optional[str] = None,
     report_md_path: Optional[Path] = None,
     sarif_path: Optional[Path] = None,
+    allow_unsafe_build_cmd: bool = False,
 ) -> dict[str, Any]:
     """Run build and security verification gates, auto-revert on failure, and sync artifacts."""
     findings_file = Path(findings_path)
@@ -2258,6 +2418,18 @@ def verify_and_update(
             f"Refusing to verify finding '{finding_id}': triage.status is '{triage_status}' "
             "(must be 'confirmed')."
         )
+
+    fixability = str(target_finding.get("fixability") or "")
+    if fixability in ("tier-3-human", "binary-only-advisory"):
+        raise ValueError(
+            f"Refusing to auto-verify '{finding_id}' with fixability '{fixability}'. "
+            "Use `verify_fix.py escalate` instead."
+        )
+
+    if build_cmd is not None:
+        unsafe_err = _validate_build_command_safety(build_cmd, allow_unsafe=allow_unsafe_build_cmd)
+        if unsafe_err:
+            raise ValueError(unsafe_err)
 
     rel_files: list[str] = []
     seen_rel: set[str] = set()
@@ -2416,6 +2588,49 @@ def verify_and_update(
     }
 
 
+def escalate_finding(
+    findings_path: Path,
+    finding_id: str,
+    reason: str,
+    report_md_path: Optional[Path] = None,
+    sarif_path: Optional[Path] = None,
+) -> dict[str, Any]:
+    """Mark a Tier 3 or binary-only finding as escalated and sync Bullet artifacts."""
+    findings_file = Path(findings_path)
+    assets_dir = Path(__file__).resolve().parent.parent / "assets"
+    schema_path = assets_dir / "bullet-findings.schema.json"
+    doc = json.loads(findings_file.read_text(encoding="utf-8"))
+    target_finding: Optional[dict[str, Any]] = None
+    for item in doc.get("findings") or []:
+        if item.get("id") == finding_id:
+            target_finding = item
+            break
+    if target_finding is None:
+        raise ValueError(f"Finding '{finding_id}' not found in {findings_file}.")
+
+    verified_at = _now_utc_iso()
+    target_finding["resolution"] = {
+        "status": "escalated",
+        "files_modified": [],
+        "verified_at": verified_at,
+        "verification_evidence": _truncate(reason or "Escalated for human remediation."),
+    }
+    doc["summary"] = _compute_summary(doc.get("findings") or [])
+    if schema_path.is_file():
+        errors = _validate_document(doc, schema_path)
+        if errors:
+            raise ValueError("Updated findings document failed schema validation: " + "; ".join(errors))
+    _atomic_write_text(findings_file, json.dumps(doc, indent=2) + "\n")
+    updated = [str(findings_file)]
+    resolved_sarif = Path(sarif_path) if sarif_path is not None else (findings_file.parent / "bullet-findings.sarif")
+    if _sync_sarif(resolved_sarif, finding_id, "escalated", doc["summary"]):
+        updated.append(str(resolved_sarif))
+    resolved_md = Path(report_md_path) if report_md_path is not None else (findings_file.parent / "bullet-report.md")
+    if _sync_markdown_report(resolved_md, doc, finding_id, "escalated"):
+        updated.append(str(resolved_md))
+    return {"finding_id": finding_id, "status": "escalated", "updated_artifacts": updated, "summary": doc["summary"]}
+
+
 def _build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         description="Bullet closed-loop fix verifier with git precheck, snapshots, and artifact sync."
@@ -2428,7 +2643,7 @@ def _build_parser() -> argparse.ArgumentParser:
     p_snap = sub.add_parser("snapshot", help="Snapshot target files before editing.")
     p_snap.add_argument("--project", required=True, help="Target project directory.")
     p_snap.add_argument("--files", nargs="+", required=True, help="Files to snapshot.")
-    p_snap.add_argument("--out", required=True, help="Output snapshot directory.")
+    p_snap.add_argument("--out", required=True, help="Output snapshot directory (prefer temp dir outside repo).")
 
     p_ver = sub.add_parser("verify", help="Verify a patched finding and sync Bullet artifacts.")
     p_ver.add_argument("--findings", required=True, help="Path to bullet-findings.json.")
@@ -2437,8 +2652,16 @@ def _build_parser() -> argparse.ArgumentParser:
     p_ver.add_argument("--files", nargs="+", required=True, help="Modified file paths.")
     p_ver.add_argument("--snapshot-dir", default=None, help="Pre-edit snapshot directory for auto-revert.")
     p_ver.add_argument("--build-cmd", default=None, help="Custom build/test command override.")
+    p_ver.add_argument("--allow-unsafe-build-cmd", action="store_true", help="Allow shell metacharacters in --build-cmd.")
     p_ver.add_argument("--report-md", default=None, help="Optional bullet-report.md path.")
     p_ver.add_argument("--sarif", default=None, help="Optional bullet-findings.sarif path.")
+
+    p_esc = sub.add_parser("escalate", help="Escalate a tier-3-human or binary-only finding.")
+    p_esc.add_argument("--findings", required=True, help="Path to bullet-findings.json.")
+    p_esc.add_argument("--finding-id", required=True, help="Finding ID (e.g. BLT-0001).")
+    p_esc.add_argument("--reason", required=True, help="Escalation rationale.")
+    p_esc.add_argument("--report-md", default=None, help="Optional bullet-report.md path.")
+    p_esc.add_argument("--sarif", default=None, help="Optional bullet-findings.sarif path.")
     return parser
 
 
@@ -2469,9 +2692,20 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 build_cmd=args.build_cmd,
                 report_md_path=Path(args.report_md) if args.report_md else None,
                 sarif_path=Path(args.sarif) if args.sarif else None,
+                allow_unsafe_build_cmd=bool(args.allow_unsafe_build_cmd),
             )
             print(json.dumps(result, indent=2))
             return 1 if result["status"] == "verification_failed" else 0
+        if args.command == "escalate":
+            result = escalate_finding(
+                findings_path=Path(args.findings),
+                finding_id=args.finding_id,
+                reason=args.reason,
+                report_md_path=Path(args.report_md) if args.report_md else None,
+                sarif_path=Path(args.sarif) if args.sarif else None,
+            )
+            print(json.dumps(result, indent=2))
+            return 0
     except (ValueError, OSError, json.JSONDecodeError) as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 2

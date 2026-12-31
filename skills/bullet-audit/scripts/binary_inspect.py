@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 from pathlib import Path, PurePosixPath
 import plistlib
@@ -18,6 +19,12 @@ from xml.sax.saxutils import quoteattr
 import xml.etree.ElementTree as ET
 from xml.parsers import expat
 import zipfile
+
+_SCRIPT_DIR = Path(__file__).resolve().parent
+if str(_SCRIPT_DIR) not in sys.path:
+    sys.path.insert(0, str(_SCRIPT_DIR))
+
+import _bullet_security as _bsec  # noqa: E402
 
 ANDROID_NS = "{http://schemas.android.com/apk/res/android}"
 HERMES_MAGIC = b"\xc6\x1f\xbc\x03\xc1\x03\x19\x1f"
@@ -287,7 +294,7 @@ def _inspect_flutter_assets(
             continue
         if name == "kernel_blob.bin":
             has_kernel_blob = True
-        if name.endswith(".so") or "app.framework/" in low:
+        if name == "libapp.so" or re.search(r"app\.framework/app$", low):
             has_aot = True
         if name == ".env" or name.startswith(".env."):
             env_files.append(key)
@@ -553,9 +560,7 @@ def _parse_min_target_sdk(root: ET.Element) -> Optional[int]:
 
 
 def _parse_xml_safely(xml_text: str) -> ET.Element:
-    if _ENTITY_DECL_STR_RE.search(xml_text):
-        raise ValueError("XML contains disallowed ENTITY declarations.")
-    return ET.fromstring(xml_text)
+    return _bsec.safe_parse_xml(xml_text, max_bytes=16 * 1024 * 1024)
 
 
 def analyze_android_manifest_xml(
@@ -614,20 +619,31 @@ def analyze_android_manifest_xml(
 
     allow_backup = _android_attr(application, "allowBackup")
     data_extraction_rules = _android_attr(application, "dataExtractionRules")
-    if _is_bool_true(allow_backup):
+    if _is_bool_true(allow_backup) or allow_backup is None:
+        is_explicit = _is_bool_true(allow_backup)
         findings.append(
             _make_finding(
                 rule_id="android_manifest_allow_backup",
-                title="Android application allows backup",
-                severity="medium",
-                confidence="high",
+                title=(
+                    "Android application allows backup"
+                    if is_explicit
+                    else "Android application allows backup by default (allowBackup omitted)"
+                ),
+                severity="medium" if is_explicit else "low",
+                confidence="high" if is_explicit else "medium",
                 platform="android",
                 layer="config",
                 description=(
                     "android:allowBackup is true. Sensitive app data can be extracted through device backups "
                     "unless explicitly excluded."
+                    if is_explicit
+                    else "android:allowBackup is omitted, so Android defaults to true. Explicit backup exclusions or allowBackup=\"false\" should be declared."
                 ),
-                evidence='application android:allowBackup="true"',
+                evidence=(
+                    'application android:allowBackup="true"'
+                    if is_explicit
+                    else "application android:allowBackup omitted (defaults to true)"
+                ),
                 file_path=source_path,
                 component="application",
                 remediation='Set android:allowBackup="false" in the <application> element or exclude sensitive files via dataExtractionRules and fullBackupContent.',
@@ -654,11 +670,17 @@ def analyze_android_manifest_xml(
             )
         )
 
-    if _is_bool_true(_android_attr(application, "usesCleartextTraffic")):
+    uses_cleartext = _android_attr(application, "usesCleartextTraffic")
+    if _is_bool_true(uses_cleartext) or (uses_cleartext is None and target_sdk is not None and target_sdk < 28):
+        is_explicit_ct = _is_bool_true(uses_cleartext)
         findings.append(
             _make_finding(
                 rule_id="android_manifest_cleartext_traffic",
-                title="Android application allows cleartext HTTP traffic",
+                title=(
+                    "Android application allows cleartext HTTP traffic"
+                    if is_explicit_ct
+                    else f"Android app allows cleartext HTTP by default (targetSdk {target_sdk})"
+                ),
                 severity="high",
                 confidence="high",
                 platform="android",
@@ -666,8 +688,14 @@ def analyze_android_manifest_xml(
                 description=(
                     "android:usesCleartextTraffic is true. Unencrypted HTTP requests can expose tokens, "
                     "credentials, and user data to network interception."
+                    if is_explicit_ct
+                    else f"targetSdkVersion is {target_sdk} (< 28) and usesCleartextTraffic is omitted, so Android allows cleartext HTTP by default."
                 ),
-                evidence='application android:usesCleartextTraffic="true"',
+                evidence=(
+                    'application android:usesCleartextTraffic="true"'
+                    if is_explicit_ct
+                    else f"targetSdkVersion={target_sdk}; usesCleartextTraffic omitted"
+                ),
                 file_path=source_path,
                 component="application",
                 remediation='Set android:usesCleartextTraffic="false" and configure HTTPS endpoints in res/xml/network_security_config.xml.',
@@ -1549,7 +1577,8 @@ def _native_hardening_findings(
             )
         )
 
-    if checks.get("stack_canary") is False:
+    is_dart_aot = fname.lower() in ("libapp.so", "libflutter.so", "app")
+    if checks.get("stack_canary") is False and not is_dart_aot:
         findings.append(
             _make_finding(
                 rule_id=f"native_{kind}_no_stack_canary",
@@ -1563,6 +1592,46 @@ def _native_hardening_findings(
                 file_path=fname,
                 component=fname,
                 remediation="Rebuild the native binary with stack protector enabled (-fstack-protector-strong).",
+            )
+        )
+
+    if kind == "elf" and checks.get("page_align_16kb") is False:
+        findings.append(
+            _make_finding(
+                rule_id="native_elf_not_16kb_aligned",
+                title="ELF library not aligned for Android 15/16 16KB pages",
+                severity="low",
+                confidence="high",
+                platform="android",
+                layer="binary",
+                description=(
+                    "One or more PT_LOAD segments have alignment below 16384 bytes (0x4000). "
+                    "Android 15/16 devices using 16KB memory pages require 16KB-aligned native libraries."
+                ),
+                evidence=f"{fname}: min_pt_load_align={checks.get('min_pt_load_align', 'unknown')}",
+                file_path=fname,
+                component=fname,
+                remediation="Rebuild native libraries with NDK r28+ or linker flag -Wl,-z,max-page-size=16384.",
+            )
+        )
+
+    if kind == "macho" and checks.get("encrypted") is False:
+        findings.append(
+            _make_finding(
+                rule_id="native_macho_fairplay_unencrypted",
+                title="iOS Mach-O binary is not FairPlay encrypted (cryptid=0)",
+                severity="info",
+                confidence="high",
+                platform="ios",
+                layer="binary",
+                description=(
+                    "LC_ENCRYPTION_INFO reports cryptid=0, meaning the binary is decrypted or ad-hoc signed. "
+                    "Expected for test/sandbox builds, but App Store releases should carry FairPlay encryption."
+                ),
+                evidence=f"{fname}: encrypted=false (cryptid=0)",
+                file_path=fname,
+                component=fname,
+                remediation="Confirm App Store distribution builds are encrypted via Apple FairPlay and apply runtime anti-tamper protections where required.",
             )
         )
 
@@ -1619,6 +1688,19 @@ def _check_with_lief(binary_path: Path, kind: str) -> Optional[dict[str, Any]]:
         else:
             checks["relro"] = "none"
         try:
+            min_align: Optional[int] = None
+            for seg in binary.segments:
+                stype = str(seg.type)
+                if "LOAD" in stype and "GNU_" not in stype:
+                    align = int(getattr(seg, "alignment", 0) or 0)
+                    if align > 0 and (min_align is None or align < min_align):
+                        min_align = align
+            if min_align is not None:
+                checks["min_pt_load_align"] = min_align
+                checks["page_align_16kb"] = min_align >= 0x4000
+        except Exception:  # noqa: BLE001
+            pass
+        try:
             sym_names = {sym.name for sym in binary.symbols}
             checks["stack_canary"] = "__stack_chk_fail" in sym_names
         except Exception:  # noqa: BLE001
@@ -1653,16 +1735,23 @@ def _check_with_lief(binary_path: Path, kind: str) -> Optional[dict[str, Any]]:
     return None
 
 
+def _find_readelf_binary() -> Optional[str]:
+    readelf_bin = shutil.which("readelf") or shutil.which("greadelf")
+    if readelf_bin:
+        return readelf_bin
+    for cand in (
+        "/opt/homebrew/opt/binutils/bin/readelf",
+        "/opt/homebrew/opt/binutils/bin/greadelf",
+        "/usr/local/opt/binutils/bin/readelf",
+        "/usr/local/opt/binutils/bin/greadelf",
+    ):
+        if Path(cand).is_file():
+            return cand
+    return None
+
+
 def _check_elf_with_readelf(binary_path: Path) -> Optional[dict[str, Any]]:
-    readelf_bin = shutil.which("readelf")
-    if not readelf_bin:
-        for cand in (
-            "/opt/homebrew/opt/binutils/bin/readelf",
-            "/usr/local/opt/binutils/bin/readelf",
-        ):
-            if Path(cand).is_file():
-                readelf_bin = cand
-                break
+    readelf_bin = _find_readelf_binary()
     if not readelf_bin:
         return None
     proc = _run_tool([readelf_bin, "-W", "-h", "-l", "-d", "-s", str(binary_path)])
@@ -1691,7 +1780,18 @@ def _check_elf_with_readelf(binary_path: Path) -> Optional[dict[str, Any]]:
     bind_now = "BIND_NOW" in out
     relro = "full" if (has_relro and bind_now) else ("partial" if has_relro else "none")
     stack_canary = "__stack_chk_fail" in out
-    return {"pie": pie, "nx": nx, "relro": relro, "stack_canary": stack_canary}
+    res_checks: dict[str, Any] = {"pie": pie, "nx": nx, "relro": relro, "stack_canary": stack_canary}
+    load_aligns: list[int] = []
+    for lm in re.finditer(r"^\s*LOAD\s+.*?\s+(0x[0-9a-fA-F]+)\s*$", out, re.MULTILINE):
+        try:
+            load_aligns.append(int(lm.group(1), 16))
+        except ValueError:
+            pass
+    if load_aligns:
+        min_align = min(load_aligns)
+        res_checks["min_pt_load_align"] = min_align
+        res_checks["page_align_16kb"] = min_align >= 0x4000
+    return res_checks
 
 
 def _check_macho_with_otool(binary_path: Path) -> Optional[dict[str, Any]]:
@@ -1771,7 +1871,11 @@ def check_native_binary_hardening(binary_path: Path, kind: str) -> dict[str, Any
     fallback_order = (
         ("rabin2", "readelf") if norm_kind == "elf" else ("otool", "rabin2")
     )
-    available_fallbacks = [tool for tool in fallback_order if shutil.which(tool)]
+    available_fallbacks = [
+        tool
+        for tool in fallback_order
+        if (tool == "readelf" and _find_readelf_binary() is not None) or shutil.which(tool)
+    ]
     for tool in available_fallbacks:
         if tool == "rabin2":
             checks = _check_with_rabin2(target, norm_kind)
@@ -2269,12 +2373,50 @@ def _inspect_android_archive(
         if not tools_available["apkid"]:
             gaps.append("apkid not installed: packer and obfuscator fingerprinting skipped.")
         if cfg["run_apksigner"]:
+            apk_sig_info: dict[str, Any] = {"schemes": []}
+            if archive_path.suffix.lower() == ".apk":
+                apk_sig_info = _inspect_apk_signing_block(archive_path)
             if not tools_available["apksigner"]:
                 gaps.append("apksigner not installed: APK signature verification skipped.")
+                if archive_path.suffix.lower() == ".apk" and not apk_sig_info["schemes"]:
+                    findings.append(
+                        _make_finding(
+                            rule_id="android_apk_missing_v2_v3_signature",
+                            title="APK missing APK Signature Scheme v2/v3 block",
+                            severity="medium",
+                            confidence="medium",
+                            platform="android",
+                            layer="binary",
+                            description="No APK Signing Block v2/v3/v3.1 was detected. Legacy JAR v1 signing alone is vulnerable to Janus and ZIP manipulation attacks.",
+                            evidence="APK Sig Block 42 not present",
+                            file_path=artifact_label,
+                            component="signing",
+                            remediation="Sign release APKs with APK Signature Scheme v2 and v3 via apksigner or Gradle signingConfigs.",
+                        )
+                    )
             elif archive_path.suffix.lower() == ".apk":
-                sig_proc = _run_tool(["apksigner", "verify", "--print-certs", str(archive_path)])
+                sig_proc = _run_tool(["apksigner", "verify", "--verbose", "--print-certs", str(archive_path)])
                 if sig_proc is not None and sig_proc.returncode != 0:
                     gaps.append("apksigner verification failed for artifact.")
+                elif sig_proc is not None and sig_proc.stdout:
+                    v2_ok = "Verified using v2 scheme" in sig_proc.stdout and "true" in sig_proc.stdout
+                    v3_ok = "Verified using v3 scheme" in sig_proc.stdout and "true" in sig_proc.stdout
+                    if not v2_ok and not v3_ok and not apk_sig_info["schemes"]:
+                        findings.append(
+                            _make_finding(
+                                rule_id="android_apk_missing_v2_v3_signature",
+                                title="APK missing APK Signature Scheme v2/v3",
+                                severity="medium",
+                                confidence="high",
+                                platform="android",
+                                layer="binary",
+                                description="apksigner verified without v2 or v3 scheme protection.",
+                                evidence="v2=false; v3=false",
+                                file_path=artifact_label,
+                                component="signing",
+                                remediation="Enable v2 and v3 signing in release signingConfigs.",
+                            )
+                        )
 
     _attach_artifact(findings, artifact_label)
     return {
@@ -2288,6 +2430,63 @@ def _inspect_android_archive(
         "tools_available": tools_available,
         "degraded_mode": bool(degraded_reason),
     }
+
+
+def _inspect_apk_signing_block(apk_path: Path) -> dict[str, Any]:
+    """Pure-Python parser detecting APK Signing Block v2/v3/v3.1 schemes."""
+    schemes: list[str] = []
+    try:
+        size = apk_path.stat().st_size
+        if size < 64:
+            return {"schemes": schemes}
+        with apk_path.open("rb") as fh:
+            tail_len = min(size, 65558)
+            fh.seek(size - tail_len)
+            tail = fh.read(tail_len)
+            eocd_pos = tail.rfind(b"PK\x05\x06")
+            if eocd_pos < 0 or eocd_pos + 20 > len(tail):
+                return {"schemes": schemes}
+            cd_offset = struct.unpack_from("<I", tail, eocd_pos + 16)[0]
+            if cd_offset < 32 or cd_offset > size:
+                return {"schemes": schemes}
+            fh.seek(cd_offset - 24)
+            sig_footer = fh.read(24)
+            if len(sig_footer) != 24 or sig_footer[8:] != b"APK Sig Block 42":
+                return {"schemes": schemes}
+            block_size = struct.unpack_from("<Q", sig_footer, 0)[0]
+            block_start = cd_offset - block_size - 8
+            if block_start < 0 or block_size > 16 * 1024 * 1024:
+                return {"schemes": schemes}
+            fh.seek(block_start + 8)
+            block = fh.read(block_size - 24)
+            pos = 0
+            while pos + 12 <= len(block):
+                pair_len = struct.unpack_from("<Q", block, pos)[0]
+                pos += 8
+                if pair_len < 4 or pos + pair_len > len(block):
+                    break
+                pair_id = struct.unpack_from("<I", block, pos)[0]
+                pos += pair_len
+                if pair_id == 0x7109871A:
+                    schemes.append("v2")
+                elif pair_id == 0xF05368C0:
+                    schemes.append("v3")
+                elif pair_id == 0x1B93AD61:
+                    schemes.append("v3.1")
+    except OSError:
+        return {"schemes": schemes}
+    return {"schemes": sorted(set(schemes))}
+
+
+def _sha256_file(path: Path) -> Optional[str]:
+    h = hashlib.sha256()
+    try:
+        with path.open("rb") as fh:
+            for chunk in iter(lambda: fh.read(1024 * 1024), b""):
+                h.update(chunk)
+        return h.hexdigest()
+    except OSError:
+        return None
 
 
 def _inspect_bundle_container(
@@ -2758,14 +2957,35 @@ def inspect_binary(
         )
 
     hermes_bytecode = bool(details.get("hermes_bytecode", False))
+    artifact_sha256 = _sha256_file(artifact)
+    try:
+        artifact_size = artifact.stat().st_size
+    except OSError:
+        artifact_size = None
+    pkg_or_bundle = details.get("package_name") or details.get("bundle_id")
+    artifact_metadata = {
+        "path": str(artifact),
+        "name": artifact.name,
+        "platform": "ios" if ext == "ipa" else "android",
+        "sha256": artifact_sha256,
+        "package_id": pkg_or_bundle,
+        "version": details.get("version"),
+        "min_sdk": details.get("min_sdk"),
+        "target_sdk": details.get("target_sdk"),
+        "signing_cert_sha256": details.get("signing_cert_sha256"),
+        "size_bytes": artifact_size,
+    }
+    safe_findings = _bsec.redact_recursive(details["findings"])
+    safe_gaps = [_bsec.clean_and_redact(g) for g in _dedupe_preserve(details["gaps"])]
     return {
         "tool": "binary_inspect",
         "artifact": str(artifact),
+        "artifact_metadata": artifact_metadata,
         "platforms_detected": _ordered_platforms(details["platforms"]),
         "frameworks": details["frameworks"],
         "hermes_bytecode": hermes_bytecode,
-        "findings": details["findings"],
-        "gaps": _dedupe_preserve(details["gaps"]),
+        "findings": safe_findings,
+        "gaps": safe_gaps,
         "metadata": {
             "format": ext,
             "depth": depth,

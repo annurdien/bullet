@@ -123,8 +123,8 @@ class TestSchemaAndAssetSync(unittest.TestCase):
             "https://json-schema.org/draft/2020-12/schema",
         )
         self.assertEqual(
-            schema["properties"]["schema_version"].get("const"),
-            "1.0.0",
+            schema["properties"]["schema_version"].get("enum"),
+            ["1.0.0", "1.1.0"],
         )
         self.assertTrue(
             EXPECTED_TOP_LEVEL_FIELDS.issubset(set(schema.get("required", []))),
@@ -170,6 +170,22 @@ class TestSchemaAndAssetSync(unittest.TestCase):
             "verification_failed",
         ):
             self.assertIn(required_status, res_enum)
+
+    def test_security_helper_synced(self) -> None:
+        all_skills = ("bullet-audit", "bullet-resolve", "bullet-report", "bullet-setup")
+        paths = [
+            REPO_ROOT / "skills" / skill / "scripts" / "_bullet_security.py"
+            for skill in all_skills
+        ]
+        for path in paths:
+            self.assertTrue(path.is_file(), f"Missing {path}")
+        baseline = paths[0].read_bytes()
+        for path in paths[1:]:
+            self.assertEqual(
+                baseline,
+                path.read_bytes(),
+                f"_bullet_security.py out of sync: {path}",
+            )
 
     def test_semgrep_rules_synced(self) -> None:
         for filename in SEMGREP_FILES:

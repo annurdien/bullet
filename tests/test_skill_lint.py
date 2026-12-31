@@ -319,16 +319,17 @@ class TestSkillLint(unittest.TestCase):
         )
 
     def test_all_scripts_python39_compatible_and_help_works(self) -> None:
-        scripts = sorted(SKILLS_DIR.glob("*/scripts/*.py"))
+        all_scripts = sorted(SKILLS_DIR.glob("*/scripts/*.py"))
+        scripts = [p for p in all_scripts if not p.name.startswith("_")]
         self.assertEqual(
             len(scripts),
             10,
-            f"Expected 10 skill scripts, found {len(scripts)}: {[str(p) for p in scripts]}",
+            f"Expected 10 CLI skill scripts, found {len(scripts)}: {[str(p) for p in scripts]}",
         )
         match_node_type = getattr(ast, "Match", None)
         python_bin = _python3_cmd()
 
-        for script in scripts:
+        for script in all_scripts:
             rel = script.relative_to(REPO_ROOT)
             source = script.read_text(encoding="utf-8")
             tree = ast.parse(source, filename=str(script))
@@ -367,6 +368,9 @@ class TestSkillLint(unittest.TestCase):
                             _annotation_has_bitor(node.annotation),
                             f"{rel}:{node.lineno}: PEP 604 '|' annotation without future annotations",
                         )
+
+            if script.name.startswith("_"):
+                continue
 
             proc = subprocess.run(
                 [python_bin, str(script), "--help"],
@@ -429,8 +433,8 @@ class TestSkillLint(unittest.TestCase):
                         "bullet-report: invalid bullet-logo-without-word.png header",
                     )
 
-                # Every script in the isolated skill directory must run --help standalone.
-                scripts = sorted((iso_dir / "scripts").glob("*.py"))
+                # Every CLI script in the isolated skill directory must run --help standalone.
+                scripts = [p for p in sorted((iso_dir / "scripts").glob("*.py")) if not p.name.startswith("_")]
                 self.assertTrue(scripts, f"{skill}: no scripts found")
                 for script in scripts:
                     proc = subprocess.run(

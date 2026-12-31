@@ -22,6 +22,12 @@ from typing import Any, Optional, Sequence
 import zipfile
 import zlib
 
+_SCRIPT_DIR = Path(__file__).resolve().parent
+if str(_SCRIPT_DIR) not in sys.path:
+    sys.path.insert(0, str(_SCRIPT_DIR))
+
+import _bullet_security as _bsec  # noqa: E402
+
 MAX_ARCHIVE_ENTRIES = 25000
 MAX_MEMBER_BYTES = 8 * 1024 * 1024
 MAX_NATIVE_FILE_BYTES = 48 * 1024 * 1024
@@ -60,8 +66,10 @@ _NATIVE_VERSION_PATTERNS: tuple[tuple[str, str, re.Pattern[bytes]], ...] = (
 )
 
 _MAVEN_VERSION_FILE_RE = re.compile(
-    r"(?:^|/)META-INF/([A-Za-z0-9._-]+)_([A-Za-z0-9._-]+)\.version$"
+    r"(?:^|/)META-INF/([A-Za-z0-9.-]+(?:_[A-Za-z0-9.-]+)*)_([A-Za-z0-9._-]+)\.version$"
 )
+_IOS_MAIN_BIN_RE = re.compile(r"^Payload/([^/]+)\.app/\1$")
+_NESTED_APK_RE = re.compile(r"\.apk$", re.IGNORECASE)
 _MAVEN_POM_PROPS_RE = re.compile(
     r"(?:^|/)META-INF/maven/([^/]+)/([^/]+)/pom\.properties$"
 )
@@ -258,13 +266,128 @@ def _parse_pubspec(text: str, source_path: str, is_lock: bool, store: dict[tuple
                 )
 
 
+def _parse_maven_version_filename(safe_rel: str) -> Optional[tuple[str, str]]:
+    """Split META-INF/<group>_<artifact>.version handling underscores in group/artifact names."""
+    m = _MAVEN_VERSION_FILE_RE.search(safe_rel)
+    if not m:
+        return None
+    full = f"{m.group(1)}_{m.group(2)}"
+    # Standard Gradle/Maven convention places the separator underscore after the dotted groupId.
+    parts = full.split("_")
+    if len(parts) < 2:
+        return None
+    if "." in parts[0]:
+        return parts[0], "_".join(parts[1:])
+    # Fallback: split at last underscore.
+    return "_".join(parts[:-1]), parts[-1]
+
+
+def _extract_cocoapod_name(plist_obj: dict[str, Any], framework_dir: str) -> str:
+    """Derive actual CocoaPods package name rather than CFBundleIdentifier (org.cocoapods.*)."""
+    fw_base = framework_dir.removesuffix(".framework").strip()
+    bundle_name = str(plist_obj.get("CFBundleName") or "").strip()
+    bundle_id = str(plist_obj.get("CFBundleIdentifier") or "").strip()
+    if fw_base and not fw_base.lower().startswith("org.cocoapods."):
+        return fw_base
+    if bundle_name and not bundle_name.lower().startswith("org.cocoapods."):
+        return bundle_name
+    if bundle_id.lower().startswith("org.cocoapods."):
+        stripped = bundle_id[len("org.cocoapods.") :].strip()
+        if stripped:
+            return stripped
+    return bundle_name or fw_base or bundle_id
+
+
+def _decode_protobuf_strings(raw: bytes, max_strings: int = 20000) -> list[str]:
+    """Minimal pure-Python protobuf wire-format scanner extracting printable UTF-8 strings."""
+    out: list[str] = []
+    pos = 0
+    end = len(raw)
+    while pos < end and len(out) < max_strings:
+        # Read varint tag
+        shift = 0
+        tag = 0
+        while pos < end and shift < 64:
+            b = raw[pos]
+            pos += 1
+            tag |= (b & 0x7F) << shift
+            if not (b & 0x80):
+                break
+            shift += 7
+        wire_type = tag & 0x07
+        if wire_type == 0:  # varint
+            while pos < end and (raw[pos] & 0x80):
+                pos += 1
+            pos += 1
+        elif wire_type == 1:  # 64-bit
+            pos += 8
+        elif wire_type == 5:  # 32-bit
+            pos += 4
+        elif wire_type == 2:  # length-delimited
+            shift = 0
+            length = 0
+            while pos < end and shift < 35:
+                b = raw[pos]
+                pos += 1
+                length |= (b & 0x7F) << shift
+                if not (b & 0x80):
+                    break
+                shift += 7
+            if length < 0 or pos + length > end:
+                break
+            chunk = raw[pos : pos + length]
+            pos += length
+            # Try decoding as ASCII/UTF-8 maven coordinate first, otherwise recurse.
+            if 3 <= length <= 256:
+                try:
+                    txt = chunk.decode("utf-8")
+                    if all(32 <= ord(ch) <= 126 for ch in txt):
+                        out.append(txt)
+                        continue
+                except UnicodeDecodeError:
+                    pass
+            if chunk:
+                out.extend(_decode_protobuf_strings(chunk, max_strings=max_strings - len(out)))
+        else:
+            break
+    return out
+
+
+def _parse_aab_dependencies_pb(raw: bytes, safe_rel: str, store: dict[tuple[str, str, str], dict[str, Any]]) -> None:
+    """Extract Maven group/artifact/version coordinates from AAB dependencies.pb."""
+    found = 0
+    for match in _AAB_DEP_STRING_RE.finditer(raw):
+        g_txt = match.group(1).decode("ascii", errors="ignore")
+        a_txt = match.group(2).decode("ascii", errors="ignore")
+        v_txt = match.group(3).decode("ascii", errors="ignore")
+        _add_component(store, name=a_txt, version=v_txt, group=g_txt, ecosystem="maven", evidence_path=safe_rel)
+        found += 1
+    if found > 0:
+        return
+    # Protobuf wire-format fallback: consecutive (groupId, artifactId, version) strings.
+    strings = _decode_protobuf_strings(raw)
+    i = 0
+    while i + 2 < len(strings):
+        g, a, v = strings[i], strings[i + 1], strings[i + 2]
+        if (
+            "." in g
+            and re.fullmatch(r"[a-z][a-z0-9_.-]{2,80}", g)
+            and re.fullmatch(r"[a-zA-Z0-9_.-]{2,80}", a)
+            and _clean_version(v)
+        ):
+            _add_component(store, name=a, version=v, group=g, ecosystem="maven", evidence_path=safe_rel)
+            i += 3
+        else:
+            i += 1
+
+
 def _scan_native_bytes_for_versions(
     data: bytes,
     source_path: str,
     store: dict[tuple[str, str, str], dict[str, Any]],
 ) -> None:
-    # Bound regex work on very large native binaries by sampling ASCII runs only.
-    sample = data if len(data) <= 4 * 1024 * 1024 else data[: 2 * 1024 * 1024] + data[-2 * 1024 * 1024 :]
+    # Scan full binary up to 24 MB so mid-file library banners are not skipped.
+    sample = data if len(data) <= 24 * 1024 * 1024 else data[: 12 * 1024 * 1024] + data[-12 * 1024 * 1024 :]
     for lib_name, _lang, pattern in _NATIVE_VERSION_PATTERNS:
         m = pattern.search(sample)
         if m:
@@ -325,9 +448,13 @@ def extract_binary_sbom(
                 )
                 infos = infos[:MAX_ARCHIVE_ENTRIES]
 
-            # Process small metadata files first so large .so/Mach-O binaries never starve SDK metadata.
+            # Process small metadata files first; prioritize arm64-v8a among duplicate ABIs.
             meta_infos: list[zipfile.ZipInfo] = []
             native_infos: list[zipfile.ZipInfo] = []
+            nested_apks: list[zipfile.ZipInfo] = []
+            seen_so_basenames: dict[str, str] = {}
+            is_bundle_archive = archive_path.suffix.lower() in (".xapk", ".apks")
+
             for info in infos:
                 if info.is_dir() or _is_symlink_info(info):
                     continue
@@ -335,14 +462,66 @@ def extract_binary_sbom(
                 if not safe_rel:
                     continue
                 lower = safe_rel.lower()
+                if is_bundle_archive and _NESTED_APK_RE.search(lower):
+                    nested_apks.append(info)
+                    continue
                 is_so = lower.endswith(".so") and ("/lib/" in f"/{lower}")
                 is_ios_fw_bin = bool(
                     re.match(r"^Payload/[^/]+\.app/Frameworks/([^/]+)\.framework/\1$", safe_rel)
                 )
-                if is_so or is_ios_fw_bin:
+                is_ios_main_bin = bool(_IOS_MAIN_BIN_RE.match(safe_rel))
+                if is_so or is_ios_fw_bin or is_ios_main_bin:
                     native_infos.append(info)
                 else:
                     meta_infos.append(info)
+
+            # Sort native_infos so arm64-v8a is scanned before secondary ABIs.
+            def _abi_priority(zinfo: zipfile.ZipInfo) -> int:
+                low = zinfo.filename.lower()
+                if "/arm64-v8a/" in low:
+                    return 0
+                if "/armeabi-v7a/" in low:
+                    return 1
+                if "/x86_64/" in low:
+                    return 2
+                return 3
+
+            native_infos.sort(key=_abi_priority)
+
+            # Unpack nested APKs inside .xapk / .apks bundles recursively.
+            for ninfo in nested_apks[:8]:
+                safe_nested = _safe_zip_member(ninfo.filename)
+                if not safe_nested:
+                    continue
+                try:
+                    nested_bytes = _bsec.safe_read_zip_member(zf, ninfo, max_bytes=256 * 1024 * 1024)
+                except (RuntimeError, zipfile.BadZipFile, OSError, ValueError) as exc:
+                    gaps.append(f"Skipped nested APK {safe_nested}: {exc}")
+                    continue
+                nested_path = work_dir / f"_nested_{Path(safe_nested).name}"
+                nested_path.parent.mkdir(parents=True, exist_ok=True)
+                nested_path.write_bytes(nested_bytes)
+                try:
+                    sub_bom, sub_native, sub_gaps = extract_binary_sbom(
+                        nested_path, work_dir, extract_native=extract_native
+                    )
+                    for comp in sub_bom.get("components") or []:
+                        if isinstance(comp, dict):
+                            _add_component(
+                                store,
+                                name=str(comp.get("name") or ""),
+                                version=str(comp.get("version") or ""),
+                                group=str(comp.get("group") or ""),
+                                purl=str(comp.get("purl") or ""),
+                                evidence_path=safe_nested,
+                            )
+                    native_files.extend(sub_native)
+                    gaps.extend(sub_gaps)
+                finally:
+                    try:
+                        nested_path.unlink()
+                    except OSError:
+                        pass
 
             for info in meta_infos + native_infos:
                 safe_rel = _safe_zip_member(info.filename)
@@ -350,7 +529,7 @@ def extract_binary_sbom(
                     continue
                 lower = safe_rel.lower()
 
-                m_ver = _MAVEN_VERSION_FILE_RE.search(safe_rel)
+                maven_ver_pair = _parse_maven_version_filename(safe_rel)
                 m_pom = _MAVEN_POM_PROPS_RE.search(safe_rel)
                 m_fw_plist = _IOS_FRAMEWORK_PLIST_RE.match(safe_rel)
                 is_pkg_json = lower.endswith("/package.json") or lower == "package.json"
@@ -362,30 +541,36 @@ def extract_binary_sbom(
                 is_ios_fw_bin = bool(
                     re.match(r"^Payload/[^/]+\.app/Frameworks/([^/]+)\.framework/\1$", safe_rel)
                 )
+                is_ios_main_bin = bool(_IOS_MAIN_BIN_RE.match(safe_rel))
 
                 if not any((
-                    m_ver, m_pom, m_fw_plist, is_pkg_json, is_pubspec_lock,
-                    is_pubspec, is_aab_deps, is_notices_z, is_so, is_ios_fw_bin,
+                    maven_ver_pair, m_pom, m_fw_plist, is_pkg_json, is_pubspec_lock,
+                    is_pubspec, is_aab_deps, is_notices_z, is_so, is_ios_fw_bin, is_ios_main_bin,
                 )):
                     continue
 
-                max_sz = MAX_NATIVE_FILE_BYTES if (is_so or is_ios_fw_bin) else MAX_MEMBER_BYTES
-                if info.file_size > max_sz:
-                    continue
-                if total_read + info.file_size > MAX_TOTAL_READ_BYTES:
+                if is_so:
+                    so_name = Path(safe_rel).name.lower()
+                    if so_name in seen_so_basenames:
+                        continue
+                    seen_so_basenames[so_name] = safe_rel
+
+                max_sz = MAX_NATIVE_FILE_BYTES if (is_so or is_ios_fw_bin or is_ios_main_bin) else MAX_MEMBER_BYTES
+                if total_read >= MAX_TOTAL_READ_BYTES:
                     if not any("read budget" in g for g in gaps):
                         gaps.append(f"SBOM extraction hit total read budget ({MAX_TOTAL_READ_BYTES // (1024 * 1024)} MB).")
                     continue
 
+                remaining = max(1, min(max_sz, MAX_TOTAL_READ_BYTES - total_read))
                 try:
-                    raw = zf.read(info)
-                except (RuntimeError, zipfile.BadZipFile, OSError) as exc:
+                    raw = _bsec.safe_read_zip_member(zf, info, max_bytes=remaining)
+                except (RuntimeError, zipfile.BadZipFile, OSError, ValueError) as exc:
                     gaps.append(f"Skipped unreadable archive member {safe_rel}: {exc}")
                     continue
                 total_read += len(raw)
 
-                if m_ver:
-                    group, artifact = m_ver.group(1), m_ver.group(2)
+                if maven_ver_pair:
+                    group, artifact = maven_ver_pair
                     ver_text = raw.decode("utf-8", errors="ignore").strip().splitlines()
                     if ver_text:
                         _add_component(
@@ -416,11 +601,7 @@ def extract_binary_sbom(
                     except (plistlib.InvalidFileException, ValueError, TypeError):
                         plist_obj = None
                     if isinstance(plist_obj, dict):
-                        fw_name = (
-                            str(plist_obj.get("CFBundleIdentifier") or "").strip()
-                            or str(plist_obj.get("CFBundleName") or "").strip()
-                            or m_fw_plist.group(1).removesuffix(".framework")
-                        )
+                        fw_name = _extract_cocoapod_name(plist_obj, m_fw_plist.group(1))
                         fw_ver = (
                             str(plist_obj.get("CFBundleShortVersionString") or "").strip()
                             or str(plist_obj.get("CFBundleVersion") or "").strip()
@@ -439,26 +620,23 @@ def extract_binary_sbom(
                 elif is_pubspec:
                     _parse_pubspec(raw.decode("utf-8", errors="ignore"), safe_rel, False, store)
                 elif is_aab_deps:
-                    for match in _AAB_DEP_STRING_RE.finditer(raw):
-                        g_txt = match.group(1).decode("ascii", errors="ignore")
-                        a_txt = match.group(2).decode("ascii", errors="ignore")
-                        v_txt = match.group(3).decode("ascii", errors="ignore")
-                        _add_component(
-                            store,
-                            name=a_txt,
-                            version=v_txt,
-                            group=g_txt,
-                            ecosystem="maven",
-                            evidence_path=safe_rel,
-                        )
+                    _parse_aab_dependencies_pb(raw, safe_rel, store)
                 elif is_notices_z:
+                    decompressed = b""
                     try:
-                        decompressed = zlib.decompress(raw, 16 + zlib.MAX_WBITS)
+                        decomposer = zlib.decompressobj(16 + zlib.MAX_WBITS)
+                        decompressed = decomposer.decompress(raw, 32 * 1024 * 1024 + 1)
+                        if len(decompressed) > 32 * 1024 * 1024 or decomposer.unconsumed_tail:
+                            raise ValueError("NOTICES.Z exceeded 32 MB decompression cap")
                     except zlib.error:
                         try:
-                            decompressed = zlib.decompress(raw)
-                        except zlib.error:
+                            decompressed = _bsec.safe_zlib_decompress(raw, max_bytes=32 * 1024 * 1024)
+                        except (zlib.error, ValueError) as exc:
+                            gaps.append(f"Skipped NOTICES.Z decompression: {exc}")
                             decompressed = b""
+                    except ValueError as exc:
+                        gaps.append(f"Skipped NOTICES.Z decompression: {exc}")
+                        decompressed = b""
                     if decompressed:
                         txt = decompressed.decode("utf-8", errors="ignore")
                         for m_not in _NOTICES_PKG_VER_RE.finditer(txt):
@@ -469,7 +647,7 @@ def extract_binary_sbom(
                                 ecosystem="pub",
                                 evidence_path=safe_rel,
                             )
-                elif is_so or is_ios_fw_bin:
+                elif is_so or is_ios_fw_bin or is_ios_main_bin:
                     _scan_native_bytes_for_versions(raw, safe_rel, store)
                     if extract_native and len(native_files) < MAX_NATIVE_FILES:
                         out_name = re.sub(r"[^A-Za-z0-9._-]", "_", safe_rel)
@@ -515,6 +693,11 @@ def _make_cve_finding(
     fixed_version: str = "",
     severity: str = "medium",
     cvss: Optional[float] = None,
+    cvss_vector: Optional[str] = None,
+    epss: Optional[float] = None,
+    kev: Optional[bool] = None,
+    cwe: str = "CWE-1035",
+    purl: Optional[str] = None,
     description: str = "",
     source_tool: str,
     layer: str = "dependency",
@@ -525,7 +708,7 @@ def _make_cve_finding(
     pkg = package_name.strip() or "unknown"
     ver = installed_version.strip() or "unknown"
     fix_text = (
-        f"Upgrade {pkg} from {ver} to {fixed_version} or newer."
+        f"Upgrade {pkg} from {ver} to {fixed_version} or newer (fixed in {fixed_version})."
         if fixed_version
         else f"Review {pkg} ({ver}) and upgrade to a patched release or remove the unused dependency."
     )
@@ -534,7 +717,7 @@ def _make_cve_finding(
     if fixed_version:
         evidence += f" (fixed in {fixed_version})"
     if description:
-        short_desc = " ".join(description.split())[:220]
+        short_desc = _bsec.clean_and_redact(" ".join(description.split())[:220])
         evidence += f" | {short_desc}"
 
     return {
@@ -545,8 +728,8 @@ def _make_cve_finding(
         "platform": "cross-platform",
         "layer": layer,
         "masvs": "MASVS-CODE-3",
-        "maswe": "MASWE-0046",
-        "cwe": "CWE-1035",
+        "maswe": "MASWE-0044",
+        "cwe": cwe or "CWE-1035",
         "source_tool": source_tool,
         "location": {
             "file": file_path,
@@ -557,9 +740,20 @@ def _make_cve_finding(
             "artifact": artifact,
         },
         "evidence": evidence,
-        "description": description[:400] if description else f"Known vulnerability {cid} affects {pkg} {ver}.",
+        "description": _bsec.clean_and_redact(description[:400]) if description else f"Known vulnerability {cid} affects {pkg} {ver}.",
         "fixability": "tier-3-human",
         "remediation": fix_text,
+        "cve": {
+            "id": cid,
+            "package": pkg,
+            "installed_version": ver,
+            "fixed_version": fixed_version or None,
+            "purl": purl,
+            "cvss_score": float(cvss) if isinstance(cvss, (int, float)) else None,
+            "cvss_vector": cvss_vector,
+            "epss": float(epss) if isinstance(epss, (int, float)) else None,
+            "kev": bool(kev) if kev is not None else None,
+        },
         "_cve_meta": {
             "cve_id": cid,
             "package": pkg,
@@ -609,6 +803,14 @@ def parse_grype_json(data: dict[str, Any], artifact: Optional[str] = None) -> li
         if locations and isinstance(locations[0], dict):
             loc_path = str(locations[0].get("path") or "").strip() or None
         cvss = _extract_cvss(vuln.get("cvss"))
+        epss_val: Optional[float] = None
+        epss_list = vuln.get("epss")
+        if isinstance(epss_list, list) and epss_list and isinstance(epss_list[0], dict):
+            raw_epss = epss_list[0].get("epss")
+            if isinstance(raw_epss, (int, float)):
+                epss_val = max(0.0, min(1.0, float(raw_epss)))
+        kev_list = vuln.get("knownExploited")
+        is_kev: Optional[bool] = True if (isinstance(kev_list, list) and len(kev_list) > 0) else None
         sev = str(vuln.get("severity") or "").strip() or _severity_from_cvss(cvss)
         findings.append(
             _make_cve_finding(
@@ -618,6 +820,9 @@ def parse_grype_json(data: dict[str, Any], artifact: Optional[str] = None) -> li
                 fixed_version=fixed_ver,
                 severity=sev,
                 cvss=cvss,
+                epss=epss_val,
+                kev=is_kev,
+                purl=str(art.get("purl") or "").strip() or None,
                 description=str(vuln.get("description") or ""),
                 source_tool="grype",
                 layer="dependency",
@@ -647,12 +852,17 @@ def parse_trivy_json(data: dict[str, Any], artifact: Optional[str] = None) -> li
             fixed_ver = str(vuln.get("FixedVersion") or "").strip()
             cvss_map = vuln.get("CVSS") if isinstance(vuln.get("CVSS"), dict) else {}
             cvss: Optional[float] = None
+            cvss_vec: Optional[str] = None
             for src in cvss_map.values():
                 if isinstance(src, dict):
-                    val = src.get("V3Score") or src.get("V2Score")
+                    val = src.get("V4Score") or src.get("V3Score") or src.get("V2Score")
                     if isinstance(val, (int, float)):
                         if cvss is None or float(val) > cvss:
                             cvss = float(val)
+                            cvss_vec = str(src.get("V4Vector") or src.get("V3Vector") or src.get("V2Vector") or "").strip() or None
+            cwe_ids = vuln.get("CweIDs") if isinstance(vuln.get("CweIDs"), list) else []
+            cwe_val = str(cwe_ids[0]).strip() if cwe_ids else "CWE-1035"
+            pkg_id = vuln.get("PkgIdentifier") if isinstance(vuln.get("PkgIdentifier"), dict) else {}
             sev = str(vuln.get("Severity") or "").strip() or _severity_from_cvss(cvss)
             findings.append(
                 _make_cve_finding(
@@ -662,6 +872,9 @@ def parse_trivy_json(data: dict[str, Any], artifact: Optional[str] = None) -> li
                     fixed_version=fixed_ver,
                     severity=sev,
                     cvss=cvss,
+                    cvss_vector=cvss_vec,
+                    cwe=cwe_val,
+                    purl=str(pkg_id.get("PURL") or "").strip() or None,
                     description=str(vuln.get("Title") or vuln.get("Description") or ""),
                     source_tool="trivy",
                     layer="dependency",
@@ -708,6 +921,18 @@ def parse_osv_json(data: dict[str, Any], artifact: Optional[str] = None) -> list
                                 break
                 db_spec = vuln.get("database_specific") if isinstance(vuln.get("database_specific"), dict) else {}
                 sev = str(db_spec.get("severity") or "medium").strip()
+                osv_cvss: Optional[float] = None
+                osv_vec: Optional[str] = None
+                for sev_entry in vuln.get("severity") or []:
+                    if isinstance(sev_entry, dict):
+                        raw_s = str(sev_entry.get("score") or "").strip()
+                        if raw_s.startswith("CVSS:"):
+                            osv_vec = raw_s
+                        else:
+                            try:
+                                osv_cvss = float(raw_s)
+                            except ValueError:
+                                pass
                 findings.append(
                     _make_cve_finding(
                         cve_id=cve_id,
@@ -715,7 +940,9 @@ def parse_osv_json(data: dict[str, Any], artifact: Optional[str] = None) -> list
                         installed_version=ver,
                         fixed_version=fixed_ver,
                         severity=sev,
-                        cvss=None,
+                        cvss=osv_cvss,
+                        cvss_vector=osv_vec,
+                        purl=str(pkg_info.get("purl") or "").strip() or None,
                         description=str(vuln.get("summary") or vuln.get("details") or ""),
                         source_tool="osv-scanner",
                         layer="dependency",

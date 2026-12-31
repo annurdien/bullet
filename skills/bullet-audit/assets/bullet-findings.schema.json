@@ -1,6 +1,6 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "$id": "urn:bullet:schemas:bullet-findings:1.0.0",
+  "$id": "urn:bullet:schemas:bullet-findings:1.1.0",
   "title": "Bullet Mobile Security Findings",
   "description": "Canonical machine-readable contract shared by bullet-audit, bullet-resolve, and bullet-report, aligned with OWASP MASVS v2.1.0, MASWE v1.0.0, and MASTG v2.0.0.",
   "type": "object",
@@ -18,7 +18,10 @@
   "properties": {
     "schema_version": {
       "type": "string",
-      "const": "1.0.0"
+      "enum": [
+        "1.0.0",
+        "1.1.0"
+      ]
     },
     "generated_at": {
       "type": "string",
@@ -64,9 +67,265 @@
       "items": {
         "$ref": "#/$defs/finding"
       }
+    },
+    "artifacts": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/artifact"
+      }
+    },
+    "attack_chains": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/attack_chain"
+      }
+    },
+    "waivers_applied": {
+      "type": "integer",
+      "minimum": 0
     }
   },
   "$defs": {
+    "artifact": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "name",
+        "platform"
+      ],
+      "properties": {
+        "path": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "name": {
+          "type": "string",
+          "minLength": 1
+        },
+        "platform": {
+          "type": "string"
+        },
+        "sha256": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "package_id": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "version": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "min_sdk": {
+          "type": [
+            "string",
+            "integer",
+            "null"
+          ]
+        },
+        "target_sdk": {
+          "type": [
+            "string",
+            "integer",
+            "null"
+          ]
+        },
+        "signing_cert_sha256": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "size_bytes": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "minimum": 0
+        }
+      }
+    },
+    "attack_chain": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "id",
+        "title",
+        "severity",
+        "finding_ids",
+        "summary"
+      ],
+      "properties": {
+        "id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "title": {
+          "type": "string",
+          "minLength": 1
+        },
+        "severity": {
+          "type": "string",
+          "enum": [
+            "critical",
+            "high",
+            "medium",
+            "low",
+            "info"
+          ]
+        },
+        "steps": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "finding_ids": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "artifact": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "component": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "summary": {
+          "type": "string"
+        }
+      }
+    },
+    "cve_info": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "id": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "package": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "installed_version": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "fixed_version": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "purl": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "cvss_score": {
+          "type": [
+            "number",
+            "null"
+          ],
+          "minimum": 0,
+          "maximum": 10
+        },
+        "cvss_vector": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "epss": {
+          "type": [
+            "number",
+            "null"
+          ],
+          "minimum": 0,
+          "maximum": 1
+        },
+        "kev": {
+          "type": [
+            "boolean",
+            "null"
+          ]
+        }
+      }
+    },
+    "cvss_info": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "version",
+        "score",
+        "vector",
+        "rating"
+      ],
+      "properties": {
+        "version": {
+          "type": "string"
+        },
+        "score": {
+          "type": "number",
+          "minimum": 0,
+          "maximum": 10
+        },
+        "vector": {
+          "type": "string"
+        },
+        "rating": {
+          "type": "string"
+        }
+      }
+    },
+    "waiver_info": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "reason",
+        "approved_by",
+        "expires_on",
+        "active"
+      ],
+      "properties": {
+        "reason": {
+          "type": "string"
+        },
+        "approved_by": {
+          "type": "string"
+        },
+        "expires_on": {
+          "type": "string"
+        },
+        "active": {
+          "type": "boolean"
+        }
+      }
+    },
     "coverage": {
       "type": "object",
       "additionalProperties": false,
@@ -458,6 +717,38 @@
         },
         "resolution": {
           "$ref": "#/$defs/resolution"
+        },
+        "fingerprint": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "affected_abis": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "cve": {
+          "$ref": "#/$defs/cve_info"
+        },
+        "cvss": {
+          "$ref": "#/$defs/cvss_info"
+        },
+        "waiver": {
+          "$ref": "#/$defs/waiver_info"
+        },
+        "baseline_status": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "enum": [
+            "new",
+            "existing",
+            null
+          ]
         }
       }
     }

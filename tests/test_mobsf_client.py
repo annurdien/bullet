@@ -760,7 +760,7 @@ class TestSecretRedactionAndDistillers(unittest.TestCase):
         for item in distilled["findings"]:
             self.assertEqual(set(item.keys()), required_keys)
             self.assertEqual(item["source_tool"], "mobsf")
-            self.assertEqual(set(item["location"].keys()), {"file", "symbol", "component"})
+            self.assertEqual(set(item["location"].keys()), {"file", "symbol", "component", "artifact"})
             self.assertIn(item["severity"], {"critical", "high", "medium", "low", "info"})
             layers.add(item["layer"])
             titles.add(item["title"])
@@ -1275,7 +1275,7 @@ class TestMobSFDepthLevels(unittest.TestCase):
         }
         findings = mobsf_client._extract_binary_analysis_findings(raw_report, "ios", ())
         titles = {f["rule_id"]: f["title"] for f in findings}
-        self.assertEqual(titles["mobsf_binary_Binary uses weak encryption"], "Binary uses weak encryption")
+        self.assertEqual(titles["mobsf_binary_binary_uses_weak_encryption"], "Binary uses weak encryption")
         self.assertEqual(titles["mobsf_binary_nx"], "Binary nx check")
 
 

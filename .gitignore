@@ -5,3 +5,13 @@ __pycache__/
 .bullet/
 .env
 .DS_Store
+*.apk
+*.ipa
+*.aab
+*.xapk
+*.apks
+*.har
+*.pdf
+*.keystore
+*.jks
+*.p12
