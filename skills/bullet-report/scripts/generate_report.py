@@ -48,18 +48,18 @@ PALETTE = {
 
 SEVERITY_COLORS = {
     "critical": ("#B42318", "#FDF2F2", "#B42318"),
-    "high": ("#C04A14", "#FFFFFF", "#C04A14"),
-    "medium": ("#9A6700", "#FFFFFF", "#9A6700"),
-    "low": ("#255887", "#FFFFFF", "#255887"),
-    "info": ("#525B6B", "#FFFFFF", "#525B6B"),
+    "high": ("#B5400B", "#FFFFFF", "#B5400B"),
+    "medium": ("#8A5A00", "#FFFFFF", "#8A5A00"),
+    "low": ("#1F4E79", "#FFFFFF", "#1F4E79"),
+    "info": ("#475569", "#FFFFFF", "#475569"),
 }
 
 SEVERITY_RGB = {
     "critical": (0.706, 0.137, 0.094),
-    "high": (0.753, 0.290, 0.078),
-    "medium": (0.604, 0.404, 0.000),
-    "low": (0.145, 0.345, 0.529),
-    "info": (0.322, 0.357, 0.420),
+    "high": (0.710, 0.251, 0.043),
+    "medium": (0.541, 0.353, 0.000),
+    "low": (0.122, 0.306, 0.475),
+    "info": (0.278, 0.333, 0.412),
     "pass": (0.082, 0.439, 0.239),
     "slate": (0.078, 0.090, 0.122),
     "muted": (0.373, 0.400, 0.459),
@@ -872,9 +872,9 @@ def _release_verdict(posture: dict[str, Any]) -> tuple[str, str]:
     if oc.get("critical", 0) > 0:
         return ("Hold Release", "#B42318")
     if oc.get("high", 0) > 0:
-        return ("Conditional Release", "#C04A14")
+        return ("Conditional Release", "#B5400B")
     if oc.get("medium", 0) > 0:
-        return ("Review Before Release", "#9A6700")
+        return ("Review Before Release", "#8A5A00")
     return ("Ready for Release", "#15703D")
 
 
@@ -1114,16 +1114,26 @@ h2 {
   margin: 18px 0 11px 0;
 }
 .sec-num {
-  color: #14171F;
+  color: #C82829;
   font-weight: 700;
   margin-right: 6px;
 }
 h3 {
   font-size: 10.5pt;
   font-weight: 700;
-  color: #14171F;
+  color: #1D3557;
   margin: 15px 0 6px 0;
 }
+h3.sev-group-heading {
+  font-size: 10.8pt;
+  font-weight: 700;
+  margin: 16px 0 6px 0;
+}
+h3.sev-group-critical { color: #B42318; }
+h3.sev-group-high { color: #B5400B; }
+h3.sev-group-medium { color: #8A5A00; }
+h3.sev-group-low { color: #1F4E79; }
+h3.sev-group-info { color: #475569; }
 p { margin: 0 0 8px 0; }
 ul { margin: 0 0 9px 18px; padding: 0; }
 li { margin-bottom: 3px; }
@@ -1301,7 +1311,7 @@ li { margin-bottom: 3px; }
   display: inline-block;
   min-width: 22px;
   font-weight: 700;
-  color: #14171F;
+  color: #C82829;
 }
 .page-break-before { page-break-before: always; break-before: page; }
 .section-lead { break-after: avoid; page-break-after: avoid; color: #5F6675; font-size: 8.8pt; }
@@ -1414,22 +1424,22 @@ a.toc-link:hover, a.id-link:hover { color: #C82829; text-decoration: underline; 
   white-space: nowrap;
 }
 .sev-critical { color: #B42318; }
-.sev-high { color: #C04A14; }
-.sev-medium { color: #9A6700; }
-.sev-low { color: #255887; }
-.sev-info { color: #525B6B; }
+.sev-high { color: #B5400B; }
+.sev-medium { color: #8A5A00; }
+.sev-low { color: #1F4E79; }
+.sev-info { color: #475569; }
 .status-text {
   font-weight: 500;
   white-space: nowrap;
   color: #4B5563;
 }
 .status-fixed { color: #15703D; font-weight: 700; }
-.status-escalated { color: #9A6700; font-weight: 700; }
+.status-escalated { color: #8A5A00; font-weight: 700; }
 .status-open { color: #4B5563; font-weight: 500; }
 .status-failed { color: #B42318; font-weight: 700; }
-.status-pending { color: #255887; font-weight: 600; }
+.status-pending { color: #1F4E79; font-weight: 600; }
 .finding-entry {
-  margin: 14px 0 18px 0;
+  margin: 16px 0 20px 0;
 }
 .finding-top {
   break-inside: avoid;
@@ -1438,24 +1448,29 @@ a.toc-link:hover, a.id-link:hover { color: #C82829; text-decoration: underline; 
   page-break-after: avoid;
 }
 .finding-title-line {
-  font-size: 10.6pt;
+  font-size: 11pt;
   font-weight: 700;
   color: #14171F;
-  line-height: 1.28;
+  line-height: 1.3;
   padding-bottom: 5px;
-  border-bottom: 1.25px solid #1F2937;
+  border-bottom: 1.5px solid #1F2937;
   overflow-wrap: break-word;
 }
+.finding-sev-critical { color: #B42318; border-bottom-color: #B42318; }
+.finding-sev-high { color: #B5400B; border-bottom-color: #B5400B; }
+.finding-sev-medium { color: #8A5A00; border-bottom-color: #8A5A00; }
+.finding-sev-low { color: #1F4E79; border-bottom-color: #1F4E79; }
+.finding-sev-info { color: #475569; border-bottom-color: #475569; }
 .finding-num {
-  color: #14171F;
-  margin-right: 5px;
+  color: inherit;
+  margin-right: 6px;
 }
 .finding-id-inline {
   font-family: var(--font-mono);
-  font-size: 8.1pt;
+  font-size: 8.4pt;
   font-weight: 700;
-  color: #5F6675;
-  margin-right: 7px;
+  color: #14171F;
+  margin-right: 8px;
 }
 .finding-body { padding: 4px 0 0 0; }
 .finding-spec {
@@ -1501,7 +1516,7 @@ a.toc-link:hover, a.id-link:hover { color: #C82829; text-decoration: underline; 
 .finding-kicker {
   font-size: 8.8pt;
   font-weight: 700;
-  color: #14171F;
+  color: #1D3557;
   margin: 7px 0 2px 0;
 }
 .finding-prose {
@@ -1546,7 +1561,7 @@ pre.evidence, pre.code-box {
 .code-label {
   font-size: 8.8pt;
   font-weight: 700;
-  color: #14171F;
+  color: #1D3557;
   margin: 7px 0 2px 0;
   break-after: avoid;
   page-break-after: avoid;
@@ -1622,9 +1637,9 @@ pre.evidence, pre.code-box {
 .risk-matrix tbody tr:last-child td {
   border-bottom: none;
 }
-.data-table .rm-low { background: #FFFFFF; color: #255887; font-weight: 700; }
-.data-table .rm-medium { background: #FFFFFF; color: #9A6700; font-weight: 700; }
-.data-table .rm-high { background: #FFFFFF; color: #C04A14; font-weight: 700; }
+.data-table .rm-low { background: #FFFFFF; color: #1F4E79; font-weight: 700; }
+.data-table .rm-medium { background: #FFFFFF; color: #8A5A00; font-weight: 700; }
+.data-table .rm-high { background: #FFFFFF; color: #B5400B; font-weight: 700; }
 .data-table .rm-critical { background: #FFFFFF; color: #B42318; font-weight: 700; }
 code {
   font-family: var(--font-mono);
@@ -2724,7 +2739,7 @@ def _render_findings_section_html(
         group = [f for f in active if str(f.get("severity") or "info").lower() == sev]
         if not group:
             continue
-        blocks.append(f'<h3>{_esc(sev.title())} Severity ({len(group)})</h3>')
+        blocks.append(f'<h3 class="sev-group-heading sev-group-{sev}">{_esc(sev.title())} Severity ({len(group)})</h3>')
         for f in group:
             finding_idx += 1
             f_num = f"{sec_base}.{finding_idx}"
@@ -2839,7 +2854,7 @@ def _render_findings_section_html(
             card_html = (
                 f'<article class="finding-entry" id="finding-{_esc(fid)}">'
                 '<div class="finding-top">'
-                f'<div class="finding-title-line"><span class="finding-num">{_esc(f_num)}</span> <span class="finding-id-inline">{_esc(fid)}</span>{_esc(_clean_display_title(str(f.get("title") or "")))}</div>'
+                f'<div class="finding-title-line finding-sev-{sev}"><span class="finding-num">{_esc(f_num)}</span> <span class="finding-id-inline">{_esc(fid)}</span>{_esc(_clean_display_title(str(f.get("title") or "")))}</div>'
                 '<table class="finding-spec">'
                 f'<tr><th>Severity</th><td>{_severity_badge_html(sev)}</td>'
                 f'<th>Status</th><td>{_status_badge_html(res_status)}</td></tr>'
