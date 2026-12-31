@@ -482,6 +482,45 @@ class TestGenerateReport(unittest.TestCase):
             self.assertEqual(fetcher("data:image/png;base64,AA=="), {"string": b"ok"})  # type: ignore[misc]
             self.assertTrue(out_pdf.exists())
 
+    def test_weasyprint_70_url_fetcher_subclass_blocks_non_data_and_exposes_flag(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            out_pdf = Path(tmp) / "wp70.pdf"
+            captured: dict[str, object] = {}
+
+            class _FakeURLFetcher:
+                def __init__(self) -> None:
+                    self._fail_on_errors = False
+
+                def fetch(self, url: str, headers=None):
+                    return {"string": b"fetched", "url": url, "headers": headers}
+
+                def __call__(self, url: str):
+                    return self.fetch(url)
+
+            class _FakeHTML:
+                def __init__(self, string: str, base_url=None, url_fetcher=None) -> None:
+                    captured["url_fetcher"] = url_fetcher
+
+                def write_pdf(self, target: str) -> None:
+                    Path(target).write_bytes(b"%PDF-1.4\n1 0 obj << /Type /Page >> endobj\n%%EOF\n")
+
+            fake_urls = type("FakeURLs", (), {"URLFetcher": _FakeURLFetcher})()
+            fake_wp = type("FakeWeasyPrint70", (), {"HTML": _FakeHTML, "urls": fake_urls})()
+            with mock.patch.dict(sys.modules, {"weasyprint": fake_wp, "weasyprint.urls": fake_urls}):
+                self.mod._render_with_weasyprint("<html></html>", out_pdf)
+
+            fetcher = captured["url_fetcher"]
+            self.assertIsInstance(fetcher, _FakeURLFetcher)
+            self.assertTrue(hasattr(fetcher, "_fail_on_errors"))
+            self.assertFalse(fetcher._fail_on_errors)  # type: ignore[union-attr]
+            self.assertEqual(fetcher("data:image/png;base64,AA==")["string"], b"fetched")  # type: ignore[misc]
+            self.assertEqual(fetcher.fetch("data:image/png;base64,AA==")["string"], b"fetched")  # type: ignore[union-attr]
+            for bad in ("http://evil.example/x.png", "https://evil.example/y.css", "file:///etc/passwd"):
+                with self.assertRaises(ValueError):
+                    fetcher(bad)  # type: ignore[misc]
+                with self.assertRaises(ValueError):
+                    fetcher.fetch(bad)  # type: ignore[union-attr]
+
     def test_stdlib_oversized_finding_card_paginates_above_footer_floor(self) -> None:
         long_evidence = "\n".join(
             f"evidence_line_{idx:03d}: sample redacted payload entry for pagination check"

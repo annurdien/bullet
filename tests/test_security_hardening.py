@@ -119,10 +119,19 @@ class TestSecurityHardening(unittest.TestCase):
 
     def test_weasyprint_url_fetcher_blocks_non_data_schemes(self) -> None:
         fetcher = self.report._make_safe_weasyprint_url_fetcher(lambda u, *a, **k: u)
+        self.assertTrue(hasattr(fetcher, "_fail_on_errors"))
         for bad in ("http://example.com/a.css", "https://example.com/b.png", "file:///etc/passwd", "ftp://evil/x"):
             with self.assertRaises(ValueError):
                 fetcher(bad)
         self.assertEqual(fetcher("data:image/png;base64,AAAA"), "data:image/png;base64,AAAA")
+
+        no_default = self.report._make_safe_weasyprint_url_fetcher(None)
+        self.assertTrue(hasattr(no_default, "_fail_on_errors"))
+        decoded = no_default("data:image/png;base64,AA==")
+        self.assertEqual(decoded, {"string": b"\x00", "mime_type": "image/png"})
+        for bad in ("http://example.com/a.css", "https://example.com/b.png", "file:///etc/passwd"):
+            with self.assertRaises(ValueError):
+                no_default(bad)
 
     def test_verify_fix_build_cmd_rejects_injection(self) -> None:
         for bad_cmd in (

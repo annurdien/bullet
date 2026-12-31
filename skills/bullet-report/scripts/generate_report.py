@@ -20,7 +20,7 @@ import sys
 import tempfile
 import textwrap
 from typing import Any, Optional, Sequence
-from urllib.parse import urlparse
+from urllib.parse import unquote_to_bytes, urlparse
 import xml.etree.ElementTree as ET
 
 
@@ -3886,25 +3886,84 @@ def _validate_pdf_file(out_pdf: Path) -> tuple[int, int]:
     return page_count, len(pdf_bytes)
 
 
+def _assert_data_uri(url: str) -> None:
+    parsed = urlparse(str(url or "").strip())
+    scheme = parsed.scheme.lower()
+    if scheme != "data":
+        raise ValueError(f"Blocked non-data URI in PDF renderer: scheme={scheme or 'none'}")
+
+
+def _decode_data_uri(url: str) -> dict[str, Any]:
+    raw = str(url or "").strip()
+    _assert_data_uri(raw)
+    if "," not in raw:
+        raise ValueError("Malformed data URI in PDF renderer")
+    header, payload = raw[5:].split(",", 1)
+    parts = [p.strip() for p in header.split(";") if p.strip()]
+    is_base64 = bool(parts and parts[-1].lower() == "base64")
+    if is_base64:
+        parts = parts[:-1]
+    mime_type = parts[0] if parts else "text/plain"
+    if is_base64:
+        data = base64.b64decode(payload)
+    else:
+        data = unquote_to_bytes(payload)
+    return {"string": data, "mime_type": mime_type}
+
+
 def _make_safe_weasyprint_url_fetcher(default_fetcher: Any):
     def _safe_url_fetcher(url: str, *args: Any, **kwargs: Any) -> Any:
-        parsed = urlparse(str(url or "").strip())
-        scheme = parsed.scheme.lower()
-        if scheme != "data":
-            raise ValueError(f"Blocked non-data URI in PDF renderer: scheme={scheme or 'none'}")
+        _assert_data_uri(url)
         if default_fetcher is None:
-            raise ValueError("No default URL fetcher available for data URI")
+            return _decode_data_uri(url)
         return default_fetcher(url, *args, **kwargs)
 
+    # WeasyPrint 70+ reads url_fetcher._fail_on_errors directly on fetch exceptions.
+    _safe_url_fetcher._fail_on_errors = False  # type: ignore[attr-defined]
     return _safe_url_fetcher
+
+
+def _build_weasyprint_url_fetcher(weasyprint_mod: Any) -> Any:
+    url_fetcher_cls = getattr(weasyprint_mod, "URLFetcher", None)
+    wp_urls = None
+    if url_fetcher_cls is None:
+        try:
+            import weasyprint.urls as wp_urls  # type: ignore[import-not-found]
+            url_fetcher_cls = getattr(wp_urls, "URLFetcher", None)
+        except Exception:
+            wp_urls = None
+
+    if isinstance(url_fetcher_cls, type):
+        has_fetch = hasattr(url_fetcher_cls, "fetch")
+
+        class _DataOnlyURLFetcher(url_fetcher_cls):  # type: ignore[valid-type, misc]
+            def __init__(self, *args: Any, **kwargs: Any) -> None:
+                super().__init__(*args, **kwargs)
+                if not hasattr(self, "_fail_on_errors"):
+                    self._fail_on_errors = False
+
+            if has_fetch:
+                def fetch(self, url: str, *args: Any, **kwargs: Any) -> Any:
+                    _assert_data_uri(url)
+                    return super().fetch(url, *args, **kwargs)
+
+            def __call__(self, url: str, *args: Any, **kwargs: Any) -> Any:
+                _assert_data_uri(url)
+                return super().__call__(url, *args, **kwargs)
+
+        return _DataOnlyURLFetcher()
+
+    default_fetcher = getattr(weasyprint_mod, "default_url_fetcher", None)
+    if default_fetcher is None and wp_urls is not None:
+        default_fetcher = getattr(wp_urls, "default_url_fetcher", None)
+    return _make_safe_weasyprint_url_fetcher(default_fetcher)
 
 
 def _render_with_weasyprint(html_content: str, out_pdf: Path) -> None:
     import weasyprint  # type: ignore[import-not-found]
     out_resolved = out_pdf.resolve()
     out_resolved.parent.mkdir(parents=True, exist_ok=True)
-    default_fetcher = getattr(weasyprint, "default_url_fetcher", None)
-    safe_fetcher = _make_safe_weasyprint_url_fetcher(default_fetcher)
+    safe_fetcher = _build_weasyprint_url_fetcher(weasyprint)
     weasyprint.HTML(string=html_content, base_url=None, url_fetcher=safe_fetcher).write_pdf(str(out_resolved))
 
 
