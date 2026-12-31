@@ -63,7 +63,7 @@ group_penalty = min(2 * top_weight, sum(weight_i * factor_i))
 score         = max(0, min(100, 100 - round(sum(group_penalty))))
 ```
 
-Release recommendation (`_release_verdict()`) aligns directly with Track 1: `Hold Release` for confirmed Critical or Grade `D`/`F`; `Conditional Release` for confirmed High or Grade `C`; `Review Before Release` for confirmed Medium or pending Critical/High; `Ready for Release` otherwise.
+Release recommendation (`_release_verdict()`) aligns directly with Track 1: `Hold Release` for confirmed Critical or Grade `D`/`F`; `Conditional Release` for confirmed High or Grade `C`; `Review Before Release` for confirmed or pending Medium+ items; `Ready for Release` otherwise.
 
 Cover titles match actual coverage: `"Mobile Penetration Testing Report"` when dynamic testing ran, and `"Mobile Security Assessment Report"` for static-only runs.
 

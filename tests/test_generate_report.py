@@ -929,7 +929,7 @@ class TestGenerateReport(unittest.TestCase):
         loc_html = self.mod.render_html_report(loc_doc, profile="full")
         self.assertIn('class="loc-cell"', loc_html)
         self.assertIn(
-            "app/<wbr>src/<wbr>main/<wbr>AndroidManifest.xml:12 |<wbr>component=Broadcast Receiver, <wbr>com.example.pkg.Receiver, <wbr>Permission: &lt;script&gt;x&lt;/<wbr>script&gt;",
+            "app/<wbr>src/<wbr>main/<wbr>AndroidManifest.xml:12 | <wbr>component=Broadcast Receiver, <wbr>com.example.pkg.Receiver, <wbr>Permission: &lt;script&gt;x&lt;/<wbr>script&gt;",
             loc_html,
         )
         self.assertNotIn("<script>x</script>", loc_html)
@@ -1202,9 +1202,14 @@ class TestGenerateReport(unittest.TestCase):
         self.assertEqual(posture["score"], 91)
         self.assertEqual(posture["grade"], "A")
         self.assertLess(posture["verification_coverage_pct"], 100.0)
-        # Verdict warns on pending critical/high.
+        # Verdict warns on pending critical/high/medium (never false Ready for Release).
         verdict, _ = self.mod._release_verdict(posture)
         self.assertEqual(verdict, "Review Before Release")
+
+        pend_med_doc = _make_document([
+            _make_finding("BLT-PM1", severity="medium", triage_status="untriaged"),
+        ])
+        self.assertEqual(self.mod._release_verdict(self.mod.compute_risk_posture(pend_med_doc))[0], "Review Before Release")
 
         # Unified verdict must NEVER return Conditional Release on Grade F.
         f_doc = _make_document([

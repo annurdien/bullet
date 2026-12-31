@@ -151,7 +151,24 @@ def _format_platforms(platforms: Sequence[Any]) -> str:
 
 
 def _clean_display_title(title: str) -> str:
-    return re.sub(r"(?i)^([A-Za-z]{3,})\s+\1\b", r"\1", str(title or "").strip())
+    cleaned = re.sub(r"(?i)^([A-Za-z]{3,})\s+\1\b", r"\1", str(title or "").strip())
+    return re.sub(r"\bMACHO\b", "Mach-O", cleaned)
+
+
+def _format_target_scope_text(doc: dict[str, Any]) -> str:
+    artifacts = doc.get("artifacts") or []
+    if isinstance(artifacts, list) and artifacts:
+        parts = []
+        for art in artifacts[:4]:
+            if not isinstance(art, dict):
+                continue
+            name = str(art.get("name") or art.get("path") or "").strip()
+            sha = str(art.get("sha256") or "").strip()
+            if name:
+                parts.append(f"{name} ({sha[:12]})" if sha else name)
+        if parts:
+            return "; ".join(parts)
+    return _display_target(doc.get("target") or "")
 
 CSP_POLICY = "default-src 'none'; style-src 'unsafe-inline'; img-src data:;"
 
@@ -846,11 +863,18 @@ def compute_cvss(finding: dict[str, Any]) -> Optional[dict[str, Any]]:
     computed = _score_cvss31_vector(vector)
     if computed is None:
         return None
+    rating = _cvss_rating(computed)
+    # Keep estimated baselines consistent with the finding's assigned severity band.
+    if rating.lower() != sev and sev in _CVSS_BASELINE_BY_SEVERITY:
+        alt_vec = _CVSS_BASELINE_BY_SEVERITY[sev]
+        alt_score = _score_cvss31_vector(alt_vec)
+        if alt_score is not None:
+            vector, computed, rating = alt_vec, alt_score, _cvss_rating(alt_score)
     return {
         "version": "3.1",
         "score": round(computed, 1),
         "vector": vector,
-        "rating": _cvss_rating(computed),
+        "rating": rating,
         "source": "estimated",
     }
 
@@ -1054,7 +1078,7 @@ def _default_executive_summary(
     cc = posture.get("confirmed_counts") or oc
     pc = posture.get("pending_counts") or {"critical": 0, "high": 0, "medium": 0, "low": 0, "info": 0, "total": 0}
     rc = posture["resolved_counts"]
-    platforms = ", ".join(doc.get("platforms_detected") or []) or "unspecified platform"
+    platforms = _format_platforms(doc.get("platforms_detected") or [])
     mode = str(doc.get("input_mode") or "source")
 
     if oc["total"] == 0:
@@ -1122,7 +1146,7 @@ def _release_verdict(posture: dict[str, Any]) -> tuple[str, str]:
         return ("Hold Release", "#B42318")
     if cc.get("high", 0) > 0 or grade == "C":
         return ("Conditional Release", "#B5400B")
-    if cc.get("medium", 0) > 0 or pc.get("critical", 0) > 0 or pc.get("high", 0) > 0:
+    if cc.get("medium", 0) > 0 or pc.get("critical", 0) > 0 or pc.get("high", 0) > 0 or pc.get("medium", 0) > 0:
         return ("Review Before Release", "#8A5A00")
     return ("Ready for Release", "#15703D")
 
@@ -2022,19 +2046,7 @@ def _render_cover_html(
         if "(" in ver_display
         else f'{branding["app_name"]} v{ver_display.lstrip("v")}'
     )
-    artifacts = doc.get("artifacts") or []
-    if isinstance(artifacts, list) and artifacts:
-        art_parts = []
-        for art in artifacts[:4]:
-            if not isinstance(art, dict):
-                continue
-            name = str(art.get("name") or art.get("path") or "").strip()
-            sha = str(art.get("sha256") or "").strip()
-            if name:
-                art_parts.append(f"{name} ({sha[:12]})" if sha else name)
-        target_html = f'<code>{_esc("; ".join(art_parts) or _display_target(doc.get("target") or ""))}</code>'
-    else:
-        target_html = f'<code>{_esc(_display_target(doc.get("target") or ""))}</code>'
+    target_html = f'<code>{_esc(_format_target_scope_text(doc))}</code>'
     return (
         '<section class="cover">'
         '<div class="cover-spine"></div>'
@@ -2131,7 +2143,7 @@ def _render_document_control_and_toc_html(
         f'<tr><th>Client</th><td>{_esc(branding["client"])}</td>'
         f'<th>Assessor</th><td>{_esc(branding["assessor"])}</td></tr>'
         f'<tr><th>Platforms / Mode</th><td colspan="3">{_esc(platforms)} / {_esc(_testing_approach_label(mode, doc))}</td></tr>'
-        f'<tr><th>Target Scope</th><td colspan="3"><code>{_esc(_display_target(doc.get("target") or ""))}</code></td></tr>'
+        f'<tr><th>Target Scope</th><td colspan="3"><code>{_esc(_format_target_scope_text(doc))}</code></td></tr>'
         '</table>'
         '<h3>Revision History</h3>'
         '<table class="data-table data-table-compact">'
@@ -2920,10 +2932,16 @@ def _render_findings_index_html(doc: dict[str, Any], sec_num: Optional[str] = No
         sev = str(f.get("severity") or "info").lower()
         review_label = _format_review_status(str((f.get("triage") or {}).get("status") or "untriaged"))
         res_status = str((f.get("resolution") or {}).get("status") or "open")
+        idx_title = _clean_display_title(str(f.get("title") or ""))
+        if "fairplay encrypted" in idx_title.lower():
+            loc_obj = f.get("location") or {}
+            bin_ref = str(loc_obj.get("file") or loc_obj.get("artifact") or "").strip()
+            if bin_ref:
+                idx_title = f"{idx_title} ({Path(bin_ref).name})"
         rows.append(
             "<tr>"
             f'<td class="nowrap"><a class="id-link" href="#finding-{_esc(fid)}"><code>{_esc(fid)}</code></a></td>'
-            f'<td>{_soft_wrap_title_html(_clean_display_title(str(f.get("title") or "")))}</td>'
+            f'<td>{_soft_wrap_title_html(idx_title)}</td>'
             f'<td class="nowrap">{_severity_badge_html(sev)}</td>'
             f'<td class="nowrap">{_esc(_format_platforms([f.get("platform")]) if f.get("platform") else "-")}</td>'
             f'<td class="nowrap"><code>{_esc(f.get("masvs") or "-")}</code></td>'
@@ -3381,7 +3399,7 @@ def _render_findings_section_html(
 
 def _format_location_html(loc: dict[str, Any]) -> str:
     escaped = _esc(_format_location(loc))
-    return escaped.replace(" | ", " |<wbr>").replace("/", "/<wbr>").replace(", ", ", <wbr>")
+    return escaped.replace(" | ", " | <wbr>").replace("/", "/<wbr>").replace(", ", ", <wbr>")
 
 
 def _render_appendices_html(doc: dict[str, Any]) -> str:

@@ -1,0 +1,83 @@
+name: Bullet CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ["3.9", "3.12"]
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Python ${{ matrix.python-version }}
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+
+      - name: Check synced skill assets
+        run: python3 scripts/sync_skills.py --check
+
+      - name: Run unit, schema, isolation, and antislop tests
+        run: python3 -m unittest discover -s tests -v
+
+      - name: Install Semgrep and WeasyPrint (Python 3.12)
+        if: matrix.python-version == '3.12'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libpango-1.0-0 libpangoft2-1.0-0 libcairo2 libgdk-pixbuf-2.0-0
+          python3 -m pip install --upgrade semgrep weasyprint
+
+      - name: Validate Semgrep packs and fixtures
+        if: matrix.python-version == '3.12'
+        run: |
+          semgrep --validate --metrics=off --config skills/bullet-audit/assets/semgrep/android.yaml
+          semgrep --validate --metrics=off --config skills/bullet-audit/assets/semgrep/ios.yaml
+          semgrep --validate --metrics=off --config skills/bullet-audit/assets/semgrep/flutter.yaml
+          semgrep --validate --metrics=off --config skills/bullet-audit/assets/semgrep/react-native-capacitor.yaml
+          semgrep --test --config skills/bullet-audit/assets/semgrep/android.yaml tests/semgrep_fixtures/android_fixtures.java
+          semgrep --test --config skills/bullet-audit/assets/semgrep/ios.yaml tests/semgrep_fixtures/ios_fixtures.swift
+          semgrep --test --config skills/bullet-audit/assets/semgrep/flutter.yaml tests/semgrep_fixtures/flutter_fixtures.dart
+          semgrep --test --config skills/bullet-audit/assets/semgrep/react-native-capacitor.yaml tests/semgrep_fixtures/rn_fixtures.jsx
+
+      - name: Smoke test live WeasyPrint PDF outlines
+        if: matrix.python-version == '3.12'
+        run: |
+          python3 - <<'PY'
+          import json, tempfile
+          from pathlib import Path
+          import sys
+          sys.path.insert(0, "skills/bullet-report/scripts")
+          import generate_report as gr
+          with tempfile.TemporaryDirectory() as tmp:
+              fp = Path(tmp) / "findings.json"
+              pdf = Path(tmp) / "out.pdf"
+              fp.write_text(json.dumps({
+                  "schema_version": "1.1.0",
+                  "generated_at": "2026-12-31T00:00:00Z",
+                  "target": "sample.apk",
+                  "platforms_detected": ["android"],
+                  "input_mode": "binary",
+                  "coverage": {"mobsf_static": False, "mobsf_dynamic": False, "local_static_tools": ["binary_inspect"], "local_dynamic_tools": [], "gaps": []},
+                  "summary": {"total_open": 1, "by_severity": {"critical": 0, "high": 1, "medium": 0, "low": 0, "info": 0}, "by_fixability": {"tier-1-auto": 1, "tier-2-guided": 0, "tier-3-human": 0, "binary-only-advisory": 0}, "false_positives": 0, "verified_fixed": 0, "escalated": 0},
+                  "findings": [{
+                      "id": "BLT-0001", "title": "Cleartext traffic enabled", "severity": "high", "confidence": "high",
+                      "platform": "android", "layer": "config", "masvs": "MASVS-NETWORK-1", "maswe": "MASWE-0026",
+                      "mastg": ["MASTG-TEST-0235"], "cwe": "CWE-319", "rule_id": "test-cleartext",
+                      "source_tools": ["binary_inspect"], "location": {"file": "AndroidManifest.xml", "start_line": 10},
+                      "evidence": "usesCleartextTraffic=true", "triage": {"status": "confirmed", "rationale": "Confirmed"},
+                      "fixability": "tier-1-auto", "remediation": {"summary": "Disable cleartext.", "reference_doc": "references/remediation-android.md", "verification_hint": "Rescan"},
+                      "resolution": {"status": "open", "files_modified": [], "verified_at": None, "verification_evidence": None}
+                  }]
+              }), encoding="utf-8")
+              res = gr.generate_pdf_report(fp, pdf, engine="weasyprint", strict_copy=True)
+              data = pdf.read_bytes()
+              assert res["engine_used"] == "weasyprint"
+              assert data.startswith(b"%PDF-") and b"/Outlines" in data
+          PY

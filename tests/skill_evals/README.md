@@ -1,11 +1,12 @@
 # Bullet Skill Pressure Evaluations
 
-This directory holds RED-GREEN-REFACTOR pressure-test suites for all three Bullet skills. Static unit tests verify scripts, links, schemas, and copy linting, while these scenarios verify agent behavior under combined deadline, authority, convenience, and exhaustion pressures.
+This directory holds RED-GREEN-REFACTOR pressure-test suites for all four Bullet skills. Static unit tests verify scripts, links, schemas, and copy linting, while these scenarios verify agent behavior under combined deadline, authority, convenience, and exhaustion pressures.
 
 ## Scenario Suites
 
 | Skill | Scenarios File | Core Gates Tested |
 | --- | --- | --- |
+| `bullet-setup` | [setup-pressure-scenarios.md](setup-pressure-scenarios.md) | Dry-run approval gate, loopback-only MobSF binding, `chmod 600` `.env`, Kiri/Podman recommendation on macOS, honest readiness reporting |
 | `bullet-audit` | [audit-pressure-scenarios.md](audit-pressure-scenarios.md) | MobSF gate and fallback confirmation, two-pass triage, deprecated crypto avoidance, dynamic authorization, `.gitignore` hygiene, secret redaction |
 | `bullet-resolve` | [resolve-pressure-scenarios.md](resolve-pressure-scenarios.md) | Triage and source gates, clean-tree precheck, Tier 2 approval, Tier 3 escalation, snapshot and rescan loop, honest verification statuses |
 | `bullet-report` | [report-pressure-scenarios.md](report-pressure-scenarios.md) | Dual-voice separation, antislop copy rules, evidence-only metrics, mandatory `--strict-copy`, 4-part `finding_notes`, PDF and `engine_used` verification |

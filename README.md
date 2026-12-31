@@ -30,7 +30,7 @@ Bullet follows `agentskills.io` (Antigravity, Claude Code, OpenAI Codex, Gemini 
 | Skill | What it does |
 | --- | --- |
 | [`bullet-setup`](skills/bullet-setup/SKILL.md) | Checks your machine, installs approved open-source tools (`--dry-run` first), recommends Kiri on macOS if Docker is missing, and starts local MobSF on `127.0.0.1:8000`. |
-| [`bullet-audit`](skills/bullet-audit/SKILL.md) | Runs MobSF, binary inspection, CycloneDX SBOM + CVE scans (Syft, Grype, Trivy, OSV, `cve-bin-tool`), 69 Semgrep and taint rules, `jadx`+Semgrep, Meta Mariana Trench, Quark-Engine, optional Ostorlab OXO, and attack-chain correlation. |
+| [`bullet-audit`](skills/bullet-audit/SKILL.md) | Runs MobSF, binary inspection, CycloneDX SBOM + CVE scans (Syft, Grype, Trivy, OSV, `cve-bin-tool`), 90 Semgrep and taint rules, `jadx`+Semgrep, Meta Mariana Trench, Quark-Engine, optional Ostorlab OXO, and attack-chain correlation. |
 | [`bullet-resolve`](skills/bullet-resolve/SKILL.md) | Patches confirmed source issues through a 3-tier safety gate with file snapshots, build and rescan checks, and auto-revert on failure. Never repacks binaries or auto-commits. |
 | [`bullet-report`](skills/bullet-report/SKILL.md) | Turns `.bullet/bullet-findings.json` into a PDF report (`full`, `executive`, or `compliance`) with attack chains, CVE tables, deterministic risk scoring, plain-English dual-voice copy, and `--strict-copy` antislop checks. |
 
@@ -54,7 +54,7 @@ Start MobSF locally on loopback:
 python3 skills/bullet-setup/scripts/setup_env.py mobsf-up --env-file .env
 ```
 
-On macOS without Docker, `bullet-setup` recommends Kiri (`brew install --cask kiri`). MobSF binds strictly to `127.0.0.1:8000` with a `chmod 600` `.env` file, and `bullet-audit` falls back to local CLI tools when you confirm MobSF is off. See [docker-compose.mobsf.yml](docker-compose.mobsf.yml) and [mobsf-setup.md](skills/bullet-audit/references/mobsf-setup.md) for manual setup.
+On macOS without Docker, `bullet-setup` recommends Kiri (`brew install --cask libracoder/kiri/kiri`). MobSF binds strictly to `127.0.0.1:8000` with a `chmod 600` `.env` file, and `bullet-audit` falls back to local CLI tools when you confirm MobSF is off. See [docker-compose.mobsf.yml](docker-compose.mobsf.yml) and [mobsf-setup.md](skills/bullet-audit/references/mobsf-setup.md) for manual setup.
 
 ## Safety rules
 
@@ -71,7 +71,7 @@ Run the offline unit, schema, isolation, link, and antislop checks:
 python3 -m unittest discover -s tests -v
 ```
 
-For agent pressure scenarios, see [tests/skill_evals/README.md](tests/skill_evals/README.md).
+For headless CI runs, use [scripts/bullet_ci.py](scripts/bullet_ci.py) (`--target`, `--out-dir`, `--level`, `--fail-on`, `--sarif`, `--pdf`, `--csv`, `--md`). For agent pressure scenarios, see [tests/skill_evals/README.md](tests/skill_evals/README.md).
 
 ## License
 
