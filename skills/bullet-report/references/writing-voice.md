@@ -26,7 +26,7 @@ Let me know if, I'd be happy to help, Would you like me to, You're welcome
 - **No unreplaced placeholders.** Remove unreplaced template markers before delivery:
 
 ```text
-TBD, Lorem ipsum, [INSERT ...]
+TBD, TODO, FIXME, XXX, Lorem ipsum, [INSERT ...], {{...}}
 ```
 - **No stiff, high-register jargon.** Write plain, everyday words instead of heavy phrasing caught by the linter:
 
@@ -123,7 +123,7 @@ Short sentences win. Explain any security acronym in one plain phrase the first 
 }
 ```
 
-Optional finding metadata (`difficulty`, `likelihood`, `cvss_score`, `cvss_vector`, `reproduction_steps`, `references`) is shown only when supplied. Leave CVSS fields empty unless you actually calculated the score and vector from verified facts. Never invent ratings, scores, or citations.
+Optional finding metadata (`difficulty`, `likelihood`, `cvss_score`, `cvss_vector`, `reproduction_steps`, `references`) is shown only when supplied. Leave CVSS fields empty unless you verified them; when omitted, `generate_report.py` falls back to explicit `finding.cvss`/`finding.cve` metadata or a clearly labeled `estimated` CVSS v3.1 baseline. Never fabricate counts, dates, or citations. Under `--strict-copy`, `validate_narrative_consistency()` also rejects explicit score or critical/high count contradictions against measured posture.
 
 ## 3. Leadership and Business Voice (`assessment_overview`, `key_decisions`)
 

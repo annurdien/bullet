@@ -36,6 +36,10 @@ Flag reference:
 - `--out` *(required)*: destination PDF file path.
 - `--profile`: `full`, `executive`, or `compliance` (default: `full`).
 - `--narrative`: optional JSON overlay containing plain-English copy (`assessment_overview` or legacy `executive_summary`, `key_decisions`, `positive_controls`, `revision_history`, `roadmap`, `finding_notes` with optional `business_impact`, `code_example`, `difficulty`, `likelihood`, `cvss_score`, `cvss_vector`, `reproduction_steps`, and `references`). See `writing-voice.md`.
+- `--baseline`: optional previous `.bullet/bullet-findings.json` to render a Retest Delta and Attestation section (`new`, `fixed`, `still_open`, `regressed`, and score delta).
+- `--export-csv`: optional path for a formula-safe, secret-redacted CSV export.
+- `--export-sarif`: optional path for a GitHub Code Scanning SARIF 2.1.0 export.
+- `--export-md`: optional path for a clean Markdown summary export.
 - `--client`: client or organization name displayed on the cover (default when omitted: `Unspecified Client`).
 - `--app-name`: application display name (default: target directory/artifact basename).
 - `--app-version`: version string such as `4.2.1 (4210)` (default: `Not specified`).
@@ -47,14 +51,23 @@ Flag reference:
 - `--strict-copy`: fail with a non-zero exit code if the built-in antislop copy linter finds violations in `--narrative` or branding fields.
 - `--no-antislop-check`: skip antislop copy linting (use only when rendering owner-supplied legal boilerplate that cannot be edited).
 
-## 3. Risk Score and Grade Formula
+## 3. Two-Track Risk Score, Grade Formula, and CVSS v3.1
 
-`compute_risk_posture()` in `generate_report.py` calculates the score deterministically from **open, confirmed/untriaged/needs_manual_check** findings (`false_positive`, `verified_fixed`, and `wont_fix` findings are excluded from open penalty counts):
+`compute_risk_posture()` in `generate_report.py` separates confirmed risk from pending review items:
+
+- **Track 1 (Confirmed Score):** Counts only open **confirmed** findings (excluding `false_positive`, `verified_fixed`, `wont_fix`, and active `.bulletignore` waivers). Findings are grouped by `(rule_id, masvs)` with diminishing-return factors (`1.0`, `0.5`, `0.25`, `0.1`, capped at `2.0x` the group's top severity weight) so repeated native-library flags do not drown out unique bugs.
+- **Track 2 (Pending Verification):** Reports `needs_manual_check` and `untriaged` items separately alongside `verification_coverage_pct` without distorting the confirmed score.
 
 ```text
-penalty = (critical * 25) + (high * 12) + (medium * 5) + (low * 2) + (info * 0)
-score   = max(0, min(100, 100 - penalty))
+group_penalty = min(2 * top_weight, sum(weight_i * factor_i))
+score         = max(0, min(100, 100 - round(sum(group_penalty))))
 ```
+
+Release recommendation (`_release_verdict()`) aligns directly with Track 1: `Hold Release` for confirmed Critical or Grade `D`/`F`; `Conditional Release` for confirmed High or Grade `C`; `Review Before Release` for confirmed Medium or pending Critical/High; `Ready for Release` otherwise.
+
+Cover titles match actual coverage: `"Mobile Penetration Testing Report"` when dynamic testing ran, and `"Mobile Security Assessment Report"` for static-only runs.
+
+`compute_cvss()` computes deterministic CVSS v3.1 scores using explicit `finding.cvss` first, then `finding.cve` CVSS metadata, then a baseline MASWE/severity vector clearly marked `estimated`. Narrative `finding_notes` values always take precedence when supplied.
 
 Grade thresholds:
 
@@ -79,7 +92,7 @@ Never override or hand-edit scores inside narrative text. Always quote the exact
 
 - **Secret re-redaction:** All finding fields, branding fields, and narrative text pass through `redact_secrets()` before HTML or PDF rendering.
 - **Strict HTML escaping & CSP:** All dynamic values are escaped and HTML embeds `<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; img-src data:;">`, preventing malicious strings inside audited APKs/IPAs from executing script or loading remote resources.
-- **Hardened subprocess flags:** Headless Chromium runs with `--headless --disable-gpu --no-pdf-header-footer` and an isolated temporary user data directory (`60`s timeout). `wkhtmltopdf` runs with `--disable-javascript --disable-external-links --disable-local-file-access` (`60`s timeout).
+- **Hardened renderer:** WeasyPrint runs with a blocking `url_fetcher` allowing `data:` URIs only (`http://`, `https://`, and `file://` are rejected). Headless Chromium runs with `--headless --disable-gpu --no-pdf-header-footer` and an isolated temporary user data directory (`60`s timeout). `wkhtmltopdf` runs with `--disable-javascript --disable-external-links --disable-local-file-access` (`60`s timeout). CSS emits `bookmark-level` PDF `/Outlines` and TOC `target-counter` page numbers.
 - **Typography and print styling:** Offline consulting print system modeled on published penetration test reports: full-bleed `#0B0D11` dark cover with a left `#C82829` spine and white `bullet-logo-without-word.png` mark, clean `#FFFFFF` interior pages, plain numbered headings (`1.`, `6.1`), horizontal-rule tables with white headers, bold colored severity text (no pills, dots, tinted headers, KPI strips, or inline SVG charts), pairing `Helvetica Neue` (with `Helvetica`, `Liberation Sans`, `Arial` fallbacks) with `Menlo` for IDs, paths, CVSS vectors, and `#F9FAFB` framed code and evidence blocks. Zero remote webfont fetches.
 - **Output validation:** Confirms the PDF exists, begins with `%PDF-`, and contains at least one page (`/Type /Page`).
 

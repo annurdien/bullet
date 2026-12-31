@@ -5,10 +5,13 @@ from __future__ import annotations
 
 import argparse
 import base64
+import csv
 from dataclasses import dataclass
 import hashlib
 import html
+import importlib.util
 import json
+import math
 from pathlib import Path
 import re
 import shutil
@@ -17,7 +20,26 @@ import sys
 import tempfile
 import textwrap
 from typing import Any, Optional, Sequence
+from urllib.parse import urlparse
 import xml.etree.ElementTree as ET
+
+
+def _load_security_helper():
+    helper_path = Path(__file__).resolve().parent / "_bullet_security.py"
+    mod_name = "bullet_report_security_helper"
+    existing = sys.modules.get(mod_name)
+    if existing is not None:
+        return existing
+    spec = importlib.util.spec_from_file_location(mod_name, helper_path)
+    if spec is None or spec.loader is None:
+        raise RuntimeError(f"Unable to load security helper: {helper_path}")
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules[mod_name] = mod
+    spec.loader.exec_module(mod)
+    return mod
+
+
+_bsec = _load_security_helper()
 
 VALID_PROFILES = ("full", "executive", "compliance")
 VALID_ENGINES = ("auto", "weasyprint", "chromium", "wkhtmltopdf", "stdlib")
@@ -188,7 +210,9 @@ _BUZZWORD_RE = re.compile(
     r"delve\w*|seamless\w*|robust\w*|holistic\w*|"
     r"cutting[- ]edge|next[- ]generation|revolutionary|"
     r"game[- ]changer|testament|tapestry|"
-    r"rapidly evolving|threat landscape|peace of mind|"
+    r"rapidly evolving|ever[- ]evolving|threat landscape|peace of mind|"
+    r"in today['\u2019]s digital|it is worth noting|it['\u2019]s worth noting|"
+    r"foster a culture|paramount|beacon|embark\w*|"
     r"at its core|let['\u2019]?s dive in|in conclusion"
     r")\b"
 )
@@ -214,7 +238,7 @@ _CHATBOT_RE = re.compile(
     r")"
 )
 _PLACEHOLDER_RE = re.compile(
-    r"(?i)(?:\bTBD\b|\blorem ipsum\b|\[INSERT[^\]]*\])"
+    r"(?i)(?:\bTBD\b|\bTODO\b|\bFIXME\b|\bXXX\b|\blorem ipsum\b|\[INSERT[^\]]*\]|\{\{[^}]+\}\})"
 )
 _EMOJI_CHAR_CLASS = r"[\U0001F300-\U0001FAFF\U00002600-\U000027BF\U00002B50]"
 _EMOJI_HEADING_RE = re.compile(
@@ -252,52 +276,8 @@ def _is_already_redacted(text: str, end_pos: int, candidate: str) -> bool:
 
 
 def redact_secrets(text: str) -> str:
-    """Redact credentials, tokens, JWTs, PEM blocks, XML secret entries, and KV secrets."""
-    if not text:
-        return ""
-    result = _PEM_RE.sub(lambda m: _mask_secret(m.group(0)), str(text))
-
-    for pattern in _PREFIX_SECRET_RES:
-        def _replace_prefix(match: re.Match[str]) -> str:
-            val = match.group(0)
-            if _is_already_redacted(match.string, match.end(), val):
-                return val
-            return _mask_secret(val)
-
-        result = pattern.sub(_replace_prefix, result)
-
-    def _replace_bearer(match: re.Match[str]) -> str:
-        prefix, val = match.group(1), match.group(2)
-        if _is_already_redacted(match.string, match.end(), val):
-            return match.group(0)
-        return f"{prefix}{_mask_secret(val)}"
-
-    result = _BEARER_RE.sub(_replace_bearer, result)
-
-    def _replace_kv(match: re.Match[str]) -> str:
-        key, sep, dq_val, dq_close, sq_val, sq_close, uq_val = match.groups()
-        if dq_val is not None:
-            quote, val, close_quote = '"', dq_val, dq_close
-        elif sq_val is not None:
-            quote, val, close_quote = "'", sq_val, sq_close
-        else:
-            quote, val, close_quote = "", uq_val, ""
-        stripped = val.strip()
-        if not stripped:
-            return match.group(0)
-        if _EXACT_REDACTED_RE.match(stripped) or (
-            (not quote or close_quote) and _is_already_redacted(match.string, match.end(), stripped)
-        ):
-            return match.group(0)
-        if stripped.lower() in _IGNORED_KV_VALUES:
-            return match.group(0)
-        if stripped.startswith("${") or stripped.startswith("$"):
-            return match.group(0)
-        return f"{key}{sep}{quote}{_mask_secret(val)}{close_quote}"
-
-    result = _KV_SECRET_RE.sub(_replace_kv, result)
-    result = _redact_xml_secrets(result)
-    return result
+    """Delegate secret redaction to shared _bullet_security helper."""
+    return _bsec.redact_secrets(text)
 
 
 def _redact_xml_secrets(text: str) -> str:
@@ -361,6 +341,27 @@ def _redact_document(document: dict[str, Any]) -> dict[str, Any]:
     ]
     coverage["gaps"] = [redact_secrets(str(g)) for g in (coverage.get("gaps") or [])]
     doc["coverage"] = coverage
+    if isinstance(doc.get("artifacts"), list):
+        doc["artifacts"] = [
+            {k: redact_secrets(str(v)) if isinstance(v, str) else v for k, v in art.items()}
+            for art in doc["artifacts"]
+            if isinstance(art, dict)
+        ]
+    if isinstance(doc.get("attack_chains"), list):
+        safe_chains: list[dict[str, Any]] = []
+        for ch in doc["attack_chains"]:
+            if not isinstance(ch, dict):
+                continue
+            c_copy = dict(ch)
+            for key in ("id", "title", "severity", "artifact", "component", "summary"):
+                if isinstance(c_copy.get(key), str):
+                    c_copy[key] = redact_secrets(c_copy[key])
+            if isinstance(c_copy.get("steps"), list):
+                c_copy["steps"] = [redact_secrets(str(s)) for s in c_copy["steps"]]
+            if isinstance(c_copy.get("finding_ids"), list):
+                c_copy["finding_ids"] = [redact_secrets(str(x)) for x in c_copy["finding_ids"]]
+            safe_chains.append(c_copy)
+        doc["attack_chains"] = safe_chains
     doc["findings"] = [_redact_finding(f) for f in (doc.get("findings") or [])]
     return doc
 
@@ -658,6 +659,202 @@ def _lint_report_copy(
     return all_violations
 
 
+_SCORE_MENTION_RE = re.compile(r"\b(\d{1,3})\s*/\s*100\b")
+_ZERO_CRIT_RE = re.compile(r"(?i)\b(?:zero|0|no)\s+(?:open\s+|confirmed\s+)?critical\s+(?:findings?|issues?|items?|vulnerabilities?)\b")
+_ZERO_HIGH_RE = re.compile(r"(?i)\b(?:zero|0|no)\s+(?:open\s+|confirmed\s+)?high\s+(?:findings?|issues?|items?|vulnerabilities?)\b")
+
+
+def validate_narrative_consistency(
+    document: dict[str, Any],
+    posture: dict[str, Any],
+    narrative: dict[str, Any],
+) -> list[dict[str, Any]]:
+    """Flag placeholder markers and explicit numeric contradictions in narrative copy."""
+    issues: list[dict[str, Any]] = []
+    ov_key = str(narrative.get("overview_key") or "assessment_overview")
+    ov_paras = narrative.get("assessment_overview") or narrative.get("executive_summary") or []
+    chunks: list[tuple[str, str]] = [(f"{ov_key}[{i}]", str(p)) for i, p in enumerate(ov_paras)]
+    for i, d in enumerate(narrative.get("key_decisions") or []):
+        chunks.append((f"key_decisions[{i}]", str(d)))
+
+    confirmed = posture.get("confirmed_counts") or posture.get("open_counts") or {}
+    expected_score = int(posture.get("score", 0))
+    crit_count = int(confirmed.get("critical", 0))
+    high_count = int(confirmed.get("high", 0))
+
+    for source, text in chunks:
+        for m in _SCORE_MENTION_RE.finditer(text):
+            claimed = int(m.group(1))
+            if claimed != expected_score:
+                issues.append(
+                    {
+                        "rule": "CONSISTENCY",
+                        "code": "score_mismatch",
+                        "match": m.group(0),
+                        "line": 1,
+                        "source": source,
+                        "message": f"Narrative claims score {claimed}/100, but measured score is {expected_score}/100.",
+                    }
+                )
+        if crit_count > 0 and _ZERO_CRIT_RE.search(text):
+            issues.append(
+                {
+                    "rule": "CONSISTENCY",
+                    "code": "critical_count_mismatch",
+                    "match": _ZERO_CRIT_RE.search(text).group(0),  # type: ignore[union-attr]
+                    "line": 1,
+                    "source": source,
+                    "message": f"Narrative claims zero critical findings, but {crit_count} confirmed critical finding(s) exist.",
+                }
+            )
+        if high_count > 0 and _ZERO_HIGH_RE.search(text):
+            issues.append(
+                {
+                    "rule": "CONSISTENCY",
+                    "code": "high_count_mismatch",
+                    "match": _ZERO_HIGH_RE.search(text).group(0),  # type: ignore[union-attr]
+                    "line": 1,
+                    "source": source,
+                    "message": f"Narrative claims zero high findings, but {high_count} confirmed high finding(s) exist.",
+                }
+            )
+    return issues
+
+
+# --- Deterministic CVSS v3.1 Base Score Calculator ---
+
+_CVSS31_AV = {"N": 0.85, "A": 0.62, "L": 0.55, "P": 0.20}
+_CVSS31_AC = {"L": 0.77, "H": 0.44}
+_CVSS31_PR_U = {"N": 0.85, "L": 0.62, "H": 0.27}
+_CVSS31_PR_C = {"N": 0.85, "L": 0.68, "H": 0.50}
+_CVSS31_UI = {"N": 0.85, "R": 0.62}
+_CVSS31_CIA = {"N": 0.00, "L": 0.22, "H": 0.56}
+
+_CVSS_BASELINE_BY_MASWE = {
+    "MASWE-0004": "CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:N/A:N",
+    "MASWE-0005": "CVSS:3.1/AV:L/AC:L/PR:N/UI:N/S:U/C:L/I:N/A:N",
+    "MASWE-0006": "CVSS:3.1/AV:P/AC:L/PR:N/UI:N/S:U/C:H/I:N/A:N",
+    "MASWE-0007": "CVSS:3.1/AV:N/AC:H/PR:N/UI:N/S:U/C:H/I:N/A:N",
+    "MASWE-0008": "CVSS:3.1/AV:N/AC:H/PR:N/UI:N/S:U/C:L/I:L/A:N",
+    "MASWE-0012": "CVSS:3.1/AV:N/AC:H/PR:N/UI:N/S:U/C:H/I:N/A:N",
+    "MASWE-0026": "CVSS:3.1/AV:A/AC:L/PR:N/UI:N/S:U/C:H/I:L/A:N",
+    "MASWE-0027": "CVSS:3.1/AV:A/AC:L/PR:N/UI:N/S:U/C:H/I:H/A:N",
+    "MASWE-0029": "CVSS:3.1/AV:N/AC:L/PR:N/UI:R/S:U/C:H/I:H/A:N",
+    "MASWE-0032": "CVSS:3.1/AV:L/AC:L/PR:N/UI:R/S:U/C:H/I:H/A:N",
+    "MASWE-0034": "CVSS:3.1/AV:L/AC:L/PR:N/UI:R/S:U/C:H/I:L/A:N",
+    "MASWE-0038": "CVSS:3.1/AV:P/AC:L/PR:N/UI:N/S:U/C:L/I:N/A:N",
+    "MASWE-0039": "CVSS:3.1/AV:L/AC:L/PR:N/UI:R/S:U/C:N/I:H/A:N",
+    "MASWE-0045": "CVSS:3.1/AV:L/AC:H/PR:N/UI:N/S:U/C:L/I:L/A:L",
+    "MASWE-0049": "CVSS:3.1/AV:L/AC:H/PR:N/UI:N/S:U/C:H/I:H/A:H",
+    "MASWE-0050": "CVSS:3.1/AV:L/AC:L/PR:N/UI:R/S:U/C:H/I:H/A:N",
+    "MASWE-0061": "CVSS:3.1/AV:L/AC:L/PR:N/UI:N/S:U/C:L/I:N/A:N",
+    "MASWE-0063": "CVSS:3.1/AV:P/AC:L/PR:N/UI:N/S:U/C:H/I:H/A:N",
+}
+_CVSS_BASELINE_BY_SEVERITY = {
+    "critical": "CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:H/A:N",
+    "high": "CVSS:3.1/AV:L/AC:L/PR:N/UI:N/S:U/C:H/I:H/A:N",
+    "medium": "CVSS:3.1/AV:A/AC:H/PR:N/UI:R/S:U/C:H/I:N/A:N",
+    "low": "CVSS:3.1/AV:L/AC:H/PR:N/UI:R/S:U/C:L/I:N/A:N",
+    "info": "CVSS:3.1/AV:L/AC:H/PR:H/UI:R/S:U/C:N/I:N/A:N",
+}
+
+
+def _cvss31_roundup(value: float) -> float:
+    int_input = round(value * 100000)
+    if (int_input % 10000) == 0:
+        return int_input / 100000.0
+    return (math.floor(int_input / 10000) + 1) / 10.0
+
+
+def _cvss_rating(score: float) -> str:
+    if score <= 0.0:
+        return "None"
+    if score <= 3.9:
+        return "Low"
+    if score <= 6.9:
+        return "Medium"
+    if score <= 8.9:
+        return "High"
+    return "Critical"
+
+
+def _score_cvss31_vector(vector: str) -> Optional[float]:
+    raw = str(vector or "").strip()
+    if not raw.startswith("CVSS:3.1/") and not raw.startswith("CVSS:3.0/"):
+        return None
+    metrics: dict[str, str] = {}
+    for part in raw.split("/")[1:]:
+        if ":" not in part:
+            return None
+        k, v = part.split(":", 1)
+        metrics[k.upper()] = v.upper()
+    try:
+        av = _CVSS31_AV[metrics["AV"]]
+        ac = _CVSS31_AC[metrics["AC"]]
+        scope = metrics["S"]
+        if scope not in ("U", "C"):
+            return None
+        pr = (_CVSS31_PR_C if scope == "C" else _CVSS31_PR_U)[metrics["PR"]]
+        ui = _CVSS31_UI[metrics["UI"]]
+        c_val = _CVSS31_CIA[metrics["C"]]
+        i_val = _CVSS31_CIA[metrics["I"]]
+        a_val = _CVSS31_CIA[metrics["A"]]
+    except KeyError:
+        return None
+    iss = 1.0 - ((1.0 - c_val) * (1.0 - i_val) * (1.0 - a_val))
+    if scope == "U":
+        impact = 6.42 * iss
+    else:
+        impact = 7.52 * (iss - 0.029) - 3.25 * ((iss - 0.02) ** 15)
+    if impact <= 0:
+        return 0.0
+    exploitability = 8.22 * av * ac * pr * ui
+    if scope == "U":
+        return _cvss31_roundup(min(impact + exploitability, 10.0))
+    return _cvss31_roundup(min(1.08 * (impact + exploitability), 10.0))
+
+
+def compute_cvss(finding: dict[str, Any]) -> Optional[dict[str, Any]]:
+    """Compute or extract deterministic CVSS v3.1 metadata for a finding."""
+    cvss_obj = finding.get("cvss")
+    if isinstance(cvss_obj, dict) and isinstance(cvss_obj.get("score"), (int, float)):
+        score = float(cvss_obj["score"])
+        vector = str(cvss_obj.get("vector") or "").strip()
+        return {
+            "version": str(cvss_obj.get("version") or "3.1"),
+            "score": round(score, 1),
+            "vector": vector,
+            "rating": str(cvss_obj.get("rating") or _cvss_rating(score)),
+            "source": "verified",
+        }
+    cve_obj = finding.get("cve")
+    if isinstance(cve_obj, dict) and isinstance(cve_obj.get("cvss_score"), (int, float)):
+        score = float(cve_obj["cvss_score"])
+        vector = str(cve_obj.get("cvss_vector") or "").strip()
+        return {
+            "version": "3.1",
+            "score": round(score, 1),
+            "vector": vector,
+            "rating": _cvss_rating(score),
+            "source": "verified",
+        }
+    maswe = str(finding.get("maswe") or "").strip().upper()
+    sev = str(finding.get("severity") or "info").strip().lower()
+    vector = _CVSS_BASELINE_BY_MASWE.get(maswe) or _CVSS_BASELINE_BY_SEVERITY.get(sev)
+    if not vector:
+        return None
+    computed = _score_cvss31_vector(vector)
+    if computed is None:
+        return None
+    return {
+        "version": "3.1",
+        "score": round(computed, 1),
+        "vector": vector,
+        "rating": _cvss_rating(computed),
+        "source": "estimated",
+    }
+
+
 # --- Posture & Metrics ---
 
 def _masvs_category(masvs_id: str) -> Optional[str]:
@@ -669,8 +866,10 @@ def _masvs_category(masvs_id: str) -> Optional[str]:
 
 
 def compute_risk_posture(document: dict[str, Any]) -> dict[str, Any]:
-    """Compute risk score (0-100), grade (A-F), open/resolved counts, and 8-category MASVS posture."""
+    """Compute Two-Track risk posture: Track 1 confirmed dedup score, Track 2 pending verification."""
     open_counts = {sev: 0 for sev in SEVERITY_ORDER}
+    confirmed_counts = {sev: 0 for sev in SEVERITY_ORDER}
+    pending_counts = {sev: 0 for sev in SEVERITY_ORDER}
     resolved_counts = {
         "verified_fixed": 0,
         "escalated": 0,
@@ -679,6 +878,7 @@ def compute_risk_posture(document: dict[str, Any]) -> dict[str, Any]:
         "verification_failed": 0,
         "wont_fix": 0,
         "false_positive": 0,
+        "waived": 0,
     }
     sev_rank = {sev: idx for idx, sev in enumerate(SEVERITY_ORDER)}
 
@@ -696,10 +896,13 @@ def compute_risk_posture(document: dict[str, Any]) -> dict[str, Any]:
         for code, label in MASVS_CATEGORIES
     }
     masvs_controls: dict[str, set[str]] = {code: set() for code, _ in MASVS_CATEGORIES}
+    grouped_confirmed: dict[tuple[str, str], list[str]] = {}
+    total_non_dismissed = 0
 
     for finding in document.get("findings") or []:
-        triage_status = str((finding.get("triage") or {}).get("status") or "untriaged")
-        res_status = str((finding.get("resolution") or {}).get("status") or "open")
+        triage_status = str((finding.get("triage") or {}).get("status") or "untriaged").lower()
+        res_status = str((finding.get("resolution") or {}).get("status") or "open").lower()
+        waiver_active = bool((finding.get("waiver") or {}).get("active") is True)
         severity = str(finding.get("severity") or "info").lower()
         if severity not in open_counts:
             severity = "info"
@@ -714,6 +917,8 @@ def compute_risk_posture(document: dict[str, Any]) -> dict[str, Any]:
                 masvs_posture[cat]["false_positive"] += 1
             continue
 
+        total_non_dismissed += 1
+
         if res_status == "verified_fixed":
             resolved_counts["verified_fixed"] += 1
             if cat:
@@ -724,10 +929,21 @@ def compute_risk_posture(document: dict[str, Any]) -> dict[str, Any]:
             resolved_counts["wont_fix"] += 1
             continue
 
+        if waiver_active:
+            resolved_counts["waived"] += 1
+            continue
+
         if res_status in resolved_counts:
             resolved_counts[res_status] += 1
 
         open_counts[severity] += 1
+        if triage_status == "confirmed":
+            confirmed_counts[severity] += 1
+            rule_key = (str(finding.get("rule_id") or finding.get("title") or "").strip().lower(), masvs_id.upper())
+            grouped_confirmed.setdefault(rule_key, []).append(severity)
+        else:
+            pending_counts[severity] += 1
+
         if cat:
             entry = masvs_posture[cat]
             entry["open"] += 1
@@ -748,12 +964,24 @@ def compute_risk_posture(document: dict[str, Any]) -> dict[str, Any]:
         else:
             entry["status"] = "pass"
 
-    penalty = sum(open_counts[sev] * SEVERITY_WEIGHTS[sev] for sev in SEVERITY_ORDER)
-    score = max(0, min(100, 100 - penalty))
+    # Track 1 diminishing-return dedup per (rule_id, masvs) group, capped at 2.0 * top weight.
+    diminishing_factors = (1.0, 0.5, 0.25, 0.1)
+    total_penalty = 0.0
+    for sevs in grouped_confirmed.values():
+        sevs_sorted = sorted(sevs, key=lambda s: sev_rank.get(s, 99))
+        top_w = float(SEVERITY_WEIGHTS[sevs_sorted[0]])
+        group_penalty = 0.0
+        for idx, sev in enumerate(sevs_sorted):
+            factor = diminishing_factors[idx] if idx < len(diminishing_factors) else 0.1
+            group_penalty += SEVERITY_WEIGHTS[sev] * factor
+        cap = 2.0 * top_w
+        total_penalty += min(group_penalty, cap)
 
-    if score >= 90 and open_counts["critical"] == 0:
+    score = max(0, min(100, 100 - int(round(total_penalty))))
+
+    if score >= 90 and confirmed_counts["critical"] == 0:
         grade = "A"
-    elif score >= 80 and open_counts["critical"] == 0:
+    elif score >= 80 and confirmed_counts["critical"] == 0:
         grade = "B"
     elif score >= 65:
         grade = "C"
@@ -763,10 +991,21 @@ def compute_risk_posture(document: dict[str, Any]) -> dict[str, Any]:
         grade = "F"
 
     open_counts["total"] = sum(open_counts[sev] for sev in SEVERITY_ORDER)
+    confirmed_counts["total"] = sum(confirmed_counts[sev] for sev in SEVERITY_ORDER)
+    pending_counts["total"] = sum(pending_counts[sev] for sev in SEVERITY_ORDER)
+    verif_cov = (
+        100.0
+        if total_non_dismissed == 0
+        else round(100.0 * (total_non_dismissed - pending_counts["total"]) / total_non_dismissed, 1)
+    )
     return {
         "score": score,
         "grade": grade,
         "open_counts": open_counts,
+        "confirmed_counts": confirmed_counts,
+        "pending_counts": pending_counts,
+        "pending_verification_count": pending_counts["total"],
+        "verification_coverage_pct": verif_cov,
         "resolved_counts": resolved_counts,
         "masvs_posture": masvs_posture,
     }
@@ -797,7 +1036,7 @@ def _format_location(loc: dict[str, Any]) -> str:
         elif start is not None:
             path_str = f"{path_str}:{start}"
         parts.append(path_str)
-    if loc.get("artifact"):
+    if loc.get("artifact") and str(loc["artifact"]) != str(loc.get("file") or ""):
         parts.append(f"artifact={loc['artifact']}")
     if loc.get("component"):
         parts.append(f"component={loc['component']}")
@@ -812,6 +1051,8 @@ def _default_executive_summary(
     branding: dict[str, str],
 ) -> tuple[list[str], list[str]]:
     oc = posture["open_counts"]
+    cc = posture.get("confirmed_counts") or oc
+    pc = posture.get("pending_counts") or {"critical": 0, "high": 0, "medium": 0, "low": 0, "info": 0, "total": 0}
     rc = posture["resolved_counts"]
     platforms = ", ".join(doc.get("platforms_detected") or []) or "unspecified platform"
     mode = str(doc.get("input_mode") or "source")
@@ -825,38 +1066,44 @@ def _default_executive_summary(
     else:
         first = (
             f"Bullet ran a {mode} security check on {branding['app_name']} "
-            f"({platforms}) and found {oc['total']} open item(s): "
-            f"{oc['critical']} critical, {oc['high']} high, {oc['medium']} medium, "
-            f"{oc['low']} low, and {oc['info']} info. "
-            f"The score is {posture['score']}/100 (Grade {posture['grade']})."
+            f"({platforms}) and recorded {_plural(oc['total'], 'open finding')}: "
+            f"{cc['total']} confirmed ({cc['critical']} critical, {cc['high']} high, "
+            f"{cc['medium']} medium, {cc['low']} low, {cc['info']} info) and "
+            f"{pc['total']} pending verification. "
+            f"The confirmed score is {posture['score']}/100 (Grade {posture['grade']})."
         )
 
     paragraphs = [first]
-    if rc["verified_fixed"] or rc["escalated"] or rc["false_positive"]:
+    if rc["verified_fixed"] or rc["escalated"] or rc["false_positive"] or rc.get("waived", 0):
         paragraphs.append(
-            f"Fix tracking shows {rc['verified_fixed']} item(s) verified fixed, "
-            f"{rc['escalated']} handed to engineers or backend teams, and "
-            f"{rc['false_positive']} marked as false alarms with written reasons."
+            f"Fix tracking shows {_plural(rc['verified_fixed'], 'item')} verified fixed, "
+            f"{_plural(rc['escalated'], 'item')} handed to engineers or backend teams, "
+            f"{_plural(rc.get('waived', 0), 'item')} waived, and "
+            f"{_plural(rc['false_positive'], 'item')} marked as false alarms with written reasons."
         )
     gaps = (doc.get("coverage") or {}).get("gaps") or []
     if gaps:
         paragraphs.append(
-            f"This check has {len(gaps)} gap(s) listed in the scope table. "
+            f"This check has {_plural(len(gaps), 'gap')} listed in the scope table. "
             f"Results cover only the tools and tests that actually ran."
         )
 
     decisions: list[str] = []
-    if oc["critical"] > 0:
+    if cc["critical"] > 0:
         decisions.append(
-            f"Fix {oc['critical']} open critical item(s) before releasing this build."
+            f"Fix {_plural(cc['critical'], 'confirmed critical item')} before releasing this build."
         )
-    if oc["high"] > 0:
+    if cc["high"] > 0:
         decisions.append(
-            f"Assign an owner and due date for {oc['high']} open high item(s)."
+            f"Assign an owner and due date for {_plural(cc['high'], 'confirmed high item')}."
+        )
+    if pc["total"] > 0:
+        decisions.append(
+            f"Verify {_plural(pc['total'], 'pending item')} against source code or runtime testing."
         )
     if rc["escalated"] > 0:
         decisions.append(
-            f"Plan engineering or key-rotation work for {rc['escalated']} escalated item(s)."
+            f"Plan engineering or key-rotation work for {_plural(rc['escalated'], 'escalated item')}."
         )
     if gaps:
         decisions.append(
@@ -868,12 +1115,14 @@ def _default_executive_summary(
 
 
 def _release_verdict(posture: dict[str, Any]) -> tuple[str, str]:
-    oc = posture["open_counts"]
-    if oc.get("critical", 0) > 0:
+    cc = posture.get("confirmed_counts") or posture["open_counts"]
+    pc = posture.get("pending_counts") or {"critical": 0, "high": 0, "medium": 0, "low": 0, "info": 0, "total": 0}
+    grade = str(posture.get("grade") or "F")
+    if cc.get("critical", 0) > 0 or grade in ("D", "F"):
         return ("Hold Release", "#B42318")
-    if oc.get("high", 0) > 0:
+    if cc.get("high", 0) > 0 or grade == "C":
         return ("Conditional Release", "#B5400B")
-    if oc.get("medium", 0) > 0:
+    if cc.get("medium", 0) > 0 or pc.get("critical", 0) > 0 or pc.get("high", 0) > 0:
         return ("Review Before Release", "#8A5A00")
     return ("Ready for Release", "#15703D")
 
@@ -892,7 +1141,7 @@ def _default_finding_notes(finding: dict[str, Any]) -> dict[str, Any]:
         ),
         "how_to_fix": (
             str(rem.get("summary") or "").strip()
-            or "Follow the fix guide linked in the reference doc for this platform."
+            or "Review the affected code or build configuration and apply the corresponding OWASP MASVS control."
         ),
         "how_to_verify": (
             str(res.get("verification_evidence") or "").strip()
@@ -950,8 +1199,8 @@ def _encode_logo_data_uri(logo_svg: Optional[str]) -> Optional[str]:
         if not svg_text.strip() or _DISALLOWED_SVG_RE.search(svg_text):
             return None
         try:
-            root = ET.fromstring(svg_text)
-        except ET.ParseError:
+            root = _bsec.safe_parse_xml(svg_text)
+        except (ET.ParseError, ValueError):
             return None
         if not root.tag.lower().endswith("svg"):
             return None
@@ -966,8 +1215,8 @@ def _encode_logo_data_uri(logo_svg: Optional[str]) -> Optional[str]:
         svg_text = DEFAULT_LOGO_PATH.read_text(encoding="utf-8")
         if svg_text.strip() and not _DISALLOWED_SVG_RE.search(svg_text):
             try:
-                root = ET.fromstring(svg_text)
-            except ET.ParseError:
+                root = _bsec.safe_parse_xml(svg_text)
+            except (ET.ParseError, ValueError):
                 return None
             if root.tag.lower().endswith("svg"):
                 encoded = base64.b64encode(svg_text.encode("utf-8")).decode("ascii")
@@ -1070,6 +1319,33 @@ def _render_masvs_heatmap_svg(masvs_posture: dict[str, dict[str, Any]]) -> str:
 
 # --- HTML Renderer ---
 
+def _css_escape_string(value: str) -> str:
+    cleaned = _bsec.sanitize_untrusted_text(str(value or ""))
+    cleaned = cleaned.replace("\r", " ").replace("\n", " ")
+    # Escape CSS string specials and HTML tag delimiters so <style> breakout is impossible.
+    out = []
+    for ch in cleaned[:120]:
+        if ch == "\\":
+            out.append("\\\\")
+        elif ch == '"':
+            out.append('\\"')
+        elif ch in "<>&'":
+            out.append(f"\\{ord(ch):x} ")
+        else:
+            out.append(ch)
+    return "".join(out)
+
+
+def _build_report_css(branding: Optional[dict[str, str]] = None) -> str:
+    assessor = _css_escape_string((branding or {}).get("assessor") or "Bullet Security Assessment")
+    classification = _css_escape_string((branding or {}).get("classification") or "Confidential")
+    return (
+        _REPORT_CSS
+        .replace('content: "Bullet Security Assessment";', f'content: "{assessor}";')
+        .replace('content: "Confidential";', f'content: "{classification}";')
+    )
+
+
 _REPORT_CSS = """
 :root {
   --font-sans: "Helvetica Neue", Helvetica, "Liberation Sans", Arial, sans-serif;
@@ -1112,6 +1388,7 @@ h2 {
   border-bottom: 1.25px solid #1F2937;
   padding-bottom: 5px;
   margin: 18px 0 11px 0;
+  bookmark-level: 1;
 }
 .sec-num {
   color: #C82829;
@@ -1128,6 +1405,7 @@ h3.sev-group-heading {
   font-size: 10.8pt;
   font-weight: 700;
   margin: 16px 0 6px 0;
+  bookmark-level: 2;
 }
 h3.sev-group-critical { color: #B42318; }
 h3.sev-group-high { color: #B5400B; }
@@ -1304,6 +1582,8 @@ li { margin-bottom: 3px; }
 .toc-list li {
   padding: 2.5px 0;
   border-bottom: 0.5px solid #DFE3EB;
+  display: flex;
+  align-items: baseline;
 }
 .toc-list li:last-child { border-bottom: none; }
 .toc-list li.toc-appendix { color: #262B36; }
@@ -1312,10 +1592,19 @@ li { margin-bottom: 3px; }
   min-width: 22px;
   font-weight: 700;
   color: #C82829;
+  flex-shrink: 0;
 }
 .page-break-before { page-break-before: always; break-before: page; }
 .section-lead { break-after: avoid; page-break-after: avoid; color: #5F6675; font-size: 8.8pt; }
 a.toc-link, a.id-link { color: #14171F; text-decoration: none; cursor: pointer; }
+a.toc-link { flex: 1; display: flex; justify-content: space-between; align-items: baseline; }
+a.toc-link::after {
+  content: target-counter(attr(href), page);
+  font-variant-numeric: tabular-nums;
+  color: #5F6675;
+  font-size: 8.4pt;
+  margin-left: 12px;
+}
 a.toc-link:hover, a.id-link:hover { color: #C82829; text-decoration: underline; }
 .lead-line {
   font-size: 9.8pt;
@@ -1455,6 +1744,7 @@ a.toc-link:hover, a.id-link:hover { color: #C82829; text-decoration: underline; 
   padding-bottom: 5px;
   border-bottom: 1.5px solid #1F2937;
   overflow-wrap: break-word;
+  bookmark-level: 3;
 }
 .finding-sev-critical { color: #B42318; border-bottom-color: #B42318; }
 .finding-sev-high { color: #B5400B; border-bottom-color: #B5400B; }
@@ -1673,12 +1963,20 @@ def _severity_badge_html(severity: str) -> str:
     return f'<span class="sev-text sev-{sev}">{_esc(sev.title())}</span>'
 
 
-def _testing_approach_label(input_mode: str) -> str:
-    return {
+def _has_dynamic_coverage(doc: dict[str, Any]) -> bool:
+    cov = doc.get("coverage") or {}
+    return bool(cov.get("mobsf_dynamic")) or bool(cov.get("local_dynamic_tools"))
+
+
+def _testing_approach_label(input_mode: str, doc: Optional[dict[str, Any]] = None) -> str:
+    base = {
         "binary": "Black-Box (Compiled Binary)",
         "source": "White-Box (Source Code)",
         "hybrid": "Grey-Box (Binary and Static Analysis)",
     }.get(str(input_mode or "").lower(), str(input_mode or "source"))
+    if doc is not None and not _has_dynamic_coverage(doc):
+        return f"{base}, Static Only"
+    return base
 
 
 def _section_heading_html(title: str, sec_num: Optional[str] = None) -> str:
@@ -1692,8 +1990,14 @@ def _render_cover_html(
     branding: dict[str, str],
     logo_uri: Optional[str],
 ) -> str:
+    dynamic_ran = _has_dynamic_coverage(doc)
+    full_title = (
+        "Mobile Penetration Testing Report"
+        if dynamic_ran
+        else "Mobile Security Assessment Report"
+    )
     titles = {
-        "full": ("Mobile Penetration Testing Report", "Security assessment findings, OWASP MASVS v2.1.0 posture, and remediation verification"),
+        "full": (full_title, "Security assessment findings, OWASP MASVS v2.1.0 posture, and remediation verification"),
         "executive": ("Security Assessment Brief", "Risk posture, priority actions, and remediation progress"),
         "compliance": ("OWASP MASVS v2.1.0 Compliance Report", "Control-by-control assessment mapping across MASWE v1.0.0 and MASTG v2.0.0"),
     }
@@ -1711,13 +2015,26 @@ def _render_cover_html(
     platforms = _format_platforms(doc.get("platforms_detected") or [])
     generated_at = str(doc.get("generated_at") or "Not specified")
     gen_date = generated_at[:10] if len(generated_at) >= 10 else generated_at
-    approach = _testing_approach_label(str(doc.get("input_mode") or "source"))
+    approach = _testing_approach_label(str(doc.get("input_mode") or "source"), doc)
     ver_display = branding["app_version"].strip()
     app_line = (
         f'{branding["app_name"]} {ver_display}'
         if "(" in ver_display
         else f'{branding["app_name"]} v{ver_display.lstrip("v")}'
     )
+    artifacts = doc.get("artifacts") or []
+    if isinstance(artifacts, list) and artifacts:
+        art_parts = []
+        for art in artifacts[:4]:
+            if not isinstance(art, dict):
+                continue
+            name = str(art.get("name") or art.get("path") or "").strip()
+            sha = str(art.get("sha256") or "").strip()
+            if name:
+                art_parts.append(f"{name} ({sha[:12]})" if sha else name)
+        target_html = f'<code>{_esc("; ".join(art_parts) or _display_target(doc.get("target") or ""))}</code>'
+    else:
+        target_html = f'<code>{_esc(_display_target(doc.get("target") or ""))}</code>'
     return (
         '<section class="cover">'
         '<div class="cover-spine"></div>'
@@ -1738,7 +2055,7 @@ def _render_cover_html(
         f'<tr><th>Prepared For</th><td>{_esc(branding["client"])}</td><th>Prepared By</th><td>{_esc(branding["assessor"])}</td></tr>'
         f'<tr><th>Assessment Date</th><td>{_esc(gen_date)}</td><th>Report Version</th><td>v{_esc(branding["report_version"].lstrip("v"))} ({_esc(profile.title())})</td></tr>'
         f'<tr><th>Platforms</th><td>{_esc(platforms)}</td><th>Testing Approach</th><td>{_esc(approach)}</td></tr>'
-        f'<tr><th>Target</th><td colspan="3"><code>{_esc(_display_target(doc.get("target") or ""))}</code></td></tr>'
+        f'<tr><th>Target</th><td colspan="3">{target_html}</td></tr>'
         '</table>'
         '<div class="cover-footer">'
         '<span>Aligned with OWASP MASVS v2.1.0, MASWE v1.0.0, and MASTG v2.0.0</span>'
@@ -1813,7 +2130,7 @@ def _render_document_control_and_toc_html(
         f'<th>Classification</th><td>{_esc(branding["classification"])}</td></tr>'
         f'<tr><th>Client</th><td>{_esc(branding["client"])}</td>'
         f'<th>Assessor</th><td>{_esc(branding["assessor"])}</td></tr>'
-        f'<tr><th>Platforms / Mode</th><td colspan="3">{_esc(platforms)} / {_esc(_testing_approach_label(mode))}</td></tr>'
+        f'<tr><th>Platforms / Mode</th><td colspan="3">{_esc(platforms)} / {_esc(_testing_approach_label(mode, doc))}</td></tr>'
         f'<tr><th>Target Scope</th><td colspan="3"><code>{_esc(_display_target(doc.get("target") or ""))}</code></td></tr>'
         '</table>'
         '<h3>Revision History</h3>'
@@ -1896,6 +2213,9 @@ def _render_executive_section_html(
     sec_num: Optional[str] = None,
 ) -> str:
     oc = posture["open_counts"]
+    cc = posture.get("confirmed_counts") or oc
+    pc = posture.get("pending_counts") or {"critical": 0, "high": 0, "medium": 0, "low": 0, "info": 0, "total": 0}
+    verif_cov = posture.get("verification_coverage_pct", 100.0)
     rc = posture["resolved_counts"]
     verdict_label, verdict_color = _release_verdict(posture)
     exec_paras = narrative.get("assessment_overview") or narrative.get("executive_summary") or []
@@ -1905,7 +2225,7 @@ def _render_executive_section_html(
         if not decisions:
             decisions = default_decisions
 
-    sev_summary = ", ".join(f"{oc[s]} {s}" for s in SEVERITY_ORDER if oc[s] > 0) or "none open"
+    sev_summary = ", ".join(f"{cc[s]} {s}" for s in SEVERITY_ORDER if cc[s] > 0) or "none confirmed open"
     decisions_html = (
         "<h3>Recommended Actions</h3><ul>"
         + "".join(f"<li>{_esc(item)}</li>" for item in decisions)
@@ -1916,7 +2236,9 @@ def _render_executive_section_html(
     para_html = "".join(f"<p>{_esc(p)}</p>" for p in exec_paras)
     lead_text = (
         f"Release recommendation: {verdict_label}. "
-        f"Measured score is {posture['score']}/100 (Grade {posture['grade']}) across {_plural(oc['total'], 'open finding')} ({sev_summary})."
+        f"Confirmed score is {posture['score']}/100 (Grade {posture['grade']}) across "
+        f"{_plural(cc['total'], 'confirmed open finding')} ({sev_summary}), "
+        f"with {_plural(pc['total'], 'pending verification item')}."
     )
     return (
         '<section class="section-block" id="sec-overview">'
@@ -1926,9 +2248,9 @@ def _render_executive_section_html(
         '<table class="data-table data-table-compact summary-kv no-break">'
         '<tbody>'
         f'<tr><th>Release Recommendation</th><td><span style="color:{verdict_color};font-weight:700">{_esc(verdict_label)}</span></td></tr>'
-        f'<tr><th>Measured Score</th><td><strong>{posture["score"]}/100</strong> (Grade {_esc(posture["grade"])})</td></tr>'
-        f'<tr><th>Open Findings</th><td>{_plural(oc["total"], "open finding")} ({oc["critical"]} critical, {oc["high"]} high, {oc["medium"]} medium, {oc["low"]} low, {oc["info"]} info)</td></tr>'
-        f'<tr><th>Fix Tracking</th><td>{rc["verified_fixed"]} verified fixed, {rc["escalated"]} escalated, {rc["false_positive"]} dismissed</td></tr>'
+        f'<tr><th>Track 1: Confirmed Score</th><td><strong>{posture["score"]}/100</strong> (Grade {_esc(posture["grade"])}) from {_plural(cc["total"], "confirmed finding")} ({cc["critical"]} critical, {cc["high"]} high, {cc["medium"]} medium, {cc["low"]} low, {cc["info"]} info)</td></tr>'
+        f'<tr><th>Track 2: Pending Verification</th><td>{_plural(pc["total"], "item")} awaiting source or runtime verification ({verif_cov:.1f}% verification coverage)</td></tr>'
+        f'<tr><th>Fix Tracking</th><td>{rc["verified_fixed"]} verified fixed, {rc["escalated"]} escalated, {rc.get("waived", 0)} waived, {rc["false_positive"]} dismissed</td></tr>'
         '</tbody></table>'
         f"{para_html}"
         f"{decisions_html}"
@@ -1966,7 +2288,7 @@ def _render_remediation_section_html(
         rows_html.append(
             "<tr>"
             f'<td><code>{_esc(f.get("id"))}</code></td>'
-            f'<td>{_esc(f.get("title"))}</td>'
+            f'<td>{_esc(_clean_display_title(str(f.get("title") or "")))}</td>'
             f'<td>{_severity_badge_html(str(f.get("severity") or "info"))}</td>'
             f'<td>{_status_badge_html(str(res.get("status") or "open"))}</td>'
             f'<td>{_esc(files)}</td>'
@@ -1984,11 +2306,12 @@ def _render_remediation_section_html(
     return (
         '<section class="section-block" id="sec-remediation">'
         f'{_section_heading_html("Remediation Progress Summary", sec_num)}'
-        f'<p>Fix status: {initial_triaged} active finding(s) tracked, '
+        f'<p>Fix status: {_plural(initial_triaged, "active finding")} tracked, '
         f'{rc["verified_fixed"]} verified fixed, {rc["escalated"]} escalated, '
         f'{rc["patched_unverified_toolchain"]} awaiting local checks, '
         f'{rc["patched_awaiting_dynamic_retest"]} awaiting runtime retest, '
-        f'{rc["verification_failed"]} failed checks, and {posture["open_counts"]["total"]} remaining open.</p>'
+        f'{rc["verification_failed"]} failed checks, {rc.get("waived", 0)} waived, and '
+        f'{posture["open_counts"]["total"]} remaining open.</p>'
         f"{table_html}"
         '</section>'
     )
@@ -2526,10 +2849,46 @@ def _render_coverage_section_html(
         "</tr>"
         for name, status, tools in _work_package_rows(cov)
     )
+    artifacts = doc.get("artifacts") or []
+    artifacts_html = ""
+    if isinstance(artifacts, list) and artifacts:
+        art_rows = []
+        for art in artifacts:
+            if not isinstance(art, dict):
+                continue
+            sdks = ""
+            if art.get("min_sdk") is not None or art.get("target_sdk") is not None:
+                sdks = f"min {art.get('min_sdk') or '-'} / target {art.get('target_sdk') or '-'}"
+            sha = str(art.get("sha256") or "")
+            sig = str(art.get("signing_cert_sha256") or "")
+            art_rows.append(
+                "<tr>"
+                f'<td><strong>{_esc(art.get("name") or "-")}</strong></td>'
+                f'<td class="nowrap">{_esc(_format_platforms([art.get("platform")]) if art.get("platform") else "-")}</td>'
+                f'<td class="nowrap">{_esc(art.get("version") or "-")}</td>'
+                f'<td class="loc-cell"><code>{_esc(art.get("package_id") or "-")}</code></td>'
+                f'<td class="nowrap">{_esc(sdks or "-")}</td>'
+                f'<td class="loc-cell"><code>{_esc(sha[:16] + "..." if len(sha) > 16 else (sha or "-"))}</code></td>'
+                f'<td class="loc-cell"><code>{_esc(sig[:16] + "..." if len(sig) > 16 else (sig or "-"))}</code></td>'
+                "</tr>"
+            )
+        if art_rows:
+            artifacts_html = (
+                '<div class="no-break">'
+                '<h3>Assessed Artifacts</h3>'
+                '<table class="data-table data-table-compact data-table-fixed">'
+                '<colgroup><col style="width:19%"><col style="width:10%"><col style="width:10%">'
+                '<col style="width:18%"><col style="width:13%"><col style="width:15%"><col style="width:15%"></colgroup>'
+                '<thead><tr><th>Artifact</th><th>Platform</th><th>Version</th><th>Package ID</th>'
+                '<th>SDKs</th><th>SHA-256</th><th>Signing Cert</th></tr></thead>'
+                f'<tbody>{"".join(art_rows)}</tbody></table>'
+                '</div>'
+            )
     positive_html = _render_positive_controls_html(narrative)
     return (
         '<section class="section-block" id="sec-scope">'
         f'{_section_heading_html("Assessment Scope and Coverage Gaps", sec_num)}'
+        f'{artifacts_html}'
         '<table class="data-table no-break">'
         '<thead><tr><th>Capability</th><th>Status or Tools Used</th></tr></thead>'
         '<tbody>'
@@ -2618,7 +2977,7 @@ def _render_executive_highlights_html(doc: dict[str, Any], sec_num: Optional[str
             "<tr>"
             f'<td><code>{_esc(f.get("id"))}</code></td>'
             f'<td>{_severity_badge_html(str(f.get("severity") or "info"))}</td>'
-            f'<td>{_esc(f.get("title"))}</td>'
+            f'<td>{_esc(_clean_display_title(str(f.get("title") or "")))}</td>'
             f'<td><code>{_esc(f.get("masvs"))}</code></td>'
             f'<td>{_esc(fix_label)}</td>'
             f'<td>{_status_badge_html(res_status, plain_open=True)}</td>'
@@ -2687,7 +3046,7 @@ def _render_compliance_matrix_html(
             f'<td class="nowrap"><code>{_esc(f.get("cwe") or "-")}</code></td>'
             f'<td class="nowrap"><code>{_esc(f.get("id"))}</code></td>'
             f'<td class="nowrap">{_severity_badge_html(str(f.get("severity") or "info"))}</td>'
-            f'<td class="nowrap">{_esc(_format_review_status(str((f.get("triage") or {}).get("status") or "untriaged"), lowercase=True))}</td>'
+            f'<td class="nowrap">{_esc(_format_review_status(str((f.get("triage") or {}).get("status") or "untriaged"), lowercase=False))}</td>'
             f'<td class="nowrap">{_status_badge_html(str((f.get("resolution") or {}).get("status") or "open"), plain_open=True)}</td>'
             "</tr>"
         )
@@ -2715,6 +3074,76 @@ def _render_compliance_matrix_html(
     )
 
 
+_BINARY_HARDENING_MARKERS = (
+    "fortify",
+    "stack canary",
+    "canary",
+    "pie",
+    "relro",
+    "nx",
+    "rpath",
+    "16kb",
+    "16 kb",
+    "arc",
+    "fairplay",
+    "cryptid",
+)
+
+
+def _is_binary_hardening_finding(finding: dict[str, Any]) -> bool:
+    maswe = str(finding.get("maswe") or "").upper()
+    layer = str(finding.get("layer") or "").lower()
+    title_low = _clean_display_title(str(finding.get("title") or "")).lower()
+    if maswe == "MASWE-0045":
+        return True
+    if layer == "binary" and any(m in title_low for m in _BINARY_HARDENING_MARKERS):
+        return True
+    return False
+
+
+def _is_collapsible_native_hardening(finding: dict[str, Any]) -> bool:
+    title_low = _clean_display_title(str(finding.get("title") or "")).lower()
+    review = str((finding.get("triage") or {}).get("status") or "").lower()
+    if review == "confirmed" and str(finding.get("severity") or "").lower() in ("critical", "high"):
+        return False
+    return "fortify issue in " in title_low or "missing stack canary" in title_low
+
+
+def _render_binary_hardening_matrix_html(active: list[dict[str, Any]]) -> str:
+    bh_items = [f for f in active if _is_binary_hardening_finding(f)]
+    if len(bh_items) < 3:
+        return ""
+    rows = []
+    for f in bh_items:
+        fid = str(f.get("id") or "")
+        loc = f.get("location") or {}
+        binary_name = str(loc.get("file") or loc.get("artifact") or loc.get("component") or "-")
+        abis = ", ".join(str(a) for a in (f.get("affected_abis") or [])) or "-"
+        sev = str(f.get("severity") or "info").lower()
+        res_status = str((f.get("resolution") or {}).get("status") or "open")
+        rows.append(
+            "<tr>"
+            f'<td class="nowrap"><a class="id-link" href="#finding-{_esc(fid)}"><code>{_esc(fid)}</code></a></td>'
+            f'<td class="loc-cell"><code>{_esc(Path(binary_name).name if "/" in binary_name else binary_name)}</code></td>'
+            f'<td class="nowrap">{_esc(abis)}</td>'
+            f'<td>{_esc(_clean_display_title(str(f.get("title") or "")))}</td>'
+            f'<td class="nowrap">{_severity_badge_html(sev)}</td>'
+            f'<td class="nowrap">{_status_badge_html(res_status, plain_open=True)}</td>'
+            "</tr>"
+        )
+    return (
+        '<div class="no-break">'
+        '<h3>Binary Hardening Matrix</h3>'
+        '<p class="priority-note">Consolidated compiler and binary protection checks across native libraries and executables.</p>'
+        '<table class="data-table data-table-compact data-table-fixed">'
+        '<colgroup><col style="width:13%"><col style="width:20%"><col style="width:14%">'
+        '<col style="width:33%"><col style="width:9%"><col style="width:11%"></colgroup>'
+        '<thead><tr><th>ID</th><th>Binary / Library</th><th>ABIs</th><th>Check</th><th>Severity</th><th>Status</th></tr></thead>'
+        f'<tbody>{"".join(rows)}</tbody></table>'
+        '</div>'
+    )
+
+
 def _render_findings_section_html(
     doc: dict[str, Any],
     narrative: dict[str, Any],
@@ -2733,10 +3162,25 @@ def _render_findings_section_html(
     blocks: list[str] = [
         f'<section class="section-block" id="sec-findings">{_section_heading_html("Detailed Technical Findings", sec_num)}'
     ]
+    bh_matrix_html = _render_binary_hardening_matrix_html(active)
+    if bh_matrix_html:
+        blocks.append(bh_matrix_html)
+
+    # Collapse repeated native library FORTIFY/canary cards when >= 3 exist, keeping anchor spans.
+    collapsible = [f for f in active if _is_collapsible_native_hardening(f)]
+    collapsed_ids: set[str] = set()
+    if len(collapsible) >= 3:
+        collapsed_ids = {str(f.get("id") or "") for f in collapsible}
+
     sec_base = (sec_num or "6").rstrip(".")
     finding_idx = 0
     for sev in SEVERITY_ORDER:
-        group = [f for f in active if str(f.get("severity") or "info").lower() == sev]
+        group = [
+            f
+            for f in active
+            if str(f.get("severity") or "info").lower() == sev
+            and str(f.get("id") or "") not in collapsed_ids
+        ]
         if not group:
             continue
         blocks.append(f'<h3 class="sev-group-heading sev-group-{sev}">{_esc(sev.title())} Severity ({len(group)})</h3>')
@@ -2778,6 +3222,14 @@ def _render_findings_section_html(
                         note[key] = custom[key]
 
             detected_by = ", ".join(str(t) for t in (f.get("source_tools") or [])) or "unknown"
+            cvss_source_note = ""
+            if not note.get("cvss_score") and not note.get("cvss_vector"):
+                computed_cvss = compute_cvss(f)
+                if computed_cvss:
+                    note["cvss_score"] = f"{computed_cvss['score']:.1f}"
+                    note["cvss_vector"] = computed_cvss["vector"]
+                    cvss_source_note = f" ({computed_cvss['source']})"
+
             rating_row = ""
             if note.get("difficulty") or note.get("likelihood") or note.get("cvss_score") or note.get("cvss_vector"):
                 left_bits = []
@@ -2787,7 +3239,7 @@ def _render_findings_section_html(
                     left_bits.append(f"Likelihood: {note['likelihood']}")
                 cvss_bits = []
                 if note.get("cvss_score"):
-                    cvss_bits.append(str(note["cvss_score"]))
+                    cvss_bits.append(f"{_esc(note['cvss_score'])}{_esc(cvss_source_note)}")
                 if note.get("cvss_vector"):
                     cvss_bits.append(f'<code>{_esc(note["cvss_vector"])}</code>')
                 left_html = _esc(" | ".join(left_bits)) if left_bits else "Not rated"
@@ -2823,13 +3275,18 @@ def _render_findings_section_html(
             ]
             refs_html = (
                 f'<div class="finding-refs"><strong>References:</strong> {_esc(", ".join(dedup_refs))}</div>'
-                if dedup_refs
-                else ""
+                if dedup_refs and not standards_text
+                else (
+                    f'<div class="finding-refs"><strong>References:</strong> {_esc(", ".join(str(c) for c in (note.get("references") or []) if c))}</div>'
+                    if any(str(c).strip() for c in (note.get("references") or []))
+                    else ""
+                )
             )
+            code_val = str(note.get("code_example") or "").strip()
             code_html = (
                 f'<div class="code-label">Fix example</div>'
-                f'<pre class="code-box">{_esc(note["code_example"])}</pre>'
-                if note.get("code_example")
+                f'<pre class="code-box">{_esc(code_val)}</pre>'
+                if code_val
                 else ""
             )
             evidence = str(f.get("evidence") or "").strip()
@@ -2851,18 +3308,22 @@ def _render_findings_section_html(
                 if proof_parts
                 else ""
             )
+            abis_row = ""
+            if f.get("affected_abis"):
+                abis_row = f'<tr><th>Affected ABIs</th><td colspan="3"><code>{_esc(", ".join(str(a) for a in f["affected_abis"]))}</code></td></tr>'
             card_html = (
                 f'<article class="finding-entry" id="finding-{_esc(fid)}">'
                 '<div class="finding-top">'
-                f'<div class="finding-title-line finding-sev-{sev}"><span class="finding-num">{_esc(f_num)}</span> <span class="finding-id-inline">{_esc(fid)}</span>{_esc(_clean_display_title(str(f.get("title") or "")))}</div>'
+                f'<h4 class="finding-title-line finding-sev-{sev}"><span class="finding-num">{_esc(f_num)}</span> <span class="finding-id-inline">{_esc(fid)}</span> {_esc(_clean_display_title(str(f.get("title") or "")))}</h4>'
                 '<table class="finding-spec">'
                 f'<tr><th>Severity</th><td>{_severity_badge_html(sev)}</td>'
                 f'<th>Status</th><td>{_status_badge_html(res_status)}</td></tr>'
                 f'<tr><th>Platform / Layer</th><td>{_esc(_format_platforms([f.get("platform")]))} / {_esc(str(f.get("layer") or "").capitalize())}</td>'
                 f'<th>Confidence / Review</th><td>{_esc(str(f.get("confidence") or "").capitalize())} / {_esc(review_label)}</td></tr>'
                 f'<tr><th>Fix Scope</th><td>{_esc(fix_label)}</td>'
-                f'<th>Detected by:</th><td>{_esc(detected_by)}</td></tr>'
+                f'<th>Detected By</th><td>{_esc(detected_by)}</td></tr>'
                 f'{rating_row}'
+                f'{abis_row}'
                 f'<tr><th>Affected Location</th><td colspan="3" class="loc-cell"><code>{_format_location_html(f.get("location") or {})}</code></td></tr>'
                 f'<tr><th>Standards</th><td colspan="3" class="standards-inline">{_esc(standards_text)}</td></tr>'
                 '</table>'
@@ -2881,6 +3342,39 @@ def _render_findings_section_html(
                 '</div></article>'
             )
             blocks.append(card_html)
+
+    if collapsed_ids:
+        finding_idx += 1
+        f_num = f"{sec_base}.{finding_idx}"
+        anchor_spans = "".join(
+            f'<span id="finding-{_esc(str(cf.get("id") or ""))}"></span>'
+            for cf in collapsible
+        )
+        lib_names = sorted(
+            {
+                Path(
+                    str(
+                        (cf.get("location") or {}).get("file")
+                        or (cf.get("location") or {}).get("artifact")
+                        or cf.get("title")
+                        or ""
+                    )
+                ).name
+                for cf in collapsible
+            }
+        )
+        blocks.append(
+            '<article class="finding-entry">'
+            f'{anchor_spans}'
+            '<div class="finding-top">'
+            f'<h4 class="finding-title-line finding-sev-low"><span class="finding-num">{_esc(f_num)}</span> Consolidated Native Binary Hardening Findings ({len(collapsible)})</h4>'
+            '</div>'
+            '<div class="finding-body">'
+            '<p class="finding-prose">Individual FORTIFY and stack canary findings across third-party native libraries are summarized in the Binary Hardening Matrix above to keep focus on unique code risks.</p>'
+            f'<p class="finding-prose"><strong>Affected libraries ({len(lib_names)}):</strong> {_esc(", ".join(lib_names[:20]) + ("..." if len(lib_names) > 20 else ""))}</p>'
+            '</div></article>'
+        )
+
     blocks.append("</section>")
     return "".join(blocks)
 
@@ -2898,7 +3392,7 @@ def _render_appendices_html(doc: dict[str, Any]) -> str:
             rows.append(
                 "<tr>"
                 f'<td class="nowrap"><code>{_esc(f.get("id"))}</code></td>'
-                f'<td>{_esc(f.get("title"))}</td>'
+                f'<td>{_esc(_clean_display_title(str(f.get("title") or "")))}</td>'
                 f'<td class="nowrap">{_severity_badge_html(str(f.get("severity") or "info"))}</td>'
                 f'<td class="nowrap"><code>{_esc(f.get("masvs"))}</code></td>'
                 f'<td class="loc-cell"><code>{_format_location_html(f.get("location") or {})}</code></td>'
@@ -2935,7 +3429,7 @@ def _render_appendices_html(doc: dict[str, Any]) -> str:
         '<table class="data-table">'
         '<thead><tr><th>Scoring or Fix Rule</th><th>Definition</th></tr></thead>'
         '<tbody>'
-        '<tr><td>Security Score (0 to 100)</td><td>Starts at 100 and subtracts 25 per open critical, 12 per high, 5 per medium, 2 per low, and 0 per informational finding (clamped at 0).</td></tr>'
+        '<tr><td>Security Score (0 to 100)</td><td>Track 1 starts at 100 and subtracts diminishing penalties per (rule, MASVS) group of confirmed open findings: 25 critical, 12 high, 5 medium, 2 low, 0 info (factors 1.0, 0.5, 0.25, 0.1; capped at 2x top weight per group). Track 2 tracks pending items separately.</td></tr>'
         '<tr><td>Grade Scale</td><td>A: 90+ with 0 critical. B: 80+ with 0 critical. C: 65+. D: 45+. F: below 45.</td></tr>'
         '<tr><td>Config fix</td><td>Manifest, plist, XML, or build setting change verified by build and rescan checks.</td></tr>'
         '<tr><td>Code change</td><td>Source refactor that needs review and testing before merging.</td></tr>'
@@ -2988,28 +3482,177 @@ def _render_appendices_html(doc: dict[str, Any]) -> str:
 
 
 def _render_attack_chains_html(doc: dict[str, Any], sec_num: Optional[str] = None) -> str:
-    chains = [
+    root_chains = [c for c in (doc.get("attack_chains") or []) if isinstance(c, dict)]
+    legacy_chains = [
         f
         for f in _sorted_active_findings(doc)
         if str(f.get("rule_id") or "").startswith("attack_chain_")
         or "bullet_correlator" in [str(t).lower() for t in (f.get("source_tools") or [])]
     ]
-    if not chains:
+    if not root_chains and not legacy_chains:
         return ""
-    items = []
-    for f in chains:
-        items.append(
-            "<li>"
-            f'<strong>{_esc(f.get("id"))} ({_esc(str(f.get("severity") or "").upper())}):</strong> '
-            f'{_esc(f.get("title"))}. '
-            f'{_esc(" ".join(str(f.get("evidence") or "").split())[:260])}'
-            "</li>"
-        )
+    rows = []
+    if root_chains:
+        for ch in root_chains:
+            sev = str(ch.get("severity") or "high").lower()
+            linked = [str(x) for x in (ch.get("finding_ids") or []) if str(x).strip()]
+            links_html = ", ".join(
+                f'<a class="id-link" href="#finding-{_esc(fid)}"><code>{_esc(fid)}</code></a>'
+                for fid in linked
+            ) or "-"
+            steps = ch.get("steps") or []
+            detail_text = str(ch.get("summary") or "")
+            if steps:
+                detail_text = (detail_text + " Steps: " + " -> ".join(str(s) for s in steps)).strip()
+            rows.append(
+                "<tr>"
+                f'<td class="nowrap"><code>{_esc(ch.get("id") or "-")}</code></td>'
+                f'<td class="nowrap">{_severity_badge_html(sev)}</td>'
+                f'<td><strong>{_esc(_clean_display_title(str(ch.get("title") or "")))}</strong></td>'
+                f'<td class="id-list-cell">{links_html}</td>'
+                f'<td>{_esc(detail_text[:300])}</td>'
+                "</tr>"
+            )
+    else:
+        for f in legacy_chains:
+            fid = str(f.get("id") or "")
+            sev = str(f.get("severity") or "high").lower()
+            rows.append(
+                "<tr>"
+                f'<td class="nowrap"><a class="id-link" href="#finding-{_esc(fid)}"><code>{_esc(fid)}</code></a></td>'
+                f'<td class="nowrap">{_severity_badge_html(sev)}</td>'
+                f'<td><strong>{_esc(_clean_display_title(str(f.get("title") or "")))}</strong></td>'
+                f'<td class="id-list-cell"><code>{_esc(fid)}</code></td>'
+                f'<td>{_esc(" ".join(str(f.get("evidence") or "").split())[:260])}</td>'
+                "</tr>"
+            )
     return (
         '<section class="section-block" id="sec-attack-chains">'
         f'{_section_heading_html("Correlated Attack Chains", sec_num)}'
         '<p>These issues combine two separate weaknesses (such as an exported entry point and an unsafe data flow) into a realistic attack path. Fix them first.</p>'
-        f'<ul>{"".join(items)}</ul>'
+        '<table class="data-table data-table-compact data-table-fixed">'
+        '<colgroup><col style="width:14%"><col style="width:10%"><col style="width:24%">'
+        '<col style="width:18%"><col style="width:34%"></colgroup>'
+        '<thead><tr><th>Chain ID</th><th>Severity</th><th>Attack Chain</th><th>Linked Findings</th><th>Summary</th></tr></thead>'
+        f'<tbody>{"".join(rows)}</tbody></table>'
+        '</section>'
+    )
+
+
+def _finding_match_key(finding: dict[str, Any]) -> str:
+    fp = str(finding.get("fingerprint") or "").strip()
+    if fp:
+        return f"fp:{fp}"
+    loc = finding.get("location") or {}
+    rule = str(finding.get("rule_id") or "").strip().lower()
+    masvs = str(finding.get("masvs") or "").strip().upper()
+    fpath = str(loc.get("file") or loc.get("artifact") or "").strip().lower()
+    comp = str(loc.get("component") or "").strip().lower()
+    if rule or fpath:
+        return f"key:{rule}|{masvs}|{fpath}|{comp}"
+    return f"id:{finding.get('id') or ''}"
+
+
+def compute_retest_delta(
+    current_doc: dict[str, Any],
+    baseline_doc: Optional[dict[str, Any]],
+) -> Optional[dict[str, Any]]:
+    """Compute finding and score delta between current assessment and baseline."""
+    if not baseline_doc:
+        has_bs = any(f.get("baseline_status") for f in (current_doc.get("findings") or []))
+        if not has_bs:
+            return None
+        counts = {"new": 0, "fixed": 0, "still_open": 0, "regressed": 0}
+        for f in current_doc.get("findings") or []:
+            bs = str(f.get("baseline_status") or "").lower()
+            if bs in counts:
+                counts[bs] += 1
+        return {"has_baseline_doc": False, "score_delta": None, "counts": counts}
+
+    def _active_map(doc: dict[str, Any]) -> dict[str, dict[str, Any]]:
+        out: dict[str, dict[str, Any]] = {}
+        for f in doc.get("findings") or []:
+            if str((f.get("triage") or {}).get("status") or "").lower() == "false_positive":
+                continue
+            out[_finding_match_key(f)] = f
+        return out
+
+    base_map = _active_map(baseline_doc)
+    curr_map = _active_map(current_doc)
+    new_ids: list[str] = []
+    fixed_ids: list[str] = []
+    still_open_ids: list[str] = []
+    regressed_ids: list[str] = []
+
+    for k, cf in curr_map.items():
+        c_res = str((cf.get("resolution") or {}).get("status") or "open").lower()
+        cid = str(cf.get("id") or k)
+        if k not in base_map:
+            if c_res != "verified_fixed":
+                new_ids.append(cid)
+        else:
+            b_res = str((base_map[k].get("resolution") or {}).get("status") or "open").lower()
+            if b_res == "verified_fixed" and c_res != "verified_fixed":
+                regressed_ids.append(cid)
+            elif c_res == "verified_fixed":
+                fixed_ids.append(cid)
+            else:
+                still_open_ids.append(cid)
+    for k, bf in base_map.items():
+        if k not in curr_map:
+            b_res = str((bf.get("resolution") or {}).get("status") or "open").lower()
+            if b_res != "verified_fixed":
+                fixed_ids.append(str(bf.get("id") or k))
+
+    base_posture = compute_risk_posture(baseline_doc)
+    curr_posture = compute_risk_posture(current_doc)
+    return {
+        "has_baseline_doc": True,
+        "baseline_date": str(baseline_doc.get("generated_at") or "")[:10],
+        "baseline_score": base_posture["score"],
+        "baseline_grade": base_posture["grade"],
+        "current_score": curr_posture["score"],
+        "current_grade": curr_posture["grade"],
+        "score_delta": curr_posture["score"] - base_posture["score"],
+        "counts": {
+            "new": len(new_ids),
+            "fixed": len(fixed_ids),
+            "still_open": len(still_open_ids),
+            "regressed": len(regressed_ids),
+        },
+        "new_ids": sorted(new_ids),
+        "fixed_ids": sorted(fixed_ids),
+        "regressed_ids": sorted(regressed_ids),
+    }
+
+
+def _render_retest_delta_html(
+    delta: Optional[dict[str, Any]],
+    sec_num: Optional[str] = None,
+) -> str:
+    if not delta:
+        return ""
+    counts = delta["counts"]
+    score_line = ""
+    if delta.get("has_baseline_doc"):
+        sd = int(delta["score_delta"])
+        sign = "+" if sd > 0 else ""
+        score_line = (
+            f'<p>Baseline score ({_esc(delta.get("baseline_date") or "previous")}): '
+            f'<strong>{delta["baseline_score"]}/100 (Grade {_esc(delta["baseline_grade"])})</strong>. '
+            f'Current score: <strong>{delta["current_score"]}/100 (Grade {_esc(delta["current_grade"])})</strong> '
+            f'({sign}{sd} points).</p>'
+        )
+    return (
+        '<section class="section-block no-break" id="sec-retest-delta">'
+        f'{_section_heading_html("Retest Delta and Attestation", sec_num)}'
+        f'{score_line}'
+        '<table class="data-table data-table-compact">'
+        '<thead><tr><th>New</th><th>Fixed</th><th>Still Open</th><th>Regressed</th></tr></thead>'
+        f'<tbody><tr><td><strong>{counts["new"]}</strong></td>'
+        f'<td><strong>{counts["fixed"]}</strong></td>'
+        f'<td>{counts["still_open"]}</td>'
+        f'<td><strong>{counts["regressed"]}</strong></td></tr></tbody></table>'
         '</section>'
     )
 
@@ -3032,7 +3675,7 @@ def _render_cve_summary_html(doc: dict[str, Any], sec_num: Optional[str] = None)
             "<tr>"
             f'<td class="nowrap"><code>{_esc(f.get("id"))}</code></td>'
             f'<td class="nowrap">{_severity_badge_html(str(f.get("severity") or "medium"))}</td>'
-            f'<td>{_esc(f.get("title"))}</td>'
+            f'<td>{_esc(_clean_display_title(str(f.get("title") or "")))}</td>'
             f'<td class="loc-cell">{_esc(comp)}</td>'
             f'<td>{_esc(" ".join(str(rem or "").split())[:180])}</td>'
             "</tr>"
@@ -3055,6 +3698,7 @@ def render_html_report(
     branding: Optional[dict[str, Any]] = None,
     narrative: Optional[dict[str, Any]] = None,
     logo_svg: Optional[str] = None,
+    baseline_doc: Optional[dict[str, Any]] = None,
 ) -> str:
     """Render a hardened, self-contained HTML report with strict CSP and escaped dynamic content."""
     if profile not in VALID_PROFILES:
@@ -3063,7 +3707,9 @@ def render_html_report(
     safe_doc = _redact_document(document)
     safe_branding = _redact_branding(branding, safe_doc)
     safe_narrative = _redact_narrative(narrative)
+    safe_baseline = _redact_document(baseline_doc) if baseline_doc else None
     posture = compute_risk_posture(safe_doc)
+    retest_delta = compute_retest_delta(safe_doc, safe_baseline)
     logo_uri = _encode_logo_data_uri(logo_svg)
 
     body_sections: list[str] = []
@@ -3078,6 +3724,9 @@ def render_html_report(
     if profile == "executive":
         body_sections.append(_render_executive_section_html(safe_doc, posture, safe_branding, safe_narrative, sec_num=_next_num()))
         toc_entries.append(("sec-overview", "Assessment Overview"))
+        if retest_delta:
+            body_sections.append(_render_retest_delta_html(retest_delta, sec_num=_next_num()))
+            toc_entries.append(("sec-retest-delta", "Retest Delta and Attestation"))
         pos_html = _render_positive_controls_html(safe_narrative)
         if pos_html:
             body_sections.append(f'<section class="section-block">{pos_html}</section>')
@@ -3095,6 +3744,9 @@ def render_html_report(
     elif profile == "compliance":
         body_sections.append(_render_compliance_matrix_html(safe_doc, posture, include_chart=True, sec_num=_next_num()))
         toc_entries.append(("sec-compliance", "OWASP MASVS v2.1.0 Compliance Matrix"))
+        if retest_delta:
+            body_sections.append(_render_retest_delta_html(retest_delta, sec_num=_next_num()))
+            toc_entries.append(("sec-retest-delta", "Retest Delta and Attestation"))
         if _render_cve_summary_html(safe_doc):
             body_sections.append(_render_cve_summary_html(safe_doc, sec_num=_next_num()))
             toc_entries.append(("sec-cves", "Known CVEs and Vulnerable Libraries"))
@@ -3110,6 +3762,9 @@ def render_html_report(
     else:
         body_sections.append(_render_executive_section_html(safe_doc, posture, safe_branding, safe_narrative, sec_num=_next_num()))
         toc_entries.append(("sec-overview", "Assessment Overview"))
+        if retest_delta:
+            body_sections.append(_render_retest_delta_html(retest_delta, sec_num=_next_num()))
+            toc_entries.append(("sec-retest-delta", "Retest Delta and Attestation"))
         if _render_attack_chains_html(safe_doc):
             body_sections.append(_render_attack_chains_html(safe_doc, sec_num=_next_num()))
             toc_entries.append(("sec-attack-chains", "Correlated Attack Chains"))
@@ -3143,6 +3798,7 @@ def render_html_report(
     ]
 
     page_title = f"Bullet Security Report: {safe_branding['app_name']}"
+    report_css = _build_report_css(safe_branding)
     return (
         "<!DOCTYPE html>"
         '<html lang="en">'
@@ -3151,7 +3807,7 @@ def render_html_report(
         f'<meta http-equiv="Content-Security-Policy" content="{CSP_POLICY}">'
         '<meta name="viewport" content="width=device-width, initial-scale=1">'
         f"<title>{_esc(page_title)}</title>"
-        f"<style>{_REPORT_CSS}</style>"
+        f"<style>{report_css}</style>"
         "</head>"
         f"<body><main>{''.join(sections)}</main></body>"
         "</html>"
@@ -3212,11 +3868,26 @@ def _validate_pdf_file(out_pdf: Path) -> tuple[int, int]:
     return page_count, len(pdf_bytes)
 
 
+def _make_safe_weasyprint_url_fetcher(default_fetcher: Any):
+    def _safe_url_fetcher(url: str, *args: Any, **kwargs: Any) -> Any:
+        parsed = urlparse(str(url or "").strip())
+        scheme = parsed.scheme.lower()
+        if scheme != "data":
+            raise ValueError(f"Blocked non-data URI in PDF renderer: scheme={scheme or 'none'}")
+        if default_fetcher is None:
+            raise ValueError("No default URL fetcher available for data URI")
+        return default_fetcher(url, *args, **kwargs)
+
+    return _safe_url_fetcher
+
+
 def _render_with_weasyprint(html_content: str, out_pdf: Path) -> None:
     import weasyprint  # type: ignore[import-not-found]
     out_resolved = out_pdf.resolve()
     out_resolved.parent.mkdir(parents=True, exist_ok=True)
-    weasyprint.HTML(string=html_content, base_url=None).write_pdf(str(out_resolved))
+    default_fetcher = getattr(weasyprint, "default_url_fetcher", None)
+    safe_fetcher = _make_safe_weasyprint_url_fetcher(default_fetcher)
+    weasyprint.HTML(string=html_content, base_url=None, url_fetcher=safe_fetcher).write_pdf(str(out_resolved))
 
 
 def _render_with_chromium(executable: str, html_content: str, out_pdf: Path) -> None:
@@ -3275,20 +3946,32 @@ _PDF_UNICODE_MAP = str.maketrans(
     {
         "\u2014": "-",
         "\u2013": "-",
+        "\u2010": "-",
+        "\u2011": "-",
+        "\u2012": "-",
         "\u2018": "'",
         "\u2019": "'",
         "\u201c": '"',
         "\u201d": '"',
         "\u2022": "*",
+        "\u2026": "...",
+        "\u2192": "->",
+        "\u2190": "<-",
+        "\u00b7": ".",
+        "\u00d7": "x",
+        "\u2264": "<=",
+        "\u2265": ">=",
         "\u00a0": " ",
     }
 )
 
 
 def _pdf_escape(text: str) -> str:
-    cleaned = str(text or "").translate(_PDF_UNICODE_MAP)
+    cleaned = _bsec.sanitize_untrusted_text(str(text or ""))
+    cleaned = cleaned.translate(_PDF_UNICODE_MAP)
     cleaned = cleaned.replace("\r", " ").replace("\n", " ").replace("\t", " ")
-    ascii_text = cleaned.encode("ascii", errors="replace").decode("ascii")
+    latin = cleaned.encode("cp1252", errors="replace").decode("cp1252")
+    ascii_text = latin.encode("ascii", errors="replace").decode("ascii")
     return ascii_text.replace("\\", "\\\\").replace("(", "\\(").replace(")", "\\)")
 
 
@@ -3319,6 +4002,7 @@ class _PdfCanvas:
 
     def __post_init__(self) -> None:
         self.pages: list[list[str]] = []
+        self.outlines: list[tuple[str, int]] = []
         self.y: float = 0.0
         self.new_page()
 
@@ -3398,6 +4082,7 @@ class _PdfCanvas:
 
     def section_heading(self, title: str) -> None:
         self.ensure_space(34.0)
+        self.outlines.append((str(title or "Section"), len(self.pages) - 1))
         self.y -= 8.0
         self.text(self.margin_x, self.y, title, font="F2", size=12.0, rgb=SEVERITY_RGB["slate"])
         self.y -= 5.0
@@ -3454,8 +4139,13 @@ class _PdfCanvas:
             rendered_streams.append(("\n".join(page_cmds) + "\n").encode("latin-1"))
 
         objects: list[bytes] = []
-        objects.append(b"<< /Type /Catalog /Pages 2 0 R >>")
         page_obj_ids = [6 + idx * 2 + 1 for idx in range(total)]
+        has_outlines = bool(self.outlines)
+        outlines_root_id = 6 + total * 2 if has_outlines else 0
+        if has_outlines:
+            objects.append(f"<< /Type /Catalog /Pages 2 0 R /Outlines {outlines_root_id} 0 R /PageMode /UseOutlines >>".encode("ascii"))
+        else:
+            objects.append(b"<< /Type /Catalog /Pages 2 0 R >>")
         kids_str = " ".join(f"{pid} 0 R" for pid in page_obj_ids)
         objects.append(f"<< /Type /Pages /Kids [{kids_str}] /Count {total} >>".encode("ascii"))
         objects.append(b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>")
@@ -3476,6 +4166,21 @@ class _PdfCanvas:
                     f"/Contents {stream_obj_id} 0 R >>"
                 ).encode("ascii")
             )
+
+        if has_outlines:
+            first_item_id = outlines_root_id + 1
+            last_item_id = outlines_root_id + len(self.outlines)
+            objects.append(
+                f"<< /Type /Outlines /First {first_item_id} 0 R /Last {last_item_id} 0 R /Count {len(self.outlines)} >>".encode("ascii")
+            )
+            for idx, (otitle, page_idx) in enumerate(self.outlines):
+                item_id = first_item_id + idx
+                target_page_id = page_obj_ids[max(0, min(page_idx, total - 1))]
+                prev_part = f" /Prev {item_id - 1} 0 R" if idx > 0 else ""
+                next_part = f" /Next {item_id + 1} 0 R" if idx + 1 < len(self.outlines) else ""
+                objects.append(
+                    f"<< /Title ({_pdf_escape(otitle)}) /Parent {outlines_root_id} 0 R{prev_part}{next_part} /Dest [{target_page_id} 0 R /Fit] >>".encode("ascii")
+                )
 
         buf = bytearray(b"%PDF-1.4\n%\xe2\xe3\xcf\xd3\n")
         offsets: list[int] = [0]
@@ -3936,7 +4641,7 @@ def write_stdlib_pdf(
             for item in open_items[:8]:
                 canvas.paragraph(
                     f"[{str(item.get('severity', 'info')).upper()}] {item.get('id')}: "
-                    f"{item.get('title')} ({item.get('masvs', '-')})",
+                    f"{_clean_display_title(str(item.get('title') or ''))} ({item.get('masvs', '-')})",
                     size=8.4,
                 )
     elif profile == "compliance":
@@ -3973,7 +4678,7 @@ def write_stdlib_pdf(
                 rationale = str((item.get("triage") or {}).get("rationale") or "No reason recorded.")
                 canvas.paragraph(
                     f"{item.get('id')} ({str(item.get('severity', 'info')).upper()}): "
-                    f"{item.get('title')} - {rationale}",
+                    f"{_clean_display_title(str(item.get('title') or ''))} - {rationale}",
                     size=8.1,
                 )
 
@@ -3989,6 +4694,231 @@ def write_stdlib_pdf(
         "bytes": len(pdf_bytes),
         "warnings": [],
     }
+
+
+# --- Multi-Format Exporters (CSV, SARIF 2.1.0, Markdown) ---
+
+_CSV_FORMULA_PREFIXES = ("=", "+", "-", "@", "\t", "\r")
+
+
+def _csv_safe_cell(value: Any) -> str:
+    cleaned = redact_secrets(str(value if value is not None else ""))
+    if cleaned and cleaned[0] in _CSV_FORMULA_PREFIXES:
+        return "'" + cleaned
+    return cleaned
+
+
+def export_csv(document: dict[str, Any], out_path: Path) -> Path:
+    """Write a formula-safe, secret-redacted CSV export of findings."""
+    safe_doc = _redact_document(document)
+    dest = Path(out_path)
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    fieldnames = [
+        "id",
+        "title",
+        "severity",
+        "confidence",
+        "cvss_score",
+        "cvss_vector",
+        "platform",
+        "layer",
+        "masvs",
+        "maswe",
+        "cwe",
+        "rule_id",
+        "location",
+        "triage_status",
+        "resolution_status",
+        "fixability",
+        "remediation_summary",
+    ]
+    with dest.open("w", encoding="utf-8", newline="") as fh:
+        writer = csv.DictWriter(fh, fieldnames=fieldnames)
+        writer.writeheader()
+        for f in safe_doc.get("findings") or []:
+            cvss = compute_cvss(f) or {}
+            writer.writerow(
+                {
+                    "id": _csv_safe_cell(f.get("id")),
+                    "title": _csv_safe_cell(_clean_display_title(str(f.get("title") or ""))),
+                    "severity": _csv_safe_cell(f.get("severity")),
+                    "confidence": _csv_safe_cell(f.get("confidence")),
+                    "cvss_score": _csv_safe_cell(cvss.get("score", "")),
+                    "cvss_vector": _csv_safe_cell(cvss.get("vector", "")),
+                    "platform": _csv_safe_cell(f.get("platform")),
+                    "layer": _csv_safe_cell(f.get("layer")),
+                    "masvs": _csv_safe_cell(f.get("masvs")),
+                    "maswe": _csv_safe_cell(f.get("maswe")),
+                    "cwe": _csv_safe_cell(f.get("cwe")),
+                    "rule_id": _csv_safe_cell(f.get("rule_id")),
+                    "location": _csv_safe_cell(_format_location(f.get("location") or {})),
+                    "triage_status": _csv_safe_cell((f.get("triage") or {}).get("status")),
+                    "resolution_status": _csv_safe_cell((f.get("resolution") or {}).get("status")),
+                    "fixability": _csv_safe_cell(f.get("fixability")),
+                    "remediation_summary": _csv_safe_cell((f.get("remediation") or {}).get("summary")),
+                }
+            )
+    return dest
+
+
+def export_sarif(document: dict[str, Any], out_path: Path) -> Path:
+    """Write a standalone GitHub Code Scanning SARIF 2.1.0 export."""
+    safe_doc = _redact_document(document)
+    rules_map: dict[str, dict[str, Any]] = {}
+    results: list[dict[str, Any]] = []
+    for f in safe_doc.get("findings") or []:
+        rule_id = str(f.get("rule_id") or f.get("id") or "bullet-finding")
+        sev = str(f.get("severity") or "info").lower()
+        conf = str(f.get("confidence") or "medium").lower()
+        cvss = compute_cvss(f)
+        sec_score = f"{cvss['score']:.1f}" if cvss else {"critical": "9.5", "high": "7.5", "medium": "5.3", "low": "3.1", "info": "0.0"}.get(sev, "5.0")
+        precision = "very-high" if conf == "high" else ("medium" if conf == "medium" else "low")
+        if rule_id not in rules_map:
+            rules_map[rule_id] = {
+                "id": rule_id,
+                "name": rule_id,
+                "shortDescription": {"text": redact_secrets(_clean_display_title(str(f.get("title") or "")))},
+                "help": {"text": redact_secrets(str((f.get("remediation") or {}).get("summary") or ""))},
+                "properties": {
+                    "masvs": f.get("masvs"),
+                    "maswe": f.get("maswe"),
+                    "mastg": f.get("mastg") or [],
+                    "cwe": f.get("cwe"),
+                    "security-severity": sec_score,
+                    "precision": precision,
+                    "tags": ["security", str(f.get("masvs") or ""), str(f.get("platform") or ""), str(f.get("layer") or "")],
+                },
+            }
+        level = "error" if sev in ("critical", "high") else ("warning" if sev == "medium" else "note")
+        evidence = str(f.get("evidence") or "")
+        msg = f"{_clean_display_title(str(f.get('title') or ''))} ({f.get('id')})"
+        if evidence:
+            msg += f": {evidence}"
+        fp = str(f.get("fingerprint") or hashlib.sha256(f"{rule_id}|{f.get('id')}".encode("utf-8")).hexdigest()[:24])
+        res_obj: dict[str, Any] = {
+            "ruleId": rule_id,
+            "level": level,
+            "message": {"text": redact_secrets(msg)},
+            "partialFingerprints": {
+                "bulletId": str(f.get("id") or ""),
+                "primaryLocationLineHash": fp,
+            },
+        }
+        loc = f.get("location") or {}
+        uri = loc.get("file") or loc.get("artifact")
+        if uri:
+            phys: dict[str, Any] = {
+                "artifactLocation": {
+                    "uri": str(uri).replace("\\", "/").lstrip("/"),
+                    "uriBaseId": "%SRCROOT%",
+                }
+            }
+            if loc.get("start_line") or evidence:
+                region: dict[str, Any] = {}
+                if loc.get("start_line"):
+                    region["startLine"] = int(loc["start_line"])
+                if loc.get("end_line"):
+                    region["endLine"] = int(loc["end_line"])
+                if evidence:
+                    region["snippet"] = {"text": redact_secrets(evidence)}
+                phys["region"] = region
+            res_obj["locations"] = [{"physicalLocation": phys}]
+        if str((f.get("triage") or {}).get("status") or "").lower() == "false_positive":
+            res_obj["suppressions"] = [
+                {
+                    "kind": "external",
+                    "status": "accepted",
+                    "justification": redact_secrets(str((f.get("triage") or {}).get("rationale") or "Dismissed.")),
+                }
+            ]
+        elif (f.get("waiver") or {}).get("active") is True:
+            res_obj["suppressions"] = [
+                {
+                    "kind": "external",
+                    "status": "accepted",
+                    "justification": redact_secrets(str((f.get("waiver") or {}).get("reason") or "Waived.")),
+                }
+            ]
+        results.append(res_obj)
+    payload = {
+        "$schema": "https://json.schemastore.org/sarif-2.1.0.json",
+        "version": "2.1.0",
+        "runs": [
+            {
+                "tool": {
+                    "driver": {
+                        "name": "Bullet",
+                        "semanticVersion": str(safe_doc.get("schema_version") or "1.1.0"),
+                        "rules": [rules_map[k] for k in sorted(rules_map)],
+                    }
+                },
+                "results": results,
+            }
+        ],
+    }
+    dest = Path(out_path)
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    dest.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
+    return dest
+
+
+def export_markdown(
+    document: dict[str, Any],
+    out_path: Path,
+    branding: Optional[dict[str, Any]] = None,
+    baseline_doc: Optional[dict[str, Any]] = None,
+) -> Path:
+    """Write a clean GitHub-Flavored Markdown security summary report."""
+    safe_doc = _redact_document(document)
+    safe_branding = _redact_branding(branding, safe_doc)
+    posture = compute_risk_posture(safe_doc)
+    verdict_label, _ = _release_verdict(posture)
+    cc = posture["confirmed_counts"]
+    pc = posture["pending_counts"]
+    lines = [
+        f"# Bullet Security Report: {safe_branding['app_name']}",
+        "",
+        f"- **Release Recommendation:** {verdict_label}",
+        f"- **Track 1 (Confirmed Score):** {posture['score']}/100 (Grade {posture['grade']})",
+        f"- **Confirmed Open Findings:** {cc['total']} ({cc['critical']} critical, {cc['high']} high, {cc['medium']} medium, {cc['low']} low, {cc['info']} info)",
+        f"- **Track 2 (Pending Verification):** {pc['total']} ({posture['verification_coverage_pct']:.1f}% verification coverage)",
+        f"- **Target:** `{_display_target(safe_doc.get('target') or '')}`",
+        "",
+    ]
+    delta = compute_retest_delta(safe_doc, _redact_document(baseline_doc) if baseline_doc else None)
+    if delta:
+        dc = delta["counts"]
+        lines.extend(
+            [
+                "## Retest Delta",
+                "",
+                f"| New | Fixed | Still Open | Regressed |",
+                f"| --- | --- | --- | --- |",
+                f"| {dc['new']} | {dc['fixed']} | {dc['still_open']} | {dc['regressed']} |",
+                "",
+            ]
+        )
+    active = _sorted_active_findings(safe_doc)
+    lines.extend(["## Active Findings", ""])
+    if not active:
+        lines.append("No active findings recorded.")
+    else:
+        lines.extend(
+            [
+                "| ID | Severity | Review | MASVS | Title |",
+                "| --- | --- | --- | --- | --- |",
+            ]
+        )
+        for f in active:
+            title_cell = _clean_display_title(str(f.get("title") or "")).replace("|", "\\|")
+            review = _format_review_status(str((f.get("triage") or {}).get("status") or "untriaged"))
+            lines.append(
+                f"| `{f.get('id')}` | {str(f.get('severity') or 'info').title()} | {review} | `{f.get('masvs') or '-'}` | {title_cell} |"
+            )
+    dest = Path(out_path)
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    dest.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    return dest
 
 
 # --- Orchestrator & CLI ---
@@ -4085,8 +5015,12 @@ def generate_pdf_report(
     save_html: bool = False,
     antislop_check: bool = True,
     strict_copy: bool = False,
+    baseline_path: Optional[Path] = None,
+    export_csv_path: Optional[Path] = None,
+    export_sarif_path: Optional[Path] = None,
+    export_md_path: Optional[Path] = None,
 ) -> dict[str, Any]:
-    """Build a hardened PDF deliverable (and optional HTML) from bullet-findings.json."""
+    """Build a hardened PDF deliverable (and optional HTML/CSV/SARIF/MD) from bullet-findings.json."""
     if profile not in VALID_PROFILES:
         raise ValueError(f"Unsupported profile '{profile}'. Expected one of: {', '.join(VALID_PROFILES)}")
     if engine not in VALID_ENGINES:
@@ -4096,8 +5030,10 @@ def generate_pdf_report(
     out_file = Path(out_pdf)
     raw_doc = _load_json_object(findings_file, "findings")
     raw_narrative = _load_json_object(Path(narrative_path), "narrative") if narrative_path else None
+    raw_baseline = _load_json_object(Path(baseline_path), "baseline") if baseline_path else None
 
     safe_doc = _redact_document(raw_doc)
+    safe_baseline = _redact_document(raw_baseline) if raw_baseline else None
     safe_branding = _redact_branding(branding, safe_doc)
     safe_narrative = _redact_narrative(raw_narrative)
     posture = compute_risk_posture(safe_doc)
@@ -4105,6 +5041,8 @@ def generate_pdf_report(
     lint_violations: list[dict[str, Any]] = []
     if antislop_check or strict_copy:
         lint_violations = _lint_report_copy(safe_narrative, safe_branding)
+        if strict_copy:
+            lint_violations.extend(validate_narrative_consistency(safe_doc, posture, safe_narrative))
         if strict_copy and lint_violations:
             preview = "; ".join(
                 f"{v.get('source', 'text')}:{v['line']} [{v['code']}] {v['match']}"
@@ -4119,12 +5057,17 @@ def generate_pdf_report(
         profile=profile,
         branding=safe_branding,
         narrative=safe_narrative,
+        baseline_doc=safe_baseline,
     )
     html_path: Optional[Path] = None
     if save_html:
         html_path = out_file.with_suffix(".html")
         html_path.parent.mkdir(parents=True, exist_ok=True)
         html_path.write_text(html_content, encoding="utf-8")
+
+    csv_written = str(export_csv(safe_doc, Path(export_csv_path))) if export_csv_path else None
+    sarif_written = str(export_sarif(safe_doc, Path(export_sarif_path))) if export_sarif_path else None
+    md_written = str(export_markdown(safe_doc, Path(export_md_path), branding=safe_branding, baseline_doc=safe_baseline)) if export_md_path else None
 
     warnings: list[str] = []
     engine_used = "stdlib"
@@ -4177,6 +5120,9 @@ def generate_pdf_report(
         "engine_used": engine_used,
         "out_pdf": str(out_file),
         "html_path": str(html_path) if html_path else None,
+        "csv_path": csv_written,
+        "sarif_path": sarif_written,
+        "md_path": md_written,
         "profile": profile,
         "page_count": page_count,
         "bytes": size_bytes,
@@ -4200,6 +5146,10 @@ def build_parser() -> argparse.ArgumentParser:
         help="Report layout profile (default: full).",
     )
     parser.add_argument("--narrative", default=None, help="Optional narrative overlay JSON file.")
+    parser.add_argument("--baseline", default=None, help="Optional previous bullet-findings.json for retest delta.")
+    parser.add_argument("--export-csv", default=None, help="Optional destination path for formula-safe CSV export.")
+    parser.add_argument("--export-sarif", default=None, help="Optional destination path for SARIF 2.1.0 export.")
+    parser.add_argument("--export-md", default=None, help="Optional destination path for Markdown summary export.")
     parser.add_argument("--client", default="", help="Client or organization name for cover metadata.")
     parser.add_argument("--app-name", default="", help="Application display name.")
     parser.add_argument("--app-version", default="", help="Application version string.")
@@ -4248,6 +5198,10 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             save_html=bool(args.html),
             antislop_check=not args.no_antislop_check,
             strict_copy=bool(args.strict_copy),
+            baseline_path=Path(args.baseline) if args.baseline else None,
+            export_csv_path=Path(args.export_csv) if args.export_csv else None,
+            export_sarif_path=Path(args.export_sarif) if args.export_sarif else None,
+            export_md_path=Path(args.export_md) if args.export_md else None,
         )
     except ValueError as exc:
         print(f"ERROR: {exc}", file=sys.stderr)

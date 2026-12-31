@@ -456,22 +456,30 @@ class TestGenerateReport(unittest.TestCase):
             captured: dict[str, object] = {}
 
             class _FakeHTML:
-                def __init__(self, string: str, base_url=None) -> None:
+                def __init__(self, string: str, base_url=None, url_fetcher=None) -> None:
                     captured["html"] = string
                     captured["base_url"] = base_url
+                    captured["url_fetcher"] = url_fetcher
 
                 def write_pdf(self, target: str) -> None:
                     self_path = Path(target)
                     captured["parent_existed"] = self_path.parent.exists()
                     self_path.write_bytes(b"%PDF-1.4\n1 0 obj << /Type /Page >> endobj\n%%EOF\n")
 
-            fake_module = type("FakeWeasyPrint", (), {"HTML": _FakeHTML})()
+            fake_module = type("FakeWeasyPrint", (), {"HTML": _FakeHTML, "default_url_fetcher": lambda u, *a, **k: {"string": b"ok"}})()
             with mock.patch.dict(sys.modules, {"weasyprint": fake_module}):
                 self.mod._render_with_weasyprint("<html></html>", out_pdf)
 
             self.assertTrue(out_pdf.parent.exists())
             self.assertTrue(captured.get("parent_existed"))
             self.assertIsNone(captured.get("base_url"))
+            fetcher = captured.get("url_fetcher")
+            self.assertIsNotNone(fetcher)
+            with self.assertRaises(ValueError):
+                fetcher("http://evil.example/x.png")  # type: ignore[misc]
+            with self.assertRaises(ValueError):
+                fetcher("file:///etc/passwd")  # type: ignore[misc]
+            self.assertEqual(fetcher("data:image/png;base64,AA=="), {"string": b"ok"})  # type: ignore[misc]
             self.assertTrue(out_pdf.exists())
 
     def test_stdlib_oversized_finding_card_paginates_above_footer_floor(self) -> None:
@@ -901,7 +909,7 @@ class TestGenerateReport(unittest.TestCase):
         self.assertIn('<td>MobSF Dynamic Analysis</td><td>Not run</td>', html_out)
         self.assertNotIn('<td>MobSF Static Analysis</td><td>True</td>', html_out)
         self.assertNotIn('<td>MobSF Dynamic Analysis</td><td>False</td>', html_out)
-        self.assertIn('<td class="nowrap">confirmed</td>', html_out)
+        self.assertIn('<td class="nowrap">Confirmed</td>', html_out)
         self.assertIn('<table class="data-table data-table-compact data-table-fixed"><colgroup>', html_out)
         self.assertIn('<col style="width:13%"><col style="width:20%"><col style="width:9.5%"><col style="width:15.5%"><col style="width:19%"><col style="width:23%">', html_out)
         self.assertIn("table-layout: fixed;", html_out)
@@ -974,7 +982,7 @@ class TestGenerateReport(unittest.TestCase):
         self.assertIn("Attackers on public Wi-Fi could read login data.", html_out)
         self.assertIn("Fix example", html_out)
         self.assertIn("&lt;base-config cleartextTrafficPermitted=&quot;false&quot; /&gt;", html_out)
-        self.assertIn("Detected by:", html_out)
+        self.assertIn("Detected By", html_out)
 
     def test_cve_table_attack_chains_and_nowrap_masvs_domain(self) -> None:
         doc = _make_document(
@@ -1175,6 +1183,147 @@ class TestGenerateReport(unittest.TestCase):
             self.assertIn(b"Assessment Overview", pdf_bytes)
             self.assertIn(b"Security Assessment Brief", pdf_bytes)
             self.assertNotIn(b"Executive Summary", pdf_bytes)
+
+    def test_phase3_two_track_scoring_verdict_and_cvss(self) -> None:
+        # Pending findings must NOT penalize Track 1 confirmed score.
+        findings = [
+            _make_finding("BLT-PEND1", severity="critical", triage_status="needs_manual_check"),
+            _make_finding("BLT-PEND2", severity="high", triage_status="untriaged"),
+            _make_finding("BLT-CONF1", severity="medium", triage_status="confirmed", rule_id="r-dup", masvs="MASVS-CRYPTO-1"),
+            _make_finding("BLT-CONF2", severity="medium", triage_status="confirmed", rule_id="r-dup", masvs="MASVS-CRYPTO-1"),
+            _make_finding("BLT-CONF3", severity="medium", triage_status="confirmed", rule_id="r-dup", masvs="MASVS-CRYPTO-1"),
+        ]
+        doc = _make_document(findings)
+        posture = self.mod.compute_risk_posture(doc)
+        # Diminishing penalty for 3 identical medium findings: 5 * (1.0 + 0.5 + 0.25) = 8.75 -> round 9 -> score 91.
+        self.assertEqual(posture["confirmed_counts"]["critical"], 0)
+        self.assertEqual(posture["confirmed_counts"]["total"], 3)
+        self.assertEqual(posture["pending_verification_count"], 2)
+        self.assertEqual(posture["score"], 91)
+        self.assertEqual(posture["grade"], "A")
+        self.assertLess(posture["verification_coverage_pct"], 100.0)
+        # Verdict warns on pending critical/high.
+        verdict, _ = self.mod._release_verdict(posture)
+        self.assertEqual(verdict, "Review Before Release")
+
+        # Unified verdict must NEVER return Conditional Release on Grade F.
+        f_doc = _make_document([
+            _make_finding(f"BLT-H{i}", severity="high", triage_status="confirmed", rule_id=f"r-{i}", masvs="MASVS-NETWORK-1")
+            for i in range(6)
+        ])
+        f_posture = self.mod.compute_risk_posture(f_doc)
+        self.assertEqual(f_posture["grade"], "F")
+        self.assertEqual(self.mod._release_verdict(f_posture)[0], "Hold Release")
+
+        # Active waiver excluded from open penalty.
+        w_finding = _make_finding("BLT-W1", severity="critical", triage_status="confirmed")
+        w_finding["waiver"] = {"reason": "Accepted risk", "approved_by": "CISO", "expires_on": "2099-01-01", "active": True}
+        w_posture = self.mod.compute_risk_posture(_make_document([w_finding]))
+        self.assertEqual(w_posture["score"], 100)
+        self.assertEqual(w_posture["resolved_counts"]["waived"], 1)
+
+        # Deterministic CVSS precedence: explicit cvss -> cve -> estimated baseline.
+        cvss_est = self.mod.compute_cvss(_make_finding("BLT-E1", maswe="MASWE-0026"))
+        self.assertEqual(cvss_est["source"], "estimated")
+        self.assertGreater(cvss_est["score"], 0.0)
+        explicit = _make_finding("BLT-V1")
+        explicit["cvss"] = {"version": "3.1", "score": 9.1, "vector": "CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:H/A:N", "rating": "Critical"}
+        self.assertEqual(self.mod.compute_cvss(explicit)["source"], "verified")
+        self.assertEqual(self.mod.compute_cvss(explicit)["score"], 9.1)
+
+    def test_phase3_cover_title_artifacts_matrix_chains_and_delta(self) -> None:
+        doc = _make_document(
+            [
+                _make_finding("BLT-BH1", title="FORTIFY issue in liba.so", severity="low", layer="binary", maswe="MASWE-0045", triage_status="needs_manual_check", file_path="lib/arm64-v8a/liba.so"),
+                _make_finding("BLT-BH2", title="FORTIFY issue in libb.so", severity="low", layer="binary", maswe="MASWE-0045", triage_status="needs_manual_check", file_path="lib/arm64-v8a/libb.so"),
+                _make_finding("BLT-BH3", title="Missing stack canary", severity="low", layer="binary", maswe="MASWE-0045", triage_status="needs_manual_check", file_path="Frameworks/Foo.framework/Foo"),
+                _make_finding("BLT-OPEN1", title="Cleartext traffic allowed", severity="high", triage_status="confirmed"),
+            ],
+            input_mode="binary",
+        )
+        doc["coverage"]["mobsf_dynamic"] = False
+        doc["coverage"]["local_dynamic_tools"] = []
+        doc["artifacts"] = [
+            {
+                "name": "app-release.apk",
+                "platform": "android",
+                "version": "1.2.3",
+                "package_id": "com.example.app",
+                "min_sdk": 24,
+                "target_sdk": 35,
+                "sha256": "a" * 64,
+                "signing_cert_sha256": "b" * 64,
+            }
+        ]
+        doc["attack_chains"] = [
+            {
+                "id": "CHAIN-001",
+                "title": "Exported Activity to Cleartext API",
+                "severity": "high",
+                "steps": ["Launch activity", "Capture traffic"],
+                "finding_ids": ["BLT-OPEN1"],
+                "summary": "Combines unencrypted transport with exported entry point.",
+            }
+        ]
+        baseline = _make_document(
+            [_make_finding("BLT-OLD1", title="Removed legacy key", severity="medium", triage_status="confirmed")],
+            input_mode="binary",
+        )
+        html_out = self.mod.render_html_report(doc, profile="full", baseline_doc=baseline)
+        self.assertIn("Mobile Security Assessment Report", html_out)
+        self.assertIn("Assessed Artifacts", html_out)
+        self.assertIn("com.example.app", html_out)
+        self.assertIn("Binary Hardening Matrix", html_out)
+        self.assertIn("CHAIN-001", html_out)
+        self.assertIn("Retest Delta and Attestation", html_out)
+        self.assertIn("target-counter(attr(href), page)", html_out)
+        self.assertIn("bookmark-level: 1;", html_out)
+        self.assertIn("bookmark-level: 3;", html_out)
+        self.assertIn("<h4 class=\"finding-title-line", html_out)
+        # Collapsed anchor spans keep every internal href valid.
+        ids = set(re.findall(r'\bid="([^"]+)"', html_out))
+        for target_id in re.findall(r'\bhref="#([^"]+)"', html_out):
+            self.assertIn(target_id, ids, f"Broken anchor after collapse: #{target_id}")
+
+    def test_phase3_narrative_consistency_exports_and_stdlib_outlines(self) -> None:
+        doc = _make_document()
+        posture = self.mod.compute_risk_posture(doc)
+        bad_nar = self.mod._redact_narrative({
+            "assessment_overview": ["Score is 99/100 with zero critical findings."],
+        })
+        issues = self.mod.validate_narrative_consistency(doc, posture, bad_nar)
+        codes = {i["code"] for i in issues}
+        self.assertIn("score_mismatch", codes)
+        self.assertIn("critical_count_mismatch", codes)
+
+        # CSV formula injection neutralization + SARIF 2.1.0 + Markdown + stdlib /Outlines.
+        formula_doc = _make_document([
+            _make_finding("BLT-CSV1", title="=HYPERLINK(\"http://evil\",\"click\")", severity="high", evidence="token=ghp_1234567890abcdefghijklmnop"),
+        ])
+        with tempfile.TemporaryDirectory() as tmp:
+            tpath = Path(tmp)
+            csv_p = self.mod.export_csv(formula_doc, tpath / "out.csv")
+            csv_text = csv_p.read_text(encoding="utf-8")
+            self.assertIn("'=HYPERLINK", csv_text)
+            self.assertNotIn("ghp_1234567890", csv_text)
+
+            sarif_p = self.mod.export_sarif(formula_doc, tpath / "out.sarif")
+            sarif = json.loads(sarif_p.read_text(encoding="utf-8"))
+            self.assertEqual(sarif["version"], "2.1.0")
+            self.assertIn("security-severity", sarif["runs"][0]["tool"]["driver"]["rules"][0]["properties"])
+            self.assertNotIn("ghp_1234567890", sarif_p.read_text(encoding="utf-8"))
+
+            md_p = self.mod.export_markdown(formula_doc, tpath / "out.md", branding={"app_name": "Demo"})
+            md_text = md_p.read_text(encoding="utf-8")
+            self.assertIn("Track 1 (Confirmed Score)", md_text)
+            self.assertIn("BLT-CSV1", md_text)
+
+            pdf_p = tpath / "out.pdf"
+            self.mod.write_stdlib_pdf(formula_doc, pdf_p, profile="full")
+            pdf_bytes = pdf_p.read_bytes()
+            _verify_pdf_xref_and_structure(pdf_bytes)
+            self.assertIn(b"/Outlines", pdf_bytes)
+            self.assertIn(b"/PageMode /UseOutlines", pdf_bytes)
 
     def test_prioritized_fix_plan_tiers_grouping_and_anchor_safety(self) -> None:
         findings = [
